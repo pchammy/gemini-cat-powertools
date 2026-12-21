@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Antigravity-0078D4.svg" alt="Platform" />
   </p>
   <p>
-    <a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="./CHANGELOG.md">Changelog</a> · <a href="./CONTRIBUTING.md">Contributing</a> · <a href="./SECURITY.md">Security</a>
+    <a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="./CHANGELOG.md">Changelog</a> · <a href="./CONTRIBUTING.md">Contributing</a> · <a href="./SECURITY.md">Security</a> · <a href="./THIRD_PARTY_NOTICES.md">Third-Party Notices</a>
   </p>
 </div>
 
@@ -107,8 +107,11 @@ python scripts/build_avatar.py
 python desktop/qa_capture_pet.py --out docs/preview.png
 ```
 
-## Contributing & License
+## Contributing, License & Disclaimers
 
 - See [CONTRIBUTING.md](./CONTRIBUTING.md), [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), and [SECURITY.md](./SECURITY.md).
 - Release history is tracked in [CHANGELOG.md](./CHANGELOG.md).
-- Released under the [MIT License](./LICENSE).
+- **Source code license:** Original source code, scripts, and documentation are released under the [MIT License](./LICENSE).
+- **Third-party notices:** See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md). No third-party binaries or SDKs are bundled in Git. The desktop pet runtime depends on `PyQt6` (**`GPL-3.0-only`** / commercial license); compiled executable redistribution must comply with GPLv3 or switch to LGPLv3 `PySide6`. `media/live2dRig.js` is zero-dependency code authored for this project and does not bundle the Live2D Cubism SDK or `.moc3` files.
+- **Visual asset provenance:** `assets/rig-sources/v6-adult/` and derived runtime visuals (`avatar`, `atlas`, `props`, `roam`, `docs/preview.png`) were generated with **AI image-generation tools** (such as Gemini / Nano Banana) and curated/post-processed by the maintainer. Because AI-generated output rights vary by jurisdiction and provider terms, these images are provided "AS IS" outside traditional human-authored MIT claims; verify applicable terms or replace them before commercial redistribution.
+- **Trademarks & non-affiliation:** **Gemini Cat PowerTools** is an independent, unofficial community project not affiliated with, endorsed by, or sponsored by Google LLC, Anthropic PBC, Live2D Inc., or Microsoft Corporation. `Gemini`, `Google`, `Antigravity`, `Claude`, `Live2D`, `Cubism`, and `VS Code` remain the trademarks of their respective owners.

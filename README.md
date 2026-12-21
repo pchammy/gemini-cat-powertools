@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Antigravity-0078D4.svg" alt="Platform" />
   </p>
   <p>
-    <strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="./CHANGELOG.md">更新日志</a> · <a href="./CONTRIBUTING.md">参与贡献</a> · <a href="./SECURITY.md">安全策略</a>
+    <strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="./CHANGELOG.md">更新日志</a> · <a href="./CONTRIBUTING.md">参与贡献</a> · <a href="./SECURITY.md">安全策略</a> · <a href="./THIRD_PARTY_NOTICES.md">第三方声明</a>
   </p>
 </div>
 
@@ -171,8 +171,11 @@ python scripts/build_avatar.py
 python desktop/qa_capture_pet.py --out docs/preview.png
 ```
 
-## 参与贡献与许可
+## 参与贡献、协议与免责声明
 
 - 欢迎阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)、[CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) 与 [SECURITY.md](./SECURITY.md)。
 - 历史变更见 [CHANGELOG.md](./CHANGELOG.md)。
-- 本项目基于 [MIT License](./LICENSE) 开源。
+- **源代码协议**：本项目原创源代码、脚本与文档基于 [MIT License](./LICENSE) 开源。
+- **第三方依赖协议**：详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。仓库**不捆绑**第三方依赖二进制；`desktop/` 运行时依赖的 `PyQt6` 为 **`GPL-3.0-only`**（商业/闭源打包分发需遵守 GPLv3 或向 Riverbank 获取商业授权，亦可评估迁移至 LGPLv3 的 `PySide6`）。`media/live2dRig.js` 为自写零依赖渲染器，不包含 Live2D Cubism SDK 或 `.moc3` 模型。
+- **美术资产来源说明**：`assets/rig-sources/v6-adult/` 及衍生运行时图像（头像、图集、道具与漫游帧）由维护者使用 **AI 图像生成工具**（如 Gemini / Nano Banana）生成并人工筛选与后期处理；鉴于各司法辖区对 AI 生成内容的版权规定与服务条款不同，这些图像不作为传统人类原创作品纳入 MIT 授权承诺，仅按现状（AS IS）随项目提供，商业再分发前请自行核验适用条款或替换为自有素材。
+- **商标与非官方声明**：本项目为独立、非官方的社区项目，与 Google LLC、Anthropic PBC、Live2D Inc.、Microsoft Corporation 无任何从属、背书或赞助关系；文中提及的 `Gemini`、`Google`、`Antigravity`、`Claude`、`Live2D`、`Cubism`、`VS Code` 等名称及商标均归各自权利人所有。
