@@ -160,6 +160,7 @@ npm run package
 仓库保留了活跃的 `assets/rig-sources/v6-adult/` 母图（已忽略历史 `chibi` / `v4` 素材）：
 
 ```powershell
+python -m pip install opencv-python-headless
 python scripts/build_v6_rig.py
 python scripts/build_avatar.py
 ```

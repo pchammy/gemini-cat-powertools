@@ -239,6 +239,7 @@ class DesktopPetCoreTests(unittest.TestCase):
     def test_rig_simulation_keys_hit_test_and_lounge(self) -> None:
         manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
         sim = RigSimulation(manifest)
+        sim.set_language("zh")
         sim.set_camera_preset("full", instant=True)
 
         # Head region center ~(500, 150) in 1024 space -> hit_test_region returns "head"
@@ -476,6 +477,7 @@ class DesktopPetCoreTests(unittest.TestCase):
 
         manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
         sim = RigSimulation(manifest)
+        sim.set_language("zh")
         sim.set_squeezed(True)
         f_sq = sim.step(0.05)
         self.assertTrue(f_sq["squeezed"])
@@ -494,6 +496,7 @@ class DesktopPetCoreTests(unittest.TestCase):
     def test_extended_keys_recent_typed_text_and_streak(self) -> None:
         manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
         sim = RigSimulation(manifest)
+        sim.set_language("zh")
 
         sequence = [
             "KeyH",
@@ -532,6 +535,7 @@ class DesktopPetCoreTests(unittest.TestCase):
     def test_v31_cursor_chase_and_dizzy_swirl(self) -> None:
         manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
         sim = RigSimulation(manifest)
+        sim.set_language("zh")
 
         # Fast swipe near cat triggers chase + claw swipe
         sim.feed_cursor_motion(40.0, 20.0, 0.02)
@@ -562,6 +566,7 @@ class DesktopPetCoreTests(unittest.TestCase):
 
         manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
         sim = RigSimulation(manifest)
+        sim.set_language("zh")
         sim.trigger_bug_swat("TOOL_ERROR")
         f_spot = sim.step(0.05)
         self.assertEqual(f_spot["bug_phase"], "spot")
@@ -685,6 +690,7 @@ class DesktopPetCoreTests(unittest.TestCase):
         self.assertIn("tail", manifest["sparkleAnchors"])
 
         sim = RigSimulation(manifest)
+        sim.set_language("zh")
         sim.set_camera_preset("full", instant=True)
 
         # Tail center inside calibrated tailRegion (account for Lv.1 body_scale=0.80 around hip_anchor, and Lv.3 1:1) -> "tail"

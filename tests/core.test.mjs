@@ -993,7 +993,7 @@ test('quotaWatcher parses pools and enforces weekly-exhausted gate, scheduled vs
     },
     emittedKeys: [],
   };
-  const cRes = evaluateQuotaTransitions(cPrevState, bCurPools, baseNow);
+  const cRes = evaluateQuotaTransitions(cPrevState, bCurPools, baseNow, { locale: 'zh' });
   assert.equal(cRes.alerts.length, 1);
   assert.equal(cRes.alerts[0].pool, 'gemini');
   assert.equal(cRes.alerts[0].kind, 'bonus');

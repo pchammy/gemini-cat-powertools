@@ -101,6 +101,7 @@ npm run package
 Active `assets/rig-sources/v6-adult/` source art is included (retired `chibi` / `v4` sources are gitignored):
 
 ```powershell
+python -m pip install opencv-python-headless
 python scripts/build_v6_rig.py
 python scripts/build_avatar.py
 python desktop/qa_capture_pet.py --out docs/preview.png
