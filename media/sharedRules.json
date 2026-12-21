@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "brand": {
+    "zh": "Gemini 娘",
+    "en": "Gemini Cat",
+    "fullZh": "Gemini 娘伴侣",
+    "fullEn": "Gemini Cat Companion"
+  },
+  "defaultSkin": "grown-adult",
+  "validSkins": ["grown-adult"],
+  "legacySkinAliases": ["auto", "small-chibi", "starry-modest", "starry-academy"],
+  "defaultScale": 0.9,
+  "scalePresets": {
+    "mini": 0.75,
+    "standard": 0.9,
+    "large": 1.1
+  },
+  "keyBubbleTtlMs": 1400,
+  "ownerStyle": {
+    "enabled": false,
+    "aiDistillEnabled": false,
+    "dailyAiCap": 5,
+    "autoDistillMinNewTraces": 15,
+    "autoDistillCooldownMs": 1800000,
+    "personaFilename": "catgirl-persona.md",
+    "noticeSeen": false,
+    "maxTraces": 200,
+    "keyBubbleTtlMs": 1400,
+    "aiModel": "gemini-2.5-flash",
+    "aiEstimatedTokensPerRun": 1800,
+    "scanIntervalMs": 15000
+  },
+  "smallScaleSimplifyThreshold": 0.9,
+  "hubPathPattern": "^/(?:c/[a-zA-Z0-9_-]+|customizations|automations|powertools)(?:/|$)",
+  "errorReasonPattern": "(error|fail|abort|timeout|cancel|exception)",
+  "errorStatusPattern": "^(error|fail|failure)$",
+  "agentStates": ["idle", "thinking", "running_tool", "waiting_approval", "error", "done"],
+  "quotaWarnFraction": 0.2,
+  "quotaCriticalFraction": 0.05,
+  "privacyNoticeVersion": 1,
+  "idleFps": {
+    "asleep": 4,
+    "calm": 5,
+    "pulse": 16,
+    "active": 60
+  },
+  "atlasExpectedSize": [2048, 1792]
+}

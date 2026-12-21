@@ -1,0 +1,177 @@
+<div align="center">
+  <img src="./media/gemini-cat-avatar.png" width="128" height="128" alt="Gemini Cat PowerTools Avatar" />
+  <h1>Gemini Cat PowerTools</h1>
+  <p><strong>Antigravity 对话页原生浮层伴侣（Shadow DOM）与 Windows PyQt6 / QtOpenGL 桌面悬浮宠</strong></p>
+  <p>
+    <a href="https://github.com/pchammy/gemini-cat-powertools/actions/workflows/ci.yml"><img src="https://github.com/pchammy/gemini-cat-powertools/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/license-MIT-6366f1.svg" alt="License: MIT" />
+    <img src="https://img.shields.io/badge/node-%3E%3D20-339933.svg" alt="Node.js >= 20" />
+    <img src="https://img.shields.io/badge/python-%3E%3D3.10-3776AB.svg" alt="Python >= 3.10" />
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Antigravity-0078D4.svg" alt="Platform" />
+  </p>
+  <p>
+    <strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="./CHANGELOG.md">更新日志</a> · <a href="./CONTRIBUTING.md">参与贡献</a> · <a href="./SECURITY.md">安全策略</a>
+  </p>
+</div>
+
+<p align="center">
+  <img src="./docs/preview.png" alt="Gemini Cat PowerTools 离屏渲染预览（亮暗主题、键位气泡、待机微动作、挤扁探头、配额环与状态徽章）" width="100%" />
+</p>
+
+## 项目简介
+
+**Gemini Cat PowerTools（Gemini 娘伴侣）** 为 Antigravity 与 Windows 桌面提供轻量、高帧率且注重隐私的桌面伴侣体验，采用统一成年 `grown-adult` 形态与浅色珠光星穹默认风格。
+
+- **Antigravity 对话页原生浮层（Shadow DOM）**
+  - `grown-adult` 混合 ArtMesh WebGL2 / Canvas2D 绑定（`2048x1792` WebP 图集），内置 16 种待机微动作、鼠标跟随、输入框漫游与窄窗口自动挤边避让；小尺寸（`scale < 0.9`）自动简化桌椅与键盘道具。
+  - 实时 **Agent 状态徽章**（`idle` / `thinking` / `running_tool` / `waiting_approval` / `error` / `done`），支持点击跳转对应 `/c/<conversationId>` 会话。
+  - **双弧配额环**（5h 内圈 + weekly 外圈，低额度提醒阈值 `20%` / `5%`）并结合任务完成 USD 花销气泡。
+  - `sidecar/nativeOverlayHost.mjs` 对注入脚本的 Base64 图集载荷做了去重，并通过 `media/sharedRules.json` 的 `hubPathPattern` 仅作用域为主站对话与管理页。
+  - 精简 v2 右键菜单（`media/menuSpec.json`）与中英文双语文案（`media/i18n.json`）。
+- **Windows 桌面悬浮宠（PyQt6 / QtOpenGL）**
+  - 无边框透明窗口，支持自适应帧率节流：休眠 `4 fps` / 静置 `5 fps` / 微动作与提醒 `16 fps` / 活跃输入 `60 fps`。
+  - 支持全局快捷键、仅在 Antigravity 前台显示、挤边探头模式与独立配额气泡弹窗（`desktop/quota_bubble_popup.py`）。
+  - 提供可选的 Windows 开机自启脚本（`npm run startup:install` / `npm run startup:uninstall`）。
+- **VS Code 侧边栏状态页**
+  - 轻量 Activity Bar 视图与 Webview 状态面板（`src/extension.ts`、`media/panel.html`），避免在扩展 Webview 中重复加载重型渲染资源。
+
+## 目录结构
+
+```text
+gemini-cat-powertools/
+├── assets/
+│   ├── logo.svg                    # 插件/扩展图标
+│   └── rig-sources/v6-adult/       # 活跃的 grown-adult 原始母图（用于重建图集）
+├── desktop/                        # Windows PyQt6 / QtOpenGL 桌面悬浮宠
+│   ├── gemini_cat_pet.py
+│   ├── pet_core.py
+│   ├── pet_mesh_renderer.py
+│   ├── quota_bubble_popup.py
+│   └── requirements.txt
+├── docs/
+│   └── preview.png                 # 离屏 QtOpenGL 8 宫格预览图
+├── hooks/
+│   └── task-complete-hook.mjs      # Agent 任务完成与开销统计钩子
+├── media/                          # 运行时轻量化 WebP 图集、规则与前端脚本
+│   ├── floatingOverlay.js
+│   ├── live2dRig.js
+│   ├── menuSpec.json
+│   ├── sharedRules.json
+│   └── i18n.json
+├── scripts/
+│   ├── deploy-antigravity-plugin.mjs
+│   ├── build_v6_rig.py
+│   ├── build_avatar.py
+│   ├── install-startup.mjs
+│   └── uninstall-startup.mjs
+├── sidecar/                        # 本地 HTTP Sidecar（仅监听 127.0.0.1）
+│   ├── server.mjs
+│   ├── nativeOverlayHost.mjs
+│   ├── ownerStyle.mjs
+│   ├── quotaWatcher.mjs
+│   └── telemetry.mjs
+├── src/extension.ts                # VS Code 扩展入口
+└── tests/                          # Node 与 Python 单元测试
+```
+
+## 快速开始
+
+### 环境要求
+
+- **Node.js** `>= 20`（已在 `v24` 验证）
+- **Python** `>= 3.10`（已在 `3.12` 验证）
+- **操作系统**：Windows（桌面悬浮宠、全局按键监听与开机自启脚本）；TypeScript 编译与 Node 测试支持跨平台运行。
+
+### 1. 安装依赖
+
+```powershell
+git clone https://github.com/pchammy/gemini-cat-powertools.git
+cd gemini-cat-powertools
+npm ci
+python -m pip install -r desktop/requirements.txt
+```
+
+### 2. 编译与运行测试
+
+```powershell
+npm run compile
+npm test
+npm run test:py
+python -m py_compile desktop/gemini_cat_pet.py desktop/pet_core.py desktop/pet_menu.py desktop/pet_mesh_renderer.py desktop/pet_moc3_adapter.py desktop/pet_overlays.py desktop/qa_capture_pet.py desktop/quota_bubble_popup.py
+```
+
+> **Windows PowerShell 5.1 提示**：若策略拦截 `npm.ps1`，请改用 `npm.cmd`。
+
+### 3. 启动桌面悬浮宠
+
+```powershell
+# 后台无控制台启动
+npm run pet
+
+# 前台调试启动
+npm run pet:fg
+```
+
+### 4. 部署到 Antigravity 插件目录
+
+```powershell
+npm run deploy:agy
+```
+
+脚本会把精简后的运行时文件部署到 `%USERPROFILE%\.gemini\config\plugins\gemini-cat-powertools\`（自动排除 `agents/`、`rig-sources/`、`exports/` 及已废弃的历史资产）。
+
+可选：安装或移除 Windows 开机自启配额监控守护脚本：
+
+```powershell
+npm run startup:install
+npm run startup:uninstall
+```
+
+### 5. 打包 VS Code 扩展（可选）
+
+```powershell
+npm run package
+```
+
+## 常用快捷键
+
+| 快捷键 | 功能 |
+| --- | --- |
+| `Ctrl+Shift+T` | 锁定位置（鼠标穿透） |
+| `Ctrl+Shift+B` | 任务 / USD 账单气泡 |
+| `Ctrl+Shift+K` | 切换键盘条模式 |
+| `Ctrl+Shift+F` | 切换取景（全身 / 半身 / 头像 / 胶囊） |
+| `Ctrl+Shift+S` | 挤到底边探头模式 |
+| `Ctrl+Shift+G` | 晚安总结 |
+| `Alt+1` / `2` / `3` / `4` | 切换表情（自然 / 开心 / 眯眼 / 慵懒） |
+
+右键菜单提供三档尺寸预设（`75%` / `90%` / `110%`）、互动动作、场景切换、双语切换以及隐私说明入口。
+
+## 隐私说明与 CDP 风险提示
+
+- **本地回环监听**：`sidecar/server.mjs` 仅绑定 `127.0.0.1`，并支持 `X-Sidecar-Token` / `ANTIGRAVITY_SIDECAR_UI_TOKEN` 鉴权。
+- **本地按键监听**：仅在本地驱动按键动画与频次统计，不记录或上传明文按键内容。
+- **CDP 页面注入（高级机制）**：页面内浮层通过本地 Chromium CDP 向匹配 `media/sharedRules.json` 中 `hubPathPattern` 的主站页面注入 Shadow DOM 脚本（不注入第三方站点或子 iframe）。若你的团队安全策略禁止本地调试端口，请关闭页面内浮层并使用桌面悬浮宠模式。
+- **对话记忆与风格镜像（默认关闭 · 可选开启）**：默认 `ownerStyle.enabled: false`。主动开启后仅在本地增量读取**用户消息**（自动剔除代码块、行内命令、URL、标签与疑似密钥），不记录助手回复或工具输出，结果原子写入本机 `owner-style.json` 与可编辑的 `catgirl-persona.md`，可随时一键关闭或清空。
+- **可选手动 AI 深度风格提炼（默认关闭）**：默认 `aiDistillEnabled: false`，绝不静默调用。仅在主动开启、填写自己的 Gemini API Key（独立保存于已被 `.gitignore` 忽略的 `owner-style-secret.json`，永不在 GET 接口回显）、未超每日上限（`aiDailyCap: 5`）且确认预估 Token（约 `1,800 tokens/次`）后执行；自定义远程接口强制 `https://`。
+
+## 重建美术图集（可选）
+
+仓库保留了活跃的 `assets/rig-sources/v6-adult/` 母图（已忽略历史 `chibi` / `v4` 素材）：
+
+```powershell
+python scripts/build_v6_rig.py
+python scripts/build_avatar.py
+```
+
+如需离屏渲染预览图检查画面质量：
+
+```powershell
+python desktop/qa_capture_pet.py --out docs/preview.png
+```
+
+## 参与贡献与许可
+
+- 欢迎阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)、[CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) 与 [SECURITY.md](./SECURITY.md)。
+- 历史变更见 [CHANGELOG.md](./CHANGELOG.md)。
+- 本项目基于 [MIT License](./LICENSE) 开源。

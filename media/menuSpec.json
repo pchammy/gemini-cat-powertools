@@ -1,0 +1,148 @@
+{
+  "version": 2,
+  "root": [
+    {
+      "type": "folder", "id": "scalePreset", "zh": "大小", "en": "Size",
+      "items": [
+        {
+          "type": "group", "id": "scalePreset",
+          "options": [
+            { "id": "mini", "zh": "迷你尺寸 (75%)", "en": "Mini Size (75%)" },
+            { "id": "standard", "zh": "标准紧凑 (90%)", "en": "Compact Size (90%)" },
+            { "id": "large", "zh": "宽敞大号 (110% · 默认)", "en": "Large Default (110%)" }
+          ]
+        }
+      ]
+    },
+    { "id": "lock", "zh": "锁定位置（鼠标穿透）", "en": "Lock (click-through)", "key": "Ctrl+Shift+T" },
+    { "id": "visible", "zh": "显示桌宠", "en": "Show pet", "only": "desktop" },
+    { "id": "toggleCapsule", "zh": "切换胶囊模式", "en": "Toggle capsule", "only": "overlay" },
+    { "type": "sep" },
+    {
+      "type": "folder", "id": "advanced", "zh": "高级设置", "en": "Advanced",
+      "items": [
+        { "id": "taskBubble", "zh": "任务气泡", "en": "Task bubble", "key": "Ctrl+Shift+B" },
+        { "id": "stats", "zh": "打字统计", "en": "Typing stats" },
+        { "type": "sep" },
+        {
+          "type": "folder", "id": "look", "zh": "外观", "en": "Look",
+          "items": [
+            { "type": "label", "zh": "取景", "en": "Framing" },
+            {
+              "type": "group", "id": "framing",
+              "options": [
+                { "id": "full", "zh": "全身", "en": "Full" },
+                { "id": "half", "zh": "半身", "en": "Half" },
+                { "id": "micro", "zh": "头像", "en": "Head" },
+                { "id": "capsule", "zh": "胶囊", "en": "Capsule" }
+              ]
+            },
+            { "type": "sep" },
+            { "type": "label", "zh": "键盘条", "en": "Key bar" },
+            {
+              "type": "group", "id": "hud",
+              "options": [
+                { "id": "desk", "zh": "电竞桌", "en": "Desk" },
+                { "id": "compact", "zh": "紧凑两行", "en": "Compact" },
+                { "id": "full", "zh": "完整键盘", "en": "Full" },
+                { "id": "bubble", "zh": "只显示气泡", "en": "Bubbles only" },
+                { "id": "hidden", "zh": "隐藏", "en": "Hidden" }
+              ]
+            },
+            { "id": "keyBubbles", "zh": "按键气泡", "en": "Key bubbles" },
+            { "id": "heatmap", "zh": "按键热力图 (HUD 面板)", "en": "Key Heatmap (HUD Panel)" },
+            { "id": "mouseTrack", "zh": "鼠标跟随", "en": "Mouse tracking" },
+            { "type": "sep" },
+            { "id": "squeeze", "zh": "挤到底边", "en": "Squeeze to edge", "key": "Ctrl+Shift+S" },
+            { "id": "autoSqueeze", "zh": "窄窗口自动挤边", "en": "Auto squeeze" }
+          ]
+        },
+        {
+          "type": "folder", "id": "interact", "zh": "互动", "en": "Play",
+          "items": [
+            { "id": "headpat", "zh": "摸头", "en": "Head pat" },
+            { "id": "bellyPet", "zh": "揉肚子", "en": "Belly rub" },
+            { "id": "tailPet", "zh": "摸尾巴", "en": "Tail pet" },
+            { "id": "cuteFists", "zh": "双拳卖萌", "en": "Cute fists" },
+            { "id": "randomIdle", "zh": "随机待机动作", "en": "Random idle" },
+            { "type": "sep", "only": "overlay" },
+            { "id": "roamWord", "zh": "去输入框玩", "en": "Visit composer", "only": "overlay" },
+            { "id": "autoRoam", "zh": "空闲时去输入框", "en": "Visit when idle", "only": "overlay" },
+            { "type": "sep" },
+            { "id": "goodnight", "zh": "晚安", "en": "Goodnight", "key": "Ctrl+Shift+G" }
+          ]
+        },
+        {
+          "type": "folder", "id": "growth", "zh": "场景", "en": "Scene",
+          "items": [
+            { "type": "label", "zh": "场景", "en": "Scene" },
+            {
+              "type": "group", "id": "scene",
+              "options": [
+                { "id": "auto", "zh": "自动", "en": "Auto" },
+                { "id": "academic", "zh": "专注", "en": "Focus" },
+                { "id": "turbo", "zh": "冲刺", "en": "Turbo" },
+                { "id": "night", "zh": "深夜", "en": "Night" },
+                { "id": "comfort", "zh": "安慰", "en": "Comfort" },
+                { "id": "casual", "zh": "日常", "en": "Casual" }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "folder", "id": "more", "zh": "更多", "en": "More",
+          "items": [
+            { "type": "label", "zh": "彩蛋演示", "en": "Demos" },
+            { "id": "pounce", "zh": "扑逗猫棒", "en": "Pounce" },
+            { "id": "dizzy", "zh": "转晕", "en": "Dizzy" },
+            { "id": "bugSwat", "zh": "拍 Bug", "en": "Bug swat" },
+            { "id": "fishFeast", "zh": "小鱼干", "en": "Fish feast" },
+            { "id": "entrance", "zh": "重播进场", "en": "Replay entrance" },
+            { "type": "sep" },
+            { "type": "dynamic", "id": "idleActions", "zh": "待机动作", "en": "Idle actions" },
+            { "type": "sep" },
+            { "type": "label", "zh": "表情", "en": "Expression" },
+            {
+              "type": "group", "id": "expression",
+              "options": [
+                { "id": "exp1", "zh": "自然", "en": "Natural", "key": "Alt+1" },
+                { "id": "exp2", "zh": "开心", "en": "Happy", "key": "Alt+2" },
+                { "id": "exp3", "zh": "眯眼", "en": "Squint", "key": "Alt+3" },
+                { "id": "exp4", "zh": "慵懒", "en": "Lazy", "key": "Alt+4" }
+              ]
+            },
+            { "type": "sep" },
+            { "type": "label", "zh": "语言", "en": "Language" },
+            {
+              "type": "group", "id": "language",
+              "options": [
+                { "id": "auto", "zh": "自动", "en": "Auto" },
+                { "id": "zh", "zh": "中文", "en": "中文" },
+                { "id": "en", "zh": "English", "en": "English" }
+              ]
+            },
+            { "id": "catgirlWelcome", "zh": "猫娘欢迎语", "en": "Catgirl greeting", "only": "overlay" }
+          ]
+        },
+        { "type": "sep" },
+        { "id": "followAntigravity", "zh": "仅在 Antigravity 前台显示", "en": "Only with Antigravity", "only": "desktop" },
+        { "id": "reset", "zh": "重置位置", "en": "Reset position" }
+      ]
+    },
+    {
+      "type": "folder", "id": "ownerStyle", "zh": "记忆与风格", "en": "Memory & Style",
+      "items": [
+        { "type": "label", "id": "ownerStyleStatusLabel", "zh": "状态：{status}", "en": "Status: {status}" },
+        { "type": "sep" },
+        { "id": "ownerStyleToggle", "zh": "开启对话习惯记录与定制", "en": "Personalized Memory & Style" },
+        { "id": "ownerStyleOpen", "zh": "记忆与专属人设卡片", "en": "Memory & Persona Card" },
+        { "id": "ownerStyleOpenMd", "zh": "打开专属人设文件 (.md)", "en": "Open Persona File (.md)" },
+        { "type": "sep" },
+        { "id": "ownerStyleDistill", "zh": "立即生成/更新专属人设与台词 (消耗 Token)", "en": "Distill Persona & Lines Now (Uses Tokens)" },
+        { "id": "ownerStyleClear", "zh": "清空对话痕迹与重置定制", "en": "Clear Chat Memory" }
+      ]
+    },
+    { "id": "privacy", "zh": "关于与隐私说明", "en": "About & Privacy" },
+    { "id": "quit", "zh": "退出", "en": "Quit", "only": "desktop" }
+  ]
+}

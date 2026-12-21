@@ -1,0 +1,53 @@
+# Dependencies & build outputs
+node_modules/
+out/
+dist/
+build/
+*.vsix
+*.tsbuildinfo
+
+# Python cache & tests
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Local runtime state, secrets & logs
+.env
+.env.*
+*.local.json
+*.log
+owner-style.json
+owner-style-secret.json
+owner-style-cursors.json
+agent-state.json
+quota-samples.json
+task-events.json
+typing-stats.json
+incomplete-tasks.json
+
+# Scratch, QA artifacts & exports
+artifacts/
+exports/
+tests/_tmp_*
+tmp/
+*.tmp
+
+# Keep only active v6-adult master art sources; exclude retired chibi/v4 sources
+assets/rig-sources/*
+!assets/rig-sources/v6-adult/
+!assets/rig-sources/v6-adult/**
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json

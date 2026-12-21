@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- CSP_META -->
+  <title>Gemini Cat PowerTools</title>
+  <!-- SIDECAR_BOOT -->
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      background: linear-gradient(155deg, #f8faff 0%, #eef2ff 52%, #fdf2f8 100%);
+      color: #1e1b4b;
+    }
+    .wrap {
+      max-width: 560px;
+      margin: 24px auto;
+      padding: 20px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.92);
+      border: 1px solid #ddd6fe;
+      box-shadow: 0 12px 32px rgba(79, 70, 229, 0.08);
+    }
+    .head { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
+    .avatar {
+      width: 52px;
+      height: 52px;
+      border-radius: 14px;
+      object-fit: cover;
+      border: 1.5px solid #c4b5fd;
+      background: #fff;
+    }
+    .title { margin: 0; font-size: 18px; font-weight: 700; }
+    .sub { margin: 3px 0 0; font-size: 12px; color: #5b5f86; }
+    .card {
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: #f8f7ff;
+      border: 1px solid #e9e5ff;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    .card strong { color: #4338ca; }
+    code {
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: #eef2ff;
+      color: #3730a3;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="head">
+      <img class="avatar" src="./gemini-cat-avatar.png" alt="Gemini Cat" />
+      <div>
+        <h1 class="title">Gemini Cat PowerTools</h1>
+        <p class="sub" id="status-line">Antigravity CDP Native Overlay · Windows PyQt6 Companion</p>
+      </div>
+    </div>
+    <div class="card">
+      <strong>运行模式说明</strong><br />
+      角色渲染已迁移至 Antigravity 对话页原生 Shadow DOM 浮层与 Windows 透明桌宠，不再在旧版 VS Code Webview 中重复加载重型 Live2D 资源。
+    </div>
+    <div class="card">
+      <strong>常用快捷键（桌面宠 / 浮层）</strong><br />
+      <code>Ctrl+Shift+T</code> 锁定穿透 · <code>Ctrl+Shift+B</code> 任务账单气泡 · <code>Ctrl+Shift+K</code> 切换键盘条 · <code>Ctrl+Shift+F</code> 切换取景 · <code>Ctrl+Shift+S</code> 挤扁探头 · <code>Ctrl+Shift+G</code> 晚安总结
+    </div>
+  </main>
+  <script type="text/javascript">
+    (function () {
+      var el = document.getElementById('status-line');
+      if (window.__SIDECAR_MODE__ && el) {
+        el.textContent = 'Sidecar Host Active · Antigravity CDP Native Overlay Ready';
+      }
+      try {
+        if (typeof acquireVsCodeApi === 'function') {
+          var vscode = acquireVsCodeApi();
+          vscode.postMessage({ type: 'ready' });
+        }
+      } catch (_) {}
+    })();
+  </script>
+</body>
+</html>

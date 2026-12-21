@@ -1,0 +1,255 @@
+{
+  "version": 1,
+  "brand": {
+    "zh": "Gemini 娘",
+    "en": "Gemini Cat"
+  },
+  "framingLabels": {
+    "zh": {
+      "full": "全身坐姿",
+      "half": "半身特写",
+      "micro": "头部特写",
+      "capsule": "迷你胶囊"
+    },
+    "en": {
+      "full": "Full body",
+      "half": "Half body",
+      "micro": "Head portrait",
+      "capsule": "Mini capsule"
+    }
+  },
+  "hudLabels": {
+    "zh": {
+      "desk": "融合电竞桌键盘投影模式喵 ✨",
+      "compact": "紧凑 2 行按键条",
+      "full": "完整 21 键星光 HUD",
+      "bubble": "极简按键气泡模式",
+      "hidden": "纯人物无按键条"
+    },
+    "en": {
+      "desk": "Fused desk keyboard projection nya ✨",
+      "compact": "Compact 2-row key bar",
+      "full": "Full 21-key starlight HUD",
+      "bubble": "Key bubble mode",
+      "hidden": "Character only"
+    }
+  },
+  "sceneLabels": {
+    "zh": {
+      "auto": "场景已切回自动感知喵 ✨",
+      "academic": "专注思考模式：认真推演中喵 ✨",
+      "turbo": "涡轮冲刺模式：耳朵通电加速喵 ⚡",
+      "night": "深夜睡帽模式：陪主人熬夜写代码喵 🌙",
+      "comfort": "星光奶茶模式：大任务辛苦啦喝口甜茶喵 🧋",
+      "casual": "日常悠闲模式：和主人一起摸鱼喵 ✨"
+    },
+    "en": {
+      "auto": "Scene set back to auto-detect nya ✨",
+      "academic": "Focus mode: thinking hard nya ✨",
+      "turbo": "Turbo mode: ears charged up nya ⚡",
+      "night": "Night cap mode: late-night coding nya 🌙",
+      "comfort": "Milk tea comfort mode: great work nya 🧋",
+      "casual": "Casual mode: chilling together nya ✨"
+    }
+  },
+  "expPresets": {
+    "exp1": {
+      "mode": "auto",
+      "duration": 6.0,
+      "zh": "切回自然眼神喵 ✨",
+      "en": "Natural gaze restored nya ✨"
+    },
+    "exp2": {
+      "mode": "happy",
+      "duration": 9.0,
+      "zh": "星星眼开心模式喵 ✨",
+      "en": "Starry happy eyes nya ✨"
+    },
+    "exp3": {
+      "mode": "blink",
+      "duration": 6.0,
+      "zh": "眯眼休息一下喵~",
+      "en": "Resting my eyes for a sec nya~"
+    },
+    "exp4": {
+      "mode": "cozy",
+      "duration": 9.0,
+      "zh": "靠着星光电竞椅懒洋洋喵 🌙",
+      "en": "Cozy gaming-chair chill mode nya 🌙"
+    }
+  },
+  "agentStates": {
+    "zh": {
+      "idle": "待命中",
+      "thinking": "思考中",
+      "running_tool": "调用工具",
+      "waiting_approval": "待你拍板",
+      "error": "需要排查",
+      "done": "已完成",
+      "jumpHint": "点击跳回对话"
+    },
+    "en": {
+      "idle": "Idle",
+      "thinking": "Thinking",
+      "running_tool": "Running tool",
+      "waiting_approval": "Needs approval",
+      "error": "Error",
+      "done": "Done",
+      "jumpHint": "Click to jump to chat"
+    }
+  },
+  "quota": {
+    "zh": {
+      "title": "额度与花费",
+      "fiveHour": "5小时",
+      "weekly": "周额度",
+      "spend": "本轮花费",
+      "noData": "暂无额度样本"
+    },
+    "en": {
+      "title": "Quota & Cost",
+      "fiveHour": "5h",
+      "weekly": "Weekly",
+      "spend": "Last cost",
+      "noData": "No quota sample"
+    }
+  },
+  "privacy": {
+    "zh": {
+      "menuItem": "关于与隐私说明",
+      "title": "Gemini 娘 · 隐私与风险说明",
+      "body": "1. 仅统计按键次数与频率，绝不记录按键内容、密码或剪贴板。\n2. 个性化对话习惯与专属人设（.md）默认关闭；仅在你阅读声明并明确同意开启后，才会在本机扫描脱敏用户消息并写入本地 Markdown 人设文件。\n3. 如配置了本地 API Key（或手动在 Antigravity 对话中维护 .md），达阈值或手动点击时会消耗约 1,000–2,500 tokens/次生成专属台词；未配置外部密钥时不自动外发任何消息。可随时关闭并立即恢复默认猫娘台词。\n4. Antigravity 页内浮层默认通过本机 DevToolsActivePort (CDP) 注入，本机端口存在安全暴露面；如不需要可随时停止侧车服务或关闭浮层。\n5. 所有统计、记忆、人设 .md、额度与对话状态均仅保存在本机 plugin_data 目录，不自动上传云端。",
+      "okBtn": "知道了",
+      "badge": "默认关闭 · 按需声明定制"
+    },
+    "en": {
+      "menuItem": "About & Privacy",
+      "title": "Gemini Cat · Privacy & Risk Notice",
+      "body": "1. Only keystroke counts and frequency are tracked. Key contents, passwords, and clipboard are never recorded.\n2. Personalized chat memory & Markdown persona (.md) are OFF by default. Only after you accept the explicit declaration will redacted user messages be scanned locally into your Markdown persona file.\n3. When a local API key is configured (or when updating .md via Antigravity chat), persona & line distillation uses ~1,000–2,500 tokens/run. Without a key, nothing is sent externally. Turning it OFF stops scanning immediately and restores stock lines.\n4. The Antigravity in-page overlay uses local DevToolsActivePort (CDP) injection, which carries local debug-port risk. You can stop the sidecar or disable the overlay anytime.\n5. Stats, memory, persona .md, quota snapshots, and agent state stay local under plugin_data.",
+      "okBtn": "Got it",
+      "badge": "OFF by default · Explicit opt-in"
+    }
+  },
+  "ownerStyle": {
+    "zh": {
+      "menuFolder": "记忆与风格",
+      "menuOpen": "记忆与专属人设卡片",
+      "menuToggle": "开启对话习惯记录与定制",
+      "menuOpenMd": "打开专属人设文件 (.md)",
+      "menuDistill": "立即生成/更新专属人设与台词 (消耗 Token)",
+      "menuClear": "清空对话痕迹与重置定制",
+      "statusLocalOn": "已开启 · 本地沉淀中",
+      "statusAiOn": "已开启 · 自动人设同步",
+      "statusPaused": "已关闭（默认台词）",
+      "badgeZeroToken": "纯本地（0 Token）",
+      "badgeAiManual": "已允许 AI 人设提炼",
+      "badgeOff": "已关闭（默认台词）",
+      "noticeTitle": "隐私与 Token 消耗声明 · 开启定制猫娘记忆？",
+      "noticeBody": "1. 记录内容：仅读取你在 Antigravity 发出的脱敏用户消息（自动剔除代码块、命令、URL 与密钥，绝不记录助手回复），总结说话习惯。\n2. 存储方式：写入本机 catgirl-persona.md（含用户画像、猫娘禁区与分场景专属台词池），可随时手动编辑并保留你的修改。\n3. Token 消耗：仅在你配置本地 API Key 后，每累积满 15 条新用户消息（带冷却与每日上限）或你手动点击提炼时，才会消耗约 1,000–2,500 tokens 更新人设与台词；未配置外部密钥时仅 0 Token 本地记录，你也可以直接让 Antigravity 对话帮你编辑该 .md 文件。\n4. 关闭保障：随时在右键「记忆与风格」关闭后，立即停止扫描并切回猫娘默认台词。",
+      "noticeDisableBtn": "暂不开启",
+      "noticeOkBtn": "我已了解并开启",
+      "cardTitle": "记忆与专属人设（.md）",
+      "toggleLabel": "开启对话习惯记录与专属人设定制",
+      "traceCountLabel": "已学痕迹",
+      "lastUpdatedLabel": "最近更新",
+      "phrasesLabel": "高频用词与语气词",
+      "topicsLabel": "近期关注",
+      "punctLabel": "标点习惯",
+      "avgLenLabel": "平均句长",
+      "mdLinesLabel": ".md 台词行数",
+      "openMdBtn": "打开 .md 人设文件",
+      "emptyHint": "开启后会逐步记录你的说话习惯，也可随时打开 .md 自定义或请 Antigravity 帮你填写喵~",
+      "clearBtn": "清空痕迹与台词",
+      "clearedToast": "已清空全部记忆痕迹与 AI 生成台词喵 ✨",
+      "aiSectionTitle": "AI 人设与专属台词提炼（写入 .md）",
+      "aiEnableLabel": "达阈值时自动 AI 提炼并写入 .md（仅在配置密钥后生效）",
+      "aiModelLabel": "提炼模型",
+      "aiEstimateLabel": "预估消耗约 1,000–2,500 tokens / 次 · 仅发送脱敏短句",
+      "aiDailyCapLabel": "今日次数上限",
+      "aiApiKeyLabel": "本地 Gemini API Key（仅存本机，不回显）",
+      "aiApiKeySaved": "已保存本地 Key",
+      "aiApiKeyMissing": "未配置 API Key（可用 Antigravity 对话维护 .md）",
+      "aiDistillBtn": "立即生成/更新专属人设与台词（需确认）",
+      "aiConfirmTitle": "确认消耗 Token 生成专属猫娘人设？",
+      "aiConfirmBody": "模型：{model}\n预估消耗：约 1,000–2,500 tokens / 次\n今日额度：{count} / {cap}\n结果将直接写入 catgirl-persona.md（保留你的手动禁区与修改），仅发送脱敏后的近期用户短句。",
+      "aiConfirmOk": "确认提炼并写入 .md",
+      "aiConfirmCancel": "取消",
+      "aiErrorMissingKey": "未配置本地 Gemini API Key。你可在此保存 Key，或直接在 Antigravity 对话中让我读取并更新 catgirl-persona.md。",
+      "aiErrorCapExceeded": "已达到今日 AI 提炼次数上限，请明天再试或调高上限。",
+      "aiErrorDisabled": "请先开启「开启对话习惯记录与专属人设定制」后再执行提炼。",
+      "aiErrorConfirmRequired": "需要明确确认 Token 消耗后才能执行。",
+      "aiErrorFailed": "AI 提炼请求失败，请检查网络、Endpoint 或 API Key。",
+      "aiSuccessToast": "专属人设与台词已写入 catgirl-persona.md 喵 ✨",
+      "antigravityTip": "提示：没有外部 API Key 时，也可直接在 Antigravity 对话中发送「请根据我的聊天习惯更新 gemini-cat-powertools 的 catgirl-persona.md」，会按当前对话正常消耗 Antigravity Token 帮你写好人设~"
+    },
+    "en": {
+      "menuFolder": "Memory & Style",
+      "menuOpen": "Memory & Persona Card",
+      "menuToggle": "Personalized Memory & Style",
+      "menuOpenMd": "Open Persona File (.md)",
+      "menuDistill": "Distill Persona & Lines Now (Uses Tokens)",
+      "menuClear": "Clear Chat Memory",
+      "statusLocalOn": "ON · Local Traces",
+      "statusAiOn": "ON · Auto Persona Sync",
+      "statusPaused": "OFF (Stock Lines)",
+      "badgeZeroToken": "Local Only (0 Token)",
+      "badgeAiManual": "AI Persona Distill Ready",
+      "badgeOff": "OFF (Stock Lines)",
+      "noticeTitle": "Privacy & Token Declaration · Enable Personalized Catgirl?",
+      "noticeBody": "1. Data Scope: Reads only redacted user messages from Antigravity (stripping code blocks, shell commands, URLs, and secrets; never logging assistant replies).\n2. Local Storage: Saves habits, tone rules, and scene lines in local catgirl-persona.md, which you can edit anytime while preserving manual rules.\n3. Token Usage: When a local API key is configured, distilling persona & custom lines every 15 new messages (with cooldown & daily cap) or manually uses ~1,000–2,500 tokens/run. Without a key, zero external calls happen (you can also ask Antigravity chat to update the .md file).\n4. Instant Off: Turning this OFF stops scanning immediately and reverts to stock catgirl quotes.",
+      "noticeDisableBtn": "Keep OFF",
+      "noticeOkBtn": "Accept & Enable",
+      "cardTitle": "Memory & Persona (.md)",
+      "toggleLabel": "Enable personalized habit memory & .md persona",
+      "traceCountLabel": "Traces",
+      "lastUpdatedLabel": "Updated",
+      "phrasesLabel": "Phrases & Fillers",
+      "topicsLabel": "Recent Focus",
+      "punctLabel": "Punctuation",
+      "avgLenLabel": "Avg Length",
+      "mdLinesLabel": ".md Lines",
+      "openMdBtn": "Open .md File",
+      "emptyHint": "Once enabled, your speaking habits are distilled here—or edit catgirl-persona.md directly nya~",
+      "clearBtn": "Clear Memory & Lines",
+      "clearedToast": "Cleared chat traces and generated persona lines nya ✨",
+      "aiSectionTitle": "AI Persona & Custom Line Distillation (.md)",
+      "aiEnableLabel": "Auto-distill into .md after threshold (requires API key)",
+      "aiModelLabel": "Model",
+      "aiEstimateLabel": "Est. ~1,000–2,500 tokens / run · redacted snippets only",
+      "aiDailyCapLabel": "Daily cap",
+      "aiApiKeyLabel": "Local Gemini API Key (local only, never echoed)",
+      "aiApiKeySaved": "Local key saved",
+      "aiApiKeyMissing": "No API key (or edit .md via Antigravity chat)",
+      "aiDistillBtn": "Distill Persona & Lines Now (Confirm)",
+      "aiConfirmTitle": "Confirm Token Cost to Update Persona .md?",
+      "aiConfirmBody": "Model: {model}\nEstimated cost: ~1,000–2,500 tokens / run\nDaily usage: {count} / {cap}\nWrites custom lines into catgirl-persona.md while preserving your manual restrictions.",
+      "aiConfirmOk": "Confirm & Update .md",
+      "aiConfirmCancel": "Cancel",
+      "aiErrorMissingKey": "No local Gemini API Key set. Save a key here, or ask Antigravity chat to update catgirl-persona.md directly.",
+      "aiErrorCapExceeded": "Daily AI distill cap reached. Try again tomorrow or raise the cap.",
+      "aiErrorDisabled": "Please turn ON Personalized Memory & Style before running AI distill.",
+      "aiErrorConfirmRequired": "Explicit token cost confirmation is required.",
+      "aiErrorFailed": "AI distill failed. Check network, endpoint, or API key.",
+      "aiSuccessToast": "Saved personalized persona & lines to catgirl-persona.md nya ✨",
+      "antigravityTip": "Tip: Without an external API key, you can ask Antigravity in chat to update gemini-cat-powertools catgirl-persona.md directly using your conversation tokens."
+    }
+  },
+  "whispers": {
+    "zh": {
+      "adultSkin": "已锁定为 Gemini 娘成年形态喵 ✨",
+      "noTaskRecord": "暂无任务账单记录喵，完成一轮对话后会自弹 ✨",
+      "resetPos": "已重置回右下角工作区喵 ✨",
+      "locked": "已锁定 · 穿透开启喵 (Ctrl+Shift+T 解锁)",
+      "unlocked": "已解锁 · 左键拖动 / 滚轮缩放喵",
+      "waitingApproval": "主人，有待确认步骤等你拍板喵（点气泡跳回）"
+    },
+    "en": {
+      "adultSkin": "Locked to Gemini Cat adult form nya ✨",
+      "noTaskRecord": "No task bill yet nya; appears after a turn ✨",
+      "resetPos": "Reset to bottom-right workspace nya ✨",
+      "locked": "Locked · click-through ON nya (Ctrl+Shift+T to unlock)",
+      "unlocked": "Unlocked · drag to move / wheel to scale nya",
+      "waitingApproval": "Approval needed nya — click badge to jump back"
+    }
+  }
+}

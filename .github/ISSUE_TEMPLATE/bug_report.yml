@@ -1,0 +1,54 @@
+name: Bug report
+description: Report a bug or unexpected behavior in Gemini Cat PowerTools
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请尽量提供复现步骤与环境信息。请勿粘贴 API Key、对话原文或个人路径中的敏感信息。
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem Description
+      description: Briefly describe what happened and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Launch ...
+        2. Click / press ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Antigravity in-page overlay (Shadow DOM)
+        - Windows desktop pet (PyQt6)
+        - Sidecar / Telemetry / Quota ring
+        - Memory & Style (ownerStyle)
+        - VS Code extension / Deploy script
+        - Documentation / Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        - OS: Windows 11
+        - Node.js: v24.x
+        - Python: 3.12.x
+        - Version: 1.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots (Sanitized)
+      description: Paste any relevant sanitized logs or attach screenshots.

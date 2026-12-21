@@ -1,0 +1,83 @@
+{
+  "name": "gemini-cat-powertools",
+  "displayName": "Gemini Cat PowerTools",
+  "description": "In-page Gemini Cat (Gemini 娘) companion inside Antigravity with fused gaming-desk keyboard, agent state indicator, quota ring, typing statistics, and light Gemini USD bubbles.",
+  "version": "1.0.0",
+  "publisher": "pchammy",
+  "author": "pchammy",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pchammy/gemini-cat-powertools.git"
+  },
+  "homepage": "https://github.com/pchammy/gemini-cat-powertools#readme",
+  "bugs": {
+    "url": "https://github.com/pchammy/gemini-cat-powertools/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "gemini",
+    "desktop-pet",
+    "live2d",
+    "artmesh",
+    "pyqt6",
+    "vscode-extension",
+    "companion"
+  ],
+  "engines": {
+    "vscode": "^1.85.0",
+    "node": ">=20"
+  },
+  "categories": [
+    "Other",
+    "Visualization"
+  ],
+  "icon": "assets/logo.svg",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "gemini-cat-powertools",
+          "title": "Gemini Cat PowerTools",
+          "icon": "assets/logo.svg"
+        }
+      ]
+    },
+    "views": {
+      "gemini-cat-powertools": [
+        {
+          "type": "webview",
+          "id": "geminiCat.panelView",
+          "name": "Cat PowerTools"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "geminiCat.openPanel",
+        "title": "Gemini Cat: Open Gemini 娘 Companion"
+      }
+    ]
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "node --test tests/core.test.mjs tests/ownerStyle.test.mjs",
+    "test:py": "python -m unittest tests.desktop_pet_test",
+    "package": "npx @vscode/vsce package",
+    "deploy:agy": "node scripts/deploy-antigravity-plugin.mjs",
+    "startup:install": "node scripts/install-startup.mjs",
+    "startup:uninstall": "node scripts/uninstall-startup.mjs",
+    "pet": "cmd /c desktop\\start-pet.cmd",
+    "pet:fg": "python desktop/gemini_cat_pet.py"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.7.0"
+  }
+}

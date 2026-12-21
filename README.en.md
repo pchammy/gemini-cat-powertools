@@ -1,0 +1,113 @@
+<div align="center">
+  <img src="./media/gemini-cat-avatar.png" width="128" height="128" alt="Gemini Cat PowerTools Avatar" />
+  <h1>Gemini Cat PowerTools</h1>
+  <p><strong>Antigravity in-page Shadow DOM companion &amp; Windows PyQt6 / QtOpenGL desktop pet</strong></p>
+  <p>
+    <a href="https://github.com/pchammy/gemini-cat-powertools/actions/workflows/ci.yml"><img src="https://github.com/pchammy/gemini-cat-powertools/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/license-MIT-6366f1.svg" alt="License: MIT" />
+    <img src="https://img.shields.io/badge/node-%3E%3D20-339933.svg" alt="Node.js >= 20" />
+    <img src="https://img.shields.io/badge/python-%3E%3D3.10-3776AB.svg" alt="Python >= 3.10" />
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Antigravity-0078D4.svg" alt="Platform" />
+  </p>
+  <p>
+    <a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="./CHANGELOG.md">Changelog</a> · <a href="./CONTRIBUTING.md">Contributing</a> · <a href="./SECURITY.md">Security</a>
+  </p>
+</div>
+
+<p align="center">
+  <img src="./docs/preview.png" alt="Gemini Cat PowerTools offscreen QtOpenGL showcase across light/dark themes, typing HUD, idle micro-actions, squeezed peek, quota ring, and status badges" width="100%" />
+</p>
+
+## Overview
+
+**Gemini Cat PowerTools** is a lightweight, privacy-conscious companion for Antigravity and Windows desktops, unified around the `grown-adult` hybrid ArtMesh rig and a light starry aesthetic.
+
+- **Antigravity In-Page Native Overlay (Shadow DOM)**
+  - `grown-adult` hybrid ArtMesh rig (`2048x1792` WebP atlas, WebGL2 with Canvas2D fallback) featuring 16 idle micro-actions, mouse tracking, composer roaming, narrow-window auto-squeeze, and prop simplification when `scale < 0.9`.
+  - Live **Agent State Badge** (`idle`, `thinking`, `running_tool`, `waiting_approval`, `error`, `done`) with click-to-jump navigation to `/c/<conversationId>`.
+  - **Dual-Arc Quota Ring** (5-hour inner arc + weekly outer arc with `20%` warning and `5%` critical thresholds) paired with automatic USD task-cost bubbles.
+  - Deduplicated Base64 atlas injection in `sidecar/nativeOverlayHost.mjs`, scoped via `hubPathPattern` in `media/sharedRules.json`.
+  - Streamlined v2 right-click menu (`media/menuSpec.json`) with bilingual UI strings (`media/i18n.json`).
+- **Windows Desktop Pet (PyQt6 / QtOpenGL)**
+  - Frameless translucent window with adaptive frame-rate throttling: `4 fps` asleep, `5 fps` calm, `16 fps` pulse/alerts, and `60 fps` active input.
+  - Global hotkeys, Antigravity foreground follow mode, squeezed edge peek mode, and standalone quota bubble popup (`desktop/quota_bubble_popup.py`).
+  - Optional Windows Startup watcher scripts (`npm run startup:install` / `npm run startup:uninstall`).
+- **VS Code Companion Status Extension**
+  - Lightweight Activity Bar view and webview status panel (`src/extension.ts`, `media/panel.html`) without duplicating heavy rendering assets inside VS Code webviews.
+
+## Quick Start
+
+### Prerequisites
+
+- **Node.js** `>= 20` (verified on `v24`)
+- **Python** `>= 3.10` (verified on `3.12`)
+- **OS**: Windows is required for the PyQt6 desktop pet, global key monitor, and Windows Startup scripts; TypeScript compilation and Node tests are cross-platform.
+
+### Install, Build & Test
+
+```powershell
+git clone https://github.com/pchammy/gemini-cat-powertools.git
+cd gemini-cat-powertools
+npm ci
+python -m pip install -r desktop/requirements.txt
+
+npm run compile
+npm test
+npm run test:py
+```
+
+On Windows PowerShell 5.1, use `npm.cmd` if script execution policy blocks `npm.ps1`.
+
+### Run the Desktop Pet & Deploy Plugin
+
+```powershell
+# Launch desktop pet (background / foreground)
+npm run pet
+npm run pet:fg
+
+# Deploy lean runtime bundle to %USERPROFILE%\.gemini\config\plugins\gemini-cat-powertools\
+npm run deploy:agy
+
+# Optional: install / remove Windows Startup quota watcher
+npm run startup:install
+npm run startup:uninstall
+
+# Optional: package VS Code .vsix
+npm run package
+```
+
+## Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Shift+T` | Lock position (click-through) |
+| `Ctrl+Shift+B` | Task / USD cost bubble |
+| `Ctrl+Shift+K` | Cycle key HUD bar mode |
+| `Ctrl+Shift+F` | Cycle framing (full / half / head / capsule) |
+| `Ctrl+Shift+S` | Squeeze to edge / peek mode |
+| `Ctrl+Shift+G` | Goodnight summary |
+| `Alt+1` / `2` / `3` / `4` | Switch expression (natural / happy / squint / lazy) |
+
+## Privacy & Security Model
+
+- **Loopback sidecar**: `sidecar/server.mjs` binds strictly to `127.0.0.1` and supports `X-Sidecar-Token` / `ANTIGRAVITY_SIDECAR_UI_TOKEN`.
+- **Key monitoring**: Local-only counts drive animations and typing stats; plaintext keystrokes are never recorded or uploaded.
+- **CDP injection scope**: The in-page overlay injects Shadow DOM scripts only into pages matching `hubPathPattern` in `media/sharedRules.json` (never arbitrary third-party origins or child iframes). Disable the overlay and use the desktop pet mode if your organization forbids local Chromium debugging ports.
+- **Memory & Style (opt-in)**: Disabled by default (`ownerStyle.enabled: false`). When enabled, it reads sanitized user prompts only (stripping code blocks, inline commands, URLs, tags, and secret-like strings) into local `owner-style.json` and editable `catgirl-persona.md`.
+- **Manual AI distillation (opt-in)**: Disabled by default (`aiDistillEnabled: false`). Requires an explicit toggle, your own local Gemini API key (`owner-style-secret.json`, gitignored and never returned by GET endpoints), daily cap (`aiDailyCap: 5`), and confirmation of estimated token usage (~`1,800 tokens/run`). Remote custom endpoints require `https://`.
+
+## Rebuilding Art Assets (Optional)
+
+Active `assets/rig-sources/v6-adult/` source art is included (retired `chibi` / `v4` sources are gitignored):
+
+```powershell
+python scripts/build_v6_rig.py
+python scripts/build_avatar.py
+python desktop/qa_capture_pet.py --out docs/preview.png
+```
+
+## Contributing & License
+
+- See [CONTRIBUTING.md](./CONTRIBUTING.md), [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), and [SECURITY.md](./SECURITY.md).
+- Release history is tracked in [CHANGELOG.md](./CHANGELOG.md).
+- Released under the [MIT License](./LICENSE).

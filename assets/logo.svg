@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Gemini Cat">
+  <defs>
+    <linearGradient id="bgGrad" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5F3FF" />
+      <stop offset="58%" stop-color="#E5E0FF" />
+      <stop offset="100%" stop-color="#C9C5F8" />
+    </linearGradient>
+    <linearGradient id="hairGrad" x1="64" y1="18" x2="64" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5F3FF" />
+      <stop offset="65%" stop-color="#DDD6FE" />
+      <stop offset="100%" stop-color="#B8B0EB" />
+    </linearGradient>
+    <linearGradient id="earInner" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F6B4CB" />
+      <stop offset="100%" stop-color="#DE88AA" />
+    </linearGradient>
+    <linearGradient id="starGem" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFE082" />
+      <stop offset="55%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#9A7BFF" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded Light-Gemini medallion -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bgGrad)" stroke="#4F468C" stroke-width="5" />
+
+  <!-- Subtle outer cat-girl hair & shoulder silhouette -->
+  <path d="M24 102 C25 74 34 40 64 38 C94 40 103 74 104 102 C95 113 80 118 64 118 C48 118 33 113 24 102 Z"
+        fill="url(#hairGrad)" stroke="#4F468C" stroke-width="5" stroke-linejoin="round" />
+
+  <!-- Bold cat ears (readable at 16px & 32px) -->
+  <path d="M24 58 L20 20 L52 38 Z" fill="url(#hairGrad)" stroke="#4F468C" stroke-width="5.5" stroke-linejoin="round" />
+  <path d="M104 58 L108 20 L76 38 Z" fill="url(#hairGrad)" stroke="#4F468C" stroke-width="5.5" stroke-linejoin="round" />
+  <path d="M29 50 L27 28 L45 40 Z" fill="url(#earInner)" />
+  <path d="M99 50 L101 28 L83 40 Z" fill="url(#earInner)" />
+
+  <!-- Clean round face -->
+  <ellipse cx="64" cy="74" rx="33" ry="29" fill="#FFF8FA" stroke="#4F468C" stroke-width="4.5" />
+
+  <!-- Swept simplified twin bangs -->
+  <path d="M31 66 C34 44 50 38 64 39 C78 38 94 44 97 66 C87 56 76 52 64 56 C52 52 41 56 31 66 Z"
+        fill="#FFFFFF" stroke="#4F468C" stroke-width="4.2" stroke-linejoin="round" />
+
+  <!-- Soft cheek blush -->
+  <ellipse cx="42" cy="83" rx="6" ry="3.5" fill="#F9A8C6" opacity="0.65" />
+  <ellipse cx="86" cy="83" rx="6" ry="3.5" fill="#F9A8C6" opacity="0.65" />
+
+  <!-- Signature high-contrast heterochromia eyes (#F43F5E left, #F59E0B right) -->
+  <ellipse cx="48" cy="74" rx="6.5" ry="7.8" fill="#F43F5E" />
+  <circle cx="46" cy="71.5" r="2.3" fill="#FFFFFF" />
+
+  <ellipse cx="80" cy="74" rx="6.5" ry="7.8" fill="#F59E0B" />
+  <circle cx="78" cy="71.5" r="2.3" fill="#FFFFFF" />
+
+  <!-- Crisp kitty smile -->
+  <path d="M57 86 Q60.5 91 64 87 Q67.5 91 71 86" fill="none" stroke="#4F468C" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Signature 4-point prismatic Gemini hairpin above right ear -->
+  <path d="M91 27 L95.5 37.5 L106 42 L95.5 46.5 L91 57 L86.5 46.5 L76 42 L86.5 37.5 Z"
+        fill="url(#starGem)" stroke="#4F468C" stroke-width="3.5" stroke-linejoin="round" />
+</svg>
