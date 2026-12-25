@@ -150,10 +150,16 @@ npm run package
 ## 隐私说明与 CDP 风险提示
 
 - **本地回环监听**：`sidecar/server.mjs` 仅绑定 `127.0.0.1`，并支持 `X-Sidecar-Token` / `ANTIGRAVITY_SIDECAR_UI_TOKEN` 鉴权。
-- **本地按键监听**：仅在本地驱动按键动画与频次统计，不记录或上传明文按键内容。
+- **本地按键监听**：仅在受允许的 IDE 前台窗口（Antigravity / VS Code / Cursor）内驱动按键动画与频次统计，不记录、不缓存、也不在桌宠下方显示明文输入字符或上传按键内容。
 - **CDP 页面注入（高级机制）**：页面内浮层通过本地 Chromium CDP 向匹配 `media/sharedRules.json` 中 `hubPathPattern` 的主站页面注入 Shadow DOM 脚本（不注入第三方站点或子 iframe）。若你的团队安全策略禁止本地调试端口，请关闭页面内浮层并使用桌面悬浮宠模式。
 - **对话记忆与风格镜像（默认关闭 · 可选开启）**：默认 `ownerStyle.enabled: false`。主动开启后仅在本地增量读取**用户消息**（自动剔除代码块、行内命令、URL、标签与疑似密钥），不记录助手回复或工具输出，结果原子写入本机 `owner-style.json` 与可编辑的 `catgirl-persona.md`，可随时一键关闭或清空。
-- **可选手动 AI 深度风格提炼（默认关闭）**：默认 `aiDistillEnabled: false`，绝不静默调用。仅在主动开启、填写自己的 Gemini API Key（独立保存于已被 `.gitignore` 忽略的 `owner-style-secret.json`，永不在 GET 接口回显）、未超每日上限（`aiDailyCap: 5`）且确认预估 Token（约 `1,800 tokens/次`）后执行；自定义远程接口强制 `https://`。
+- **可选 AI 深度风格提炼（默认关闭）**：`aiDistillEnabled: false` 与 `autoDistillEnabled: false` 均默认关闭。仅开启 `aiDistillEnabled` 时**仅限手动点击并二次确认后调用**；只有同时显式开启 `autoDistillEnabled` 并配置本地 Gemini API Key（独立保存于已被 `.gitignore` 忽略的 `owner-style-secret.json`，永不在 GET 接口回显），才会在每累积满 `15` 条新用户消息（受冷却与每日上限 `aiDailyCap: 5` 约束）时携带最近最多 `40` 条脱敏短句自动调用（预估约 `1,000–2,500 tokens/次`）。自定义远程接口强制 `https://`。
+
+## 已知局限说明
+
+- **配额数据源依赖**：双弧配额环与额度提醒依赖外部插件 `agy-powertools` 生成的 `quota-samples.json`（可通过环境变量 `AGY_QUOTA_SAMPLES_PATH` 覆盖路径）；缺少该数据源时配额百分比显示为不可用（`N/A`）。
+- **费用气泡为预设估算**：美元花费依据本地写死的模型单价预设估算，**不等同于真实账单**；未识别或 `auto` 模型会明确标注 `~` 与默认价估算标签，并回退套用 `Gemini 2.5 Pro` 预设单价。
+- **代码维护现状**：网页浮层与桌面宠分别维护渲染与交互逻辑，部分核心文件（如 `media/floatingOverlay.js`、`desktop/pet_core.py`、`desktop/pet_overlays.py` 等）体积较大，后续需分阶段模块化拆分。
 
 ## 重建美术图集（可选）
 

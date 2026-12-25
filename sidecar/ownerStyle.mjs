@@ -24,6 +24,8 @@ export const DEFAULT_OWNER_STYLE_CONFIG = Object.freeze({
   enabled: false,
   noticeDismissed: false,
   aiDistillEnabled: false,
+  autoDistillEnabled: false,
+  aiProtocol: 'auto',
   aiModel: 'gemini-2.5-flash',
   aiDailyCap: 5,
   aiEstimatedTokensPerRun: 1800,
@@ -360,6 +362,11 @@ export function createEmptyOwnerStyleState(nowMs = Date.now(), defaults = {}) {
       typeof defaults.aiDistillEnabled === 'boolean'
         ? defaults.aiDistillEnabled
         : DEFAULT_OWNER_STYLE_CONFIG.aiDistillEnabled,
+    autoDistillEnabled:
+      typeof defaults.autoDistillEnabled === 'boolean'
+        ? defaults.autoDistillEnabled
+        : DEFAULT_OWNER_STYLE_CONFIG.autoDistillEnabled,
+    aiProtocol: sanitizeAiProtocol(defaults.aiProtocol || DEFAULT_OWNER_STYLE_CONFIG.aiProtocol),
     aiModel: typeof defaults.aiModel === 'string' && defaults.aiModel.trim() ? defaults.aiModel.trim() : DEFAULT_OWNER_STYLE_CONFIG.aiModel,
     aiDailyCount: 0,
     aiDailyCap:
@@ -392,9 +399,11 @@ function normalizeOwnerStyleState(raw, nowMs = Date.now()) {
     ? (typeof raw.enabled === 'boolean' ? raw.enabled : base.enabled)
     : (noticeDismissed && typeof raw.enabled === 'boolean' ? raw.enabled : false);
   const aiDistillEnabled = typeof raw.aiDistillEnabled === 'boolean' ? raw.aiDistillEnabled : false;
+  const autoDistillEnabled = aiDistillEnabled && raw.autoDistillEnabled === true;
   const aiDailyCap = Number.isFinite(Number(raw.aiDailyCap))
     ? Math.max(0, Math.min(50, Math.round(Number(raw.aiDailyCap))))
     : base.aiDailyCap;
+  const aiProtocol = sanitizeAiProtocol(raw.aiProtocol || base.aiProtocol);
   const aiModel = sanitizeModelName(raw.aiModel || base.aiModel);
   const state = {
     ...base,
@@ -419,8 +428,10 @@ function normalizeOwnerStyleState(raw, nowMs = Date.now()) {
     avgLen: Math.max(0, Math.round(Number(raw.avgLen) || 0)),
     activeHours: raw.activeHours && typeof raw.activeHours === 'object' && !Array.isArray(raw.activeHours) ? { ...raw.activeHours } : {},
     stylePromptHint: typeof raw.stylePromptHint === 'string' ? raw.stylePromptHint : '',
-    tokenMode: aiDistillEnabled ? 'ai_manual' : 'local_zero_token',
+    tokenMode: aiDistillEnabled ? (autoDistillEnabled ? 'ai_auto' : 'ai_manual') : 'local_zero_token',
     aiDistillEnabled,
+    autoDistillEnabled,
+    aiProtocol,
     aiModel,
     aiDailyCount: Math.max(0, Math.round(Number(raw.aiDailyCount) || 0)),
     aiDailyCap,
@@ -444,12 +455,20 @@ function normalizeOwnerStyleState(raw, nowMs = Date.now()) {
   return rollDailyCounter(state, nowMs);
 }
 
+function sanitizeAiProtocol(rawProtocol) {
+  const cleaned = String(rawProtocol || '').trim().toLowerCase();
+  if (cleaned === 'gemini' || cleaned === 'openai' || cleaned === 'auto') {
+    return cleaned;
+  }
+  return DEFAULT_OWNER_STYLE_CONFIG.aiProtocol;
+}
+
 function sanitizeModelName(rawModel) {
   const cleaned = String(rawModel || '').trim();
-  if (!cleaned || !/^[a-zA-Z0-9._-]+$/.test(cleaned)) {
+  if (!cleaned || cleaned.includes('..') || !/^[a-zA-Z0-9._:/-]+$/.test(cleaned)) {
     return DEFAULT_OWNER_STYLE_CONFIG.aiModel;
   }
-  return cleaned.slice(0, 64);
+  return cleaned.slice(0, 80);
 }
 
 function countFillersInText(text, counts) {
@@ -858,6 +877,8 @@ function buildPublicResponse(state, secret, maxTraces = DEFAULT_OWNER_STYLE_CONF
     enabled: cleanState.enabled,
     noticeDismissed: cleanState.noticeDismissed,
     aiDistillEnabled: cleanState.aiDistillEnabled,
+    autoDistillEnabled: cleanState.autoDistillEnabled,
+    aiProtocol: cleanState.aiProtocol,
     aiModel: cleanState.aiModel,
     aiDailyCap: cleanState.aiDailyCap,
     aiDailyCount: cleanState.aiDailyCount,
@@ -905,15 +926,26 @@ export function updateOwnerStyleConfig(dataDir, patch = {}, nowMs = Date.now(), 
     const state = loadOwnerStyleState(dir, nowMs);
     if (typeof patch.enabled === 'boolean') state.enabled = patch.enabled;
     if (typeof patch.noticeDismissed === 'boolean') state.noticeDismissed = patch.noticeDismissed;
-    if (typeof patch.aiDistillEnabled === 'boolean') state.aiDistillEnabled = patch.aiDistillEnabled;
+    if (typeof patch.aiDistillEnabled === 'boolean') {
+      state.aiDistillEnabled = patch.aiDistillEnabled;
+      if (!state.aiDistillEnabled) state.autoDistillEnabled = false;
+    }
+    if (typeof patch.autoDistillEnabled === 'boolean') {
+      state.autoDistillEnabled = Boolean(state.aiDistillEnabled && patch.autoDistillEnabled);
+    }
     if (patch.aiDailyCap !== undefined && Number.isFinite(Number(patch.aiDailyCap))) {
       state.aiDailyCap = Math.max(0, Math.min(50, Math.round(Number(patch.aiDailyCap))));
+    }
+    if (typeof patch.aiProtocol === 'string' && patch.aiProtocol.trim()) {
+      state.aiProtocol = sanitizeAiProtocol(patch.aiProtocol);
     }
     if (typeof patch.aiModel === 'string' && patch.aiModel.trim()) {
       state.aiModel = sanitizeModelName(patch.aiModel);
     }
     state.optInDefaultMigrated = true;
-    state.tokenMode = state.aiDistillEnabled ? 'ai_manual' : 'local_zero_token';
+    state.tokenMode = state.aiDistillEnabled
+      ? (state.autoDistillEnabled ? 'ai_auto' : 'ai_manual')
+      : 'local_zero_token';
     rollDailyCounter(state, nowMs);
     writeJsonAtomicSync(filePath, state);
     return state;
@@ -1004,6 +1036,7 @@ export function clearOwnerStyle(dataDir, { brainDir, resetEnabled = false, reset
       enabled: resetEnabled ? DEFAULT_OWNER_STYLE_CONFIG.enabled : prev.enabled,
       noticeDismissed: resetNotice ? DEFAULT_OWNER_STYLE_CONFIG.noticeDismissed : prev.noticeDismissed,
       aiDistillEnabled: prev.aiDistillEnabled,
+      aiProtocol: prev.aiProtocol,
       aiModel: prev.aiModel,
       aiDailyCap: prev.aiDailyCap,
     });
@@ -1272,17 +1305,47 @@ export function scanBrainForOwnerStyle({
   };
 }
 
+export function isLoopbackEndpointUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = String(u.hostname || '').toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 export function isAllowedEndpointUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
     if (u.protocol === 'https:') return true;
-    if (u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1')) {
+    if (u.protocol === 'http:' && isLoopbackEndpointUrl(rawUrl)) {
       return true;
     }
     return false;
   } catch {
     return false;
   }
+}
+
+export function resolveAiProtocol(rawEndpoint, configuredProtocol = 'auto') {
+  const explicit = sanitizeAiProtocol(configuredProtocol);
+  if (explicit === 'gemini' || explicit === 'openai') return explicit;
+  try {
+    const u = new URL(String(rawEndpoint || ''));
+    const path = String(u.pathname || '').toLowerCase();
+    if (
+      /\/chat\/completions\/?$/.test(path) ||
+      /\/api\/chat\/?$/.test(path) ||
+      /\/v1\/(?:chat|responses)(?:\/|$)/.test(path)
+    ) {
+      return 'openai';
+    }
+  } catch {
+    // Fall back to Gemini when URL is omitted or unparseable.
+  }
+  return 'gemini';
 }
 
 function parseAiSummaryJson(rawText) {
@@ -1317,6 +1380,7 @@ export async function runAiDistill({
   apiKey,
   model,
   endpoint,
+  protocol,
   fetchFn = globalThis.fetch,
   nowMs = Date.now(),
 } = {}) {
@@ -1363,17 +1427,6 @@ export async function runAiDistill({
     };
   }
 
-  const resolvedApiKey = typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : secret.aiApiKey;
-  if (!resolvedApiKey) {
-    return {
-      ...buildPublicResponse(state, secret, DEFAULT_OWNER_STYLE_CONFIG.maxTraces, dir),
-      ok: false,
-      error: 'missing_api_key',
-      message: 'No Gemini API key configured locally.',
-      estimatedTokens,
-    };
-  }
-
   const resolvedModel = sanitizeModelName(model || state.aiModel);
   const resolvedEndpoint =
     (typeof endpoint === 'string' && endpoint.trim()) ||
@@ -1389,6 +1442,19 @@ export async function runAiDistill({
       estimatedTokens,
     };
   }
+
+  const resolvedApiKey = typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : secret.aiApiKey;
+  const isLoopback = isLoopbackEndpointUrl(resolvedEndpoint);
+  if (!resolvedApiKey && !isLoopback) {
+    return {
+      ...buildPublicResponse(state, secret, DEFAULT_OWNER_STYLE_CONFIG.maxTraces, dir),
+      ok: false,
+      error: 'missing_api_key',
+      message: 'No API key configured locally (only local loopback endpoints may omit API keys).',
+      estimatedTokens,
+    };
+  }
+  const resolvedProtocol = resolveAiProtocol(resolvedEndpoint, protocol || state.aiProtocol);
 
   const personaInfo = ensurePersonaMarkdownFile(dir, state, { forceCreate: true, nowMs });
   const manualRulesPreview = redactSecrets(String(personaInfo.personaRulesText || '')).slice(0, 480);
@@ -1414,22 +1480,47 @@ export async function runAiDistill({
     `Snippets: ${JSON.stringify(sampleSnippets)}`,
   ].join('\n');
 
+  let reqHeaders;
+  let reqBody;
+  if (resolvedProtocol === 'openai') {
+    reqHeaders = { 'Content-Type': 'application/json' };
+    if (resolvedApiKey) reqHeaders.Authorization = `Bearer ${resolvedApiKey}`;
+    const isOllamaNativeChat = /\/api\/chat\/?$/i.test(new URL(resolvedEndpoint).pathname || '');
+    reqBody = isOllamaNativeChat
+      ? {
+          model: resolvedModel,
+          messages: [{ role: 'user', content: prompt }],
+          stream: false,
+          format: 'json',
+          options: { temperature: 0.45 },
+        }
+      : {
+          model: resolvedModel,
+          messages: [{ role: 'user', content: prompt }],
+          temperature: 0.45,
+          max_tokens: 1200,
+          stream: false,
+          response_format: { type: 'json_object' },
+        };
+  } else {
+    reqHeaders = { 'Content-Type': 'application/json' };
+    if (resolvedApiKey) reqHeaders['x-goog-api-key'] = resolvedApiKey;
+    reqBody = {
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: 0.45,
+        responseMimeType: 'application/json',
+        maxOutputTokens: 1200,
+      },
+    };
+  }
+
   let res;
   try {
     res = await fetchFn(resolvedEndpoint, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': resolvedApiKey,
-      },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.45,
-          responseMimeType: 'application/json',
-          maxOutputTokens: 1200,
-        },
-      }),
+      headers: reqHeaders,
+      body: JSON.stringify(reqBody),
       signal: AbortSignal.timeout(20000),
     });
   } catch (err) {
@@ -1454,16 +1545,29 @@ export async function runAiDistill({
   let tokensUsed = estimatedTokens;
   try {
     const json = await res.json();
-    const rawCandidate =
-      json?.candidates?.[0]?.content?.parts?.map((p) => p?.text || '').join('\n') ||
-      json?.output_text ||
-      '';
+    const openAiContent = json?.choices?.[0]?.message?.content;
+    const openAiText =
+      typeof openAiContent === 'string'
+        ? openAiContent
+        : Array.isArray(openAiContent)
+          ? openAiContent.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('\n')
+          : '';
+    const ollamaText = typeof json?.message?.content === 'string' ? json.message.content : '';
+    const geminiText = json?.candidates?.[0]?.content?.parts?.map((p) => p?.text || '').join('\n') || '';
+    const rawCandidate = geminiText || openAiText || ollamaText || json?.output_text || '';
     parsedAi = parseAiSummaryJson(rawCandidate);
     const meta = json?.usageMetadata;
     const totalTok = Number(meta?.totalTokenCount);
     const sumTok = (Number(meta?.promptTokenCount) || 0) + (Number(meta?.candidatesTokenCount) || 0);
+    const openAiUsage = json?.usage;
+    const openAiTotal = Number(openAiUsage?.total_tokens);
+    const openAiSum = (Number(openAiUsage?.prompt_tokens) || 0) + (Number(openAiUsage?.completion_tokens) || 0);
+    const ollamaSum = (Number(json?.prompt_eval_count) || 0) + (Number(json?.eval_count) || 0);
     if (Number.isFinite(totalTok) && totalTok > 0) tokensUsed = Math.round(totalTok);
     else if (sumTok > 0) tokensUsed = Math.round(sumTok);
+    else if (Number.isFinite(openAiTotal) && openAiTotal > 0) tokensUsed = Math.round(openAiTotal);
+    else if (openAiSum > 0) tokensUsed = Math.round(openAiSum);
+    else if (ollamaSum > 0) tokensUsed = Math.round(ollamaSum);
   } catch (err) {
     return {
       ok: false,
@@ -1492,7 +1596,9 @@ export async function runAiDistill({
     cur.lastDistilledTotalTraces = cur.totalTraces;
     cur.lastUpdatedAt = nowMs;
     cur.aiProfileSummary = summaryForState;
-    cur.tokenMode = cur.aiDistillEnabled ? 'ai_manual' : 'local_zero_token';
+    cur.tokenMode = cur.aiDistillEnabled
+      ? (cur.autoDistillEnabled ? 'ai_auto' : 'ai_manual')
+      : 'local_zero_token';
     writeJsonAtomicSync(stylePath, cur);
     return cur;
   });
@@ -1525,7 +1631,11 @@ export async function maybeAutoDistillOwnerStyle({
   if (!state.enabled || !state.noticeDismissed || !state.aiDistillEnabled) {
     return { triggered: false, reason: 'disabled' };
   }
-  if (!secret.aiApiKey) {
+  if (!state.autoDistillEnabled) {
+    return { triggered: false, reason: 'auto_disabled' };
+  }
+  const hasLoopbackEndpoint = Boolean(secret.aiEndpoint && isLoopbackEndpointUrl(secret.aiEndpoint));
+  if (!secret.aiApiKey && !hasLoopbackEndpoint) {
     return { triggered: false, reason: 'missing_api_key' };
   }
   if (state.aiDailyCount >= state.aiDailyCap) {

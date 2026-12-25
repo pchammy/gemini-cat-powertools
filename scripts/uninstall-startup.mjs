@@ -1,14 +1,25 @@
 import { existsSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getStartupVbsPath } from './install-startup.mjs';
+import { getPetStartupVbsPath, getStartupVbsPath } from './install-startup.mjs';
 
-export function uninstallStartup(vbsPath = getStartupVbsPath()) {
+export function uninstallStartup(
+  vbsPath = getStartupVbsPath(),
+  { includePet = true, petVbsPath = getPetStartupVbsPath() } = {},
+) {
   const existed = existsSync(vbsPath);
   if (existed) {
     rmSync(vbsPath, { force: true });
   }
-  return { removed: existed, path: vbsPath };
+  let petRemoved = false;
+  if (includePet && petVbsPath) {
+    const petExisted = existsSync(petVbsPath);
+    if (petExisted) {
+      rmSync(petVbsPath, { force: true });
+      petRemoved = true;
+    }
+  }
+  return { removed: existed, path: vbsPath, petRemoved, petPath: petVbsPath };
 }
 
 const isDirectRun =
@@ -21,5 +32,8 @@ if (isDirectRun) {
     console.log(`Removed Windows Startup script: ${res.path}`);
   } else {
     console.log(`No Windows Startup script found at: ${res.path}`);
+  }
+  if (res.petRemoved) {
+    console.log(`Removed Desktop Pet Startup script: ${res.petPath}`);
   }
 }

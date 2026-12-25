@@ -24,16 +24,20 @@ from pet_core import (  # noqa: E402
     EXTENDED_KEYS, I18N_BUNDLE, OwnerStyleStore, PetConfigStore, RigSimulation, SHARED_RULES, TypingStatsTracker,
     VALID_FRAMINGS, VALID_KEY_HUD_MODES, VALID_LANGUAGES, VALID_SCENES,
     _get_win_long, _set_win_long, _user32,
-    clamp_position, compute_desktop_target_fps, compute_event_total_tokens, default_plugin_data_dir,
+    clamp_position, clamp_position_screens, compute_desktop_target_fps, compute_event_total_tokens,
+    compute_input_poll_interval_ms, default_plugin_data_dir,
     detect_scene_persona, ensure_single_instance_pet as ensure_single_instance,
+    format_companion_rank_whisper,
     get_foreground_window_info as _get_foreground_window_info,
-    is_error_task_event, is_vk_down as _is_vk_down, load_rig_manifest,
+    get_window_dpi_scale,
+    is_allowed_key_poll_foreground,
+    is_error_task_event, is_fullscreen_app_active, is_vk_down as _is_vk_down, load_rig_manifest,
     normalize_skin_id, physical_rect_to_logical, pick_latest_task_event,
     read_agent_state, read_quota_snapshot, request_jump_to_conversation,
-    resolve_language, resolve_milestone_stage, resolve_skin_assets,
+    resolve_companion_rank, resolve_language, resolve_milestone_stage, resolve_skin_assets,
     should_auto_squeeze, should_simplify_props, summarize_today_tasks, sync_lifetime_tokens,
 )
-from pet_menu import populate_pet_context_menu  # noqa: E402
+from pet_menu import populate_pet_context_menu, setup_pet_tray_icon  # noqa: E402
 from pet_mesh_renderer import CharacterStageRenderer  # noqa: E402
 from pet_overlays import (  # noqa: E402
     PrivacyNoticeDialog, TypingStatsPopup, apply_owner_style_toggle_for, build_layer_pixmaps_and_icon,
@@ -55,7 +59,7 @@ _EXP_PRESETS = {
     k: (str(v.get("mode", "auto")), float(v.get("duration", 6.0)), str(v.get("zh", "")), str(v.get("en", "")))
     for k, v in ((I18N_BUNDLE.get("expPresets") or {}).items())
 } or {"exp1": ("auto", 6.0, "切回自然眼神喵 ✨", "Natural gaze restored nya ✨"), "exp2": ("happy", 9.0, "星星眼开心模式喵 ✨", "Starry happy eyes nya ✨"), "exp3": ("blink", 6.0, "眯眼休息一下喵~", "Resting my eyes for a sec nya~"), "exp4": ("cozy", 9.0, "靠着星光电竞椅懒洋洋喵 🌙", "Cozy gaming-chair chill mode nya 🌙")}
-_HOTKEY_SPECS = (("lock", True, False, 0x54), ("bubble", True, False, 0x42), ("hud", True, False, 0x4B), ("frame", True, False, 0x46), ("squeeze", True, False, 0x53), ("goodnight", True, False, 0x47), ("exp1", False, True, 0x31), ("exp2", False, True, 0x32), ("exp3", False, True, 0x33), ("exp4", False, True, 0x34), ("exp5", False, True, 0x35))
+_HOTKEY_SPECS = (("lock", True, False, 0x54), ("focus", True, False, 0x44), ("bubble", True, False, 0x42), ("hud", True, False, 0x4B), ("frame", True, False, 0x46), ("squeeze", True, False, 0x53), ("goodnight", True, False, 0x47), ("exp1", False, True, 0x31), ("exp2", False, True, 0x32), ("exp3", False, True, 0x33), ("exp4", False, True, 0x34), ("exp5", False, True, 0x35))
 
 def _get_foreground_title() -> tuple[int, str]:
     hwnd, title, _, _ = _get_foreground_window_info()
@@ -76,9 +80,15 @@ class GeminiCatPetWindow(QWidget):
     def __init__(self, *, config_store: PetConfigStore | None = None, task_events_path: Path | None = None, enable_global_hooks: bool = True, skip_entrance: bool = False) -> None:
         super().__init__(None)
         self.setWindowTitle("Gemini Cat Desktop Pet")
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMouseTracking(True)
 
         self.config = config_store or PetConfigStore()
@@ -112,6 +122,10 @@ class GeminiCatPetWindow(QWidget):
         self.framing, self.key_hud_mode = st["framing"], st["key_hud_mode"]
         self.scale_factor = max(0.35, min(2.0, float(st.get("scale", 0.9) or 0.9)))
         self.follow_antigravity, self.locked, self.show_key_bubbles = bool(st["follow_antigravity"]), bool(st["locked"]), bool(st["show_key_bubbles"])
+        self.auto_hide_fullscreen = bool(st.get("auto_hide_fullscreen", True))
+        self.focus_mode = bool(st.get("focus_mode", False))
+        self._companion_rank_seen = max(1, int(st.get("companion_rank_seen") or 1))
+        self.sim.set_focus_mode(self.focus_mode)
         self.auto_squeeze, self.squeezed = bool(st.get("auto_squeeze", True)), bool(st.get("squeezed", False))
         self.scene_override = str(st.get("scene_override") or "auto")
         self._saved_normal_pos: tuple[int, int] | None = (int(st["x"]), int(st["y"])) if (st.get("x") is not None and st.get("y") is not None) else None
@@ -120,6 +134,7 @@ class GeminiCatPetWindow(QWidget):
         self.bubble_visible = self.bubble_pinned = False
         self.bubble_shown_at, self.bubble_duration_sec = 0.0, 15.0
         self._last_seen_event_id, self._last_fg_title = "", ""
+        self._last_key_poll_cache: tuple[int, int, bool, float] = (0, 0, False, 0.0)
         self._last_task_mtime = self._last_scene_eval_at = 0.0
         self._last_task_completed_at: float | None = None
         self._task_events_data: dict | None = None
@@ -140,7 +155,8 @@ class GeminiCatPetWindow(QWidget):
             self.sim.skip_entrance()
             self.sim.set_camera_preset(self.framing if self.framing in ("full", "half", "micro") else "full", instant=True)
 
-        self._dragging = self._drag_moved = self._hidden_by_follow = False
+        self._dragging = self._drag_moved = self._hidden_by_follow = self._hidden_by_fullscreen = False
+        self._last_input_poll_ms = 20
         self._drag_press_global, self._drag_start_pos = QPoint(), QPoint()
         self._press_local, self._last_drag_global = QPointF(), QPointF()
         self._last_drag_sample_at = self._lock_toast_until = 0.0
@@ -157,7 +173,7 @@ class GeminiCatPetWindow(QWidget):
         self._latest_frame = self.sim.step(0.016)
 
         self._apply_window_geometry(initial=True)
-        self._setup_tray_icon()
+        self.tray_icon = setup_pet_tray_icon(self)
         if self.locked:
             QTimer.singleShot(40, lambda: self._apply_win32_click_through(True))
 
@@ -170,42 +186,14 @@ class GeminiCatPetWindow(QWidget):
             QTimer.singleShot(1100, self.show_owner_style_notice)
 
     def _start_timer(self, interval_ms: int, slot, *, start: bool) -> QTimer:
-        timer = QTimer(self)
-        timer.setInterval(interval_ms)
-        timer.timeout.connect(slot)
-        if start:
-            timer.start()
+        timer = QTimer(self); timer.setInterval(interval_ms); timer.timeout.connect(slot)
+        if start: timer.start()
         return timer
 
     def _load_atlas(self, atlas_path: Path, manifest: dict) -> None:
         resolved, atlas, layer_pixmaps, icon = build_layer_pixmaps_and_icon(atlas_path, manifest)
-        self.atlas = atlas
-        self.layer_pixmaps = layer_pixmaps
-        self.avatar_icon = icon
-        self.setWindowIcon(icon)
-        self.stage_renderer.set_atlas(resolved, manifest)
-
-    def _setup_tray_icon(self) -> None:
-        self.tray_icon = None
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            return
-        tray = QSystemTrayIcon(self.avatar_icon, self)
-        tray.setToolTip("Gemini Cat 悬浮桌宠 (Ctrl+Shift+T 锁定穿透)")
-        tray.activated.connect(self._on_tray_activated)
-        menu = QMenu(self)
-        menu.aboutToShow.connect(lambda: self._populate_context_menu(menu))
-        self._populate_context_menu(menu)
-        tray.setContextMenu(menu)
-        tray.show()
-        self.tray_icon = tray
-
-    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
-            if self.isVisible():
-                self.set_locked(not self.locked)
-            else:
-                self.show()
-                self.raise_()
+        self.atlas, self.layer_pixmaps, self.avatar_icon = atlas, layer_pixmaps, icon
+        self.setWindowIcon(icon); self.stage_renderer.set_atlas(resolved, manifest)
 
     def _read_task_events_json(self, *, check_mtime: bool) -> dict | None:
         if not self.task_events_path.exists():
@@ -277,9 +265,10 @@ class GeminiCatPetWindow(QWidget):
             if data is None:
                 return
             self._task_events_data = data
-            tokens, stage, leveled = sync_lifetime_tokens(data, self.config)
+            tokens, stage, _leveled = sync_lifetime_tokens(data, self.config)
             self._lifetime_tokens = tokens
             self.sim.set_milestone_stage(stage)
+            self._check_companion_rank_up()
 
             ev = data.get("lastEvent")
             eid = str(ev.get("eventId") or "") if isinstance(ev, dict) else ""
@@ -289,18 +278,23 @@ class GeminiCatPetWindow(QWidget):
 
             has_usage = compute_event_total_tokens(ev) > 0 or float(ev.get("totalCostUsd") or 0.0) > 0.0
             if is_error_task_event(ev):
-                self.sim.trigger_bug_swat(str(ev.get("terminationReason") or ev.get("status") or "Error"))
-                custom_err = self.sim._pick_persona_line("errorComfort")
-                if custom_err:
-                    self.sim.set_whisper(custom_err, 4.5, "cozy")
+                self._last_task_completed_at = time.monotonic()
                 if has_usage:
-                    self._last_task_completed_at = time.monotonic()
-                    self.show_task_bubble(ev, persist=False)
+                    self.bubble_event = ev
+                if not self.focus_mode:
+                    self.sim.trigger_bug_swat(str(ev.get("terminationReason") or ev.get("status") or "Error"))
+                    custom_err = self.sim._pick_persona_line("errorComfort")
+                    if custom_err:
+                        self.sim.set_whisper(custom_err, 4.5, "cozy")
+                    if has_usage:
+                        self.show_task_bubble(ev, persist=False)
                 self._refresh_active_scene(time.monotonic())
             elif has_usage:
                 self._last_task_completed_at = time.monotonic()
-                self.show_task_bubble(ev, persist=False)
-                self.sim.trigger_task_celebration(float(ev.get("totalCostUsd") or 0.0))
+                self.bubble_event = ev
+                if not self.focus_mode:
+                    self.show_task_bubble(ev, persist=False)
+                    self.sim.trigger_task_celebration(float(ev.get("totalCostUsd") or 0.0))
                 self._refresh_active_scene(self._last_task_completed_at)
         except Exception as exc:
             _LOG.debug("Task event poll error: %s", exc)
@@ -365,84 +359,97 @@ class GeminiCatPetWindow(QWidget):
         hh = round({"full": self.BASE_HUD_FULL_H, "compact": self.BASE_HUD_COMPACT_H, "desk": self.BASE_HUD_DESK_H}.get(self.key_hud_mode, 10) * sc)
         return {"w": w, "h": bh + sh + max(0, hh - overlap), "bubble_h": bh, "stage_y": bh, "stage_h": sh, "hud_y": bh + sh - overlap, "hud_h": hh}
 
-    def _available_screen_tuple(self) -> tuple[int, int, int, int]:
-        screen = self.screen() or QApplication.primaryScreen()
+    def _all_available_screen_tuples(self) -> list[tuple[int, int, int, int]]:
+        out = [(g.x(), g.y(), g.width(), g.height()) for s in (QApplication.screens() or []) for g in (s.availableGeometry(),) if g.width() > 0 and g.height() > 0]
+        return out or [(0, 0, 1920, 1040)]
+
+    def _available_screen_tuple(self, global_pos: QPoint | None = None) -> tuple[int, int, int, int]:
+        screen = (QApplication.screenAt(global_pos) if global_pos is not None else None) or self.screen() or QApplication.primaryScreen()
         geo = screen.availableGeometry() if screen else None
         return (geo.x(), geo.y(), geo.width(), geo.height()) if geo is not None else (0, 0, 1920, 1040)
 
     def _apply_window_geometry(self, *, initial: bool = False) -> None:
-        old_geo, m, avail = self.geometry(), self._compute_layout_metrics(), self._available_screen_tuple()
+        old_geo, m, avail, all_screens = self.geometry(), self._compute_layout_metrics(), self._available_screen_tuple(), self._all_available_screen_tuples()
         ax, ay, aw, ah = avail
         if self.squeezed:
-            tx, ty = ax + aw - m["w"] - 14, ay + ah - m["h"]
+            cx, cy = clamp_position(ax + aw - m["w"] - 14, ay + ah - m["h"], m["w"], m["h"], avail)
         elif initial:
             sx, sy = self.config.state.get("x"), self.config.state.get("y")
-            tx, ty = (ax + aw - m["w"] - 16, ay + ah - m["h"] - 88) if (sx is None or sy is None) else (int(sx), int(sy))
+            cx, cy = clamp_position(ax + aw - m["w"] - 16, ay + ah - m["h"] - 88, m["w"], m["h"], avail) if (sx is None or sy is None) else clamp_position_screens(int(sx), int(sy), m["w"], m["h"], all_screens)
         elif self._saved_normal_pos is not None and old_geo.height() <= round(self.BASE_SQUEEZE_H * 1.5):
-            tx, ty = self._saved_normal_pos
+            cx, cy = clamp_position_screens(self._saved_normal_pos[0], self._saved_normal_pos[1], m["w"], m["h"], all_screens)
         else:
-            tx, ty = old_geo.x() + old_geo.width() - m["w"], old_geo.y() + old_geo.height() - m["h"]
-
-        cx, cy = clamp_position(tx, ty, m["w"], m["h"], avail)
-        self.setFixedSize(m["w"], m["h"])
-        self.move(cx, cy)
+            cx, cy = clamp_position_screens(old_geo.x() + old_geo.width() - m["w"], old_geo.y() + old_geo.height() - m["h"], m["w"], m["h"], all_screens)
+        self.setFixedSize(m["w"], m["h"]); self.move(cx, cy)
 
     def reset_to_bottom_right(self) -> None:
-        if self.squeezed:
-            self.set_squeezed(False, persist=True)
+        if self.squeezed: self.set_squeezed(False, persist=True)
         m, avail = self._compute_layout_metrics(), self._available_screen_tuple()
         cx, cy = clamp_position(avail[0] + avail[2] - m["w"] - 16, avail[1] + avail[3] - m["h"] - 88, m["w"], m["h"], avail)
-        self.move(cx, cy)
-        self._saved_normal_pos = (cx, cy)
-        self.config.update({"x": None, "y": None})
+        self.move(cx, cy); self._saved_normal_pos = (cx, cy); self.config.update({"x": None, "y": None})
         self.sim.set_whisper("已重置回右下角工作区喵 ✨", 2.4)
 
     def _apply_win32_click_through(self, enabled: bool) -> None:
-        if _user32 is None or not self.isVisible():
-            return
+        if _user32 is None or not self.isVisible(): return
         hwnd = int(self.winId())
-        if not hwnd:
-            return
+        if not hwnd: return
         ex_style = int(_get_win_long(hwnd, GWL_EXSTYLE)) | WS_EX_LAYERED
         _set_win_long(hwnd, GWL_EXSTYLE, (ex_style | WS_EX_TRANSPARENT) if enabled else (ex_style & ~WS_EX_TRANSPARENT))
         _user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS)
 
     def set_locked(self, locked: bool, *, toast: bool = True) -> None:
-        self.locked = bool(locked)
-        self.config.update({"locked": self.locked})
-        self._apply_win32_click_through(self.locked)
+        self.locked = bool(locked); self.config.update({"locked": self.locked}); self._apply_win32_click_through(self.locked)
         if toast:
             msg = "已锁定 · 穿透开启喵 (Ctrl+Shift+T 解锁)" if self.locked else "已解锁 · 左键拖动 / 滚轮缩放喵"
             self._lock_toast_override, self._lock_toast_until = msg, time.monotonic() + 2.8
-            self.sim.set_whisper(msg, 2.8, "happy" if not self.locked else "cozy")
+            self.sim.set_whisper(msg, 2.8, "happy" if not self.locked else "cozy", force=True)
         self.update()
+
+    def set_focus_mode(self, enabled: bool, *, toast: bool = True) -> None:
+        self.focus_mode = bool(enabled); self.config.update({"focus_mode": self.focus_mode}); self.sim.set_focus_mode(self.focus_mode)
+        if self.focus_mode and self.bubble_visible and not self.bubble_pinned:
+            self.bubble_visible = False; self._apply_window_geometry(initial=False)
+        if toast:
+            en = resolve_language(self.language) == "en"
+            msg = ("Focus Mode ON · quiet companion (Ctrl+Shift+D)" if en else "专注模式已开启 · 安静陪伴不打扰喵 (Ctrl+Shift+D)") if self.focus_mode else ("Focus Mode OFF · lively mode restored nya ✨" if en else "专注模式已关闭 · 恢复元气陪伴喵 ✨")
+            self.sim.set_whisper(msg, 2.6, "cozy" if self.focus_mode else "happy", force=True)
+        self.update()
+
+    def set_auto_hide_fullscreen(self, enabled: bool) -> None:
+        self.auto_hide_fullscreen = bool(enabled); self.config.update({"auto_hide_fullscreen": self.auto_hide_fullscreen})
+        if not self.auto_hide_fullscreen and self._hidden_by_fullscreen:
+            self._hidden_by_fullscreen = False
+            if not self._hidden_by_follow:
+                self.show()
+                if self.locked: self._apply_win32_click_through(True)
+        en = resolve_language(self.language) == "en"
+        msg = ("Fullscreen auto-hide ON nya ✨" if en else "全屏应用自动避让已开启喵 ✨") if self.auto_hide_fullscreen else ("Fullscreen auto-hide OFF nya" if en else "全屏应用自动避让已关闭喵")
+        self.sim.set_whisper(msg, 2.4, "happy", force=True); self.update()
+
+    def _check_companion_rank_up(self) -> None:
+        stats = self.typing_stats.load_stats()
+        rank_info = resolve_companion_rank(self._lifetime_tokens, int(stats.get("totalKeystrokes") or 0))
+        new_rank = int(rank_info["rank"])
+        if new_rank > self._companion_rank_seen:
+            self._companion_rank_seen = new_rank; self.config.update({"companion_rank_seen": new_rank})
+            if not self.focus_mode:
+                self.sim.spawn_sparkles(self.sim.anchor_head[0], self.sim.anchor_head[1], count=10, speed=46.0)
+                self.sim.set_whisper(format_companion_rank_whisper(rank_info, self.language), 3.8, "happy")
 
     def set_framing(self, framing: str) -> None:
-        if framing not in VALID_FRAMINGS:
-            return
-        if self.squeezed:
-            self.set_squeezed(False, persist=True)
-        self.framing = framing
-        self.config.update({"framing": framing})
-        self.sim.set_compact_perch(False)
-        if framing in ("full", "half", "micro"):
-            self.sim.set_camera_preset(framing)
-        self._apply_window_geometry(initial=False)
-        self.sim.set_whisper(f"已切换：{_FRAMING_LABELS.get(framing, framing)}喵", 2.2)
-        self.update()
+        if framing not in VALID_FRAMINGS: return
+        if self.squeezed: self.set_squeezed(False, persist=True)
+        self.framing = framing; self.config.update({"framing": framing}); self.sim.set_compact_perch(False)
+        if framing in ("full", "half", "micro"): self.sim.set_camera_preset(framing)
+        self._apply_window_geometry(initial=False); self.sim.set_whisper(f"已切换：{_FRAMING_LABELS.get(framing, framing)}喵", 2.2); self.update()
 
     def cycle_framing(self) -> None:
-        order = VALID_FRAMINGS
-        self.set_framing(order[(order.index(self.framing) + 1) % len(order) if self.framing in order else 0])
+        order = VALID_FRAMINGS; self.set_framing(order[(order.index(self.framing) + 1) % len(order) if self.framing in order else 0])
 
     def set_key_hud_mode(self, mode: str) -> None:
-        if mode not in VALID_KEY_HUD_MODES:
-            return
-        self.key_hud_mode = mode
-        self.config.update({"key_hud_mode": mode})
-        self._apply_window_geometry(initial=False)
-        self.sim.set_whisper(_HUD_LABELS.get(mode, mode), 2.2)
-        self.update()
+        if mode not in VALID_KEY_HUD_MODES: return
+        self.key_hud_mode = mode; self.config.update({"key_hud_mode": mode}); self._apply_window_geometry(initial=False)
+        self.sim.set_whisper(_HUD_LABELS.get(mode, mode), 2.2); self.update()
 
     def cycle_key_hud_mode(self) -> None:
         order = VALID_KEY_HUD_MODES; self.set_key_hud_mode(order[(order.index(self.key_hud_mode) + 1) % len(order)])
@@ -488,54 +495,35 @@ class GeminiCatPetWindow(QWidget):
         if self._stats_popup is None: self._stats_popup = TypingStatsPopup(self.typing_stats, language=self.language)
         if self._stats_popup.isVisible(): self._stats_popup.hide(); return
         self._cached_key_counts = dict(self.typing_stats.load_stats().get("keyCounts") or {})
-        self._stats_popup.refresh_stats(self.language); self._place_side_popup(self._stats_popup, 340, 310)
+        self._stats_popup.refresh_stats(self.language, lifetime_tokens=self._lifetime_tokens); self._place_side_popup(self._stats_popup, 340, 340)
 
     def set_milestone_override(self, stage_id: int | None) -> None:
-        self.milestone_override = None
-        self.config.update({"milestone_override": None})
-        self.sim.set_milestone_stage(resolve_milestone_stage(self._lifetime_tokens, override_id=None))
-        self.update()
+        self.milestone_override = None; self.config.update({"milestone_override": None})
+        self.sim.set_milestone_stage(resolve_milestone_stage(self._lifetime_tokens, override_id=None)); self.update()
 
     def set_scene_override(self, scene: str) -> None:
-        if scene not in VALID_SCENES:
-            return
-        self.scene_override = scene
-        self.config.update({"scene_override": scene})
-        self.sim.set_scene_override(scene)
-        self.sim.set_whisper(_SCENE_LABELS.get(scene, scene), 2.8, "happy" if scene != "night" else "cozy")
-        self.update()
+        if scene not in VALID_SCENES: return
+        self.scene_override = scene; self.config.update({"scene_override": scene}); self.sim.set_scene_override(scene)
+        self.sim.set_whisper(_SCENE_LABELS.get(scene, scene), 2.8, "happy" if scene != "night" else "cozy"); self.update()
 
     def set_squeezed(self, squeezed: bool, *, quote: str | None = None, persist: bool = True) -> None:
         target = bool(squeezed)
         if target and not self.squeezed:
-            pos = self.pos()
-            self._saved_normal_pos = (pos.x(), pos.y())
-            if persist:
-                self.config.update({"x": pos.x(), "y": pos.y()})
-        self.squeezed = target
-        self.sim.set_squeezed(target, quote=quote)
-        self.sim.set_compact_perch(False)
-        if persist:
-            self.config.update({"squeezed": self.squeezed})
-        self._apply_window_geometry(initial=False)
-        self.update()
+            pos = self.pos(); self._saved_normal_pos = (pos.x(), pos.y())
+            if persist: self.config.update({"x": pos.x(), "y": pos.y()})
+        self.squeezed = target; self.sim.set_squeezed(target, quote=quote); self.sim.set_compact_perch(False)
+        if persist: self.config.update({"squeezed": self.squeezed})
+        self._apply_window_geometry(initial=False); self.update()
 
     def set_auto_squeeze(self, enabled: bool) -> None:
-        self.auto_squeeze = bool(enabled)
-        self.config.update({"auto_squeeze": self.auto_squeeze})
-        self._last_auto_squeeze_decision = None
-        self.sim.set_whisper("已开启窄窗口自动避让挤出喵" if self.auto_squeeze else "已关闭自动避让挤出喵", 2.4)
-        self.update()
+        self.auto_squeeze = bool(enabled); self.config.update({"auto_squeeze": self.auto_squeeze}); self._last_auto_squeeze_decision = None
+        self.sim.set_whisper("已开启窄窗口自动避让挤出喵" if self.auto_squeeze else "已关闭自动避让挤出喵", 2.4); self.update()
 
     def replay_entrance(self) -> None:
-        if self.squeezed:
-            self.set_squeezed(False, persist=True)
+        if self.squeezed: self.set_squeezed(False, persist=True)
         if self.framing == "capsule":
-            self.framing = "full"
-            self.config.update({"framing": "full"})
-            self._apply_window_geometry(initial=False)
-        self.sim.start_entrance()
-        self.update()
+            self.framing = "full"; self.config.update({"framing": "full"}); self._apply_window_geometry(initial=False)
+        self.sim.start_entrance(); self.update()
 
     def _on_poll_inputs(self) -> None:
         if _user32 is None:
@@ -552,35 +540,52 @@ class GeminiCatPetWindow(QWidget):
         )
         is_agy = ("antigravity" in fg_title.lower()) or is_own
 
+        if self.auto_hide_fullscreen and not self._dragging and not is_own:
+            fs_active = is_fullscreen_app_active(fg_hwnd, fg_rect, own_hwnd=own_hwnd, own_pid=os.getpid(), fg_pid=fg_pid)
+            if fs_active and not self._hidden_by_fullscreen:
+                self._hidden_by_fullscreen = True
+                if self.isVisible(): self.hide()
+                self._sync_input_poll_interval(); return
+            if not fs_active and self._hidden_by_fullscreen:
+                self._hidden_by_fullscreen = False
+                if not self._hidden_by_follow:
+                    self.show()
+                    if self.locked: self._apply_win32_click_through(True)
         if self.follow_antigravity:
             if is_agy and self._hidden_by_follow:
                 self._hidden_by_follow = False
-                self.show()
-                if self.locked:
-                    self._apply_win32_click_through(True)
+                if not self._hidden_by_fullscreen:
+                    self.show()
+                    if self.locked: self._apply_win32_click_through(True)
             elif not is_agy and not self._hidden_by_follow and not self._dragging:
-                self._hidden_by_follow = True
-                self.hide()
-                return
+                self._hidden_by_follow = True; self.hide(); self._sync_input_poll_interval(); return
         if not self.isVisible():
-            return
-
+            self._sync_input_poll_interval(); return
         if self.auto_squeeze and not self._dragging and not is_own and fg_rect is not None and ("antigravity" in fg_title.lower()):
             screen = self.screen() or QApplication.primaryScreen()
-            dpr = float(screen.devicePixelRatio()) if screen is not None else 1.0
+            dpr = get_window_dpi_scale(fg_hwnd, fallback_dpr=float(screen.devicePixelRatio()) if screen is not None else 1.0)
             fg_logical = physical_rect_to_logical(fg_rect, dpr)
-            avail = self._available_screen_tuple()
-            base_w = self.BASE_STAGE_W
-            want_sq = should_auto_squeeze(fg_logical, avail, round(base_w * self.scale_factor), enabled=True, currently_squeezed=self.squeezed)
+            fg_center = QPoint(round(fg_logical[0] + fg_logical[2] * 0.5), round(fg_logical[1] + fg_logical[3] * 0.5)) if fg_logical is not None else None
+            want_sq = should_auto_squeeze(fg_logical, self._available_screen_tuple(fg_center), round(self.BASE_STAGE_W * self.scale_factor), enabled=True, currently_squeezed=self.squeezed)
             if want_sq != self._last_auto_squeeze_decision:
                 self._last_auto_squeeze_decision = want_sq
-                if want_sq != self.squeezed:
-                    self.set_squeezed(want_sq, persist=True)
+                if want_sq != self.squeezed: self.set_squeezed(want_sq, persist=True)
 
-        newly = self.sim.apply_extended_pressed_codes({m["code"] for m in EXTENDED_KEYS if _is_vk_down(int(m["vk"]))})
+        now_m = time.monotonic()
+        c_hwnd, c_pid, c_allow, c_at = self._last_key_poll_cache
+        if fg_hwnd != c_hwnd or fg_pid != c_pid or (now_m - c_at) >= 0.25:
+            c_allow = is_own or is_allowed_key_poll_foreground(fg_hwnd, fg_title, fg_pid, own_pid=os.getpid())
+            self._last_key_poll_cache = (fg_hwnd, fg_pid, c_allow, now_m)
+        allow_key_poll = bool(is_own or c_allow)
+        polled_codes = (
+            {m["code"] for m in EXTENDED_KEYS if _is_vk_down(int(m["vk"]))}
+            if allow_key_poll
+            else set()
+        )
+        newly = self.sim.apply_extended_pressed_codes(polled_codes)
         if newly:
             self._wake_anim_timer()
-        lb_now = _is_vk_down(VK_LBUTTON)
+        lb_now = _is_vk_down(VK_LBUTTON) if allow_key_poll else False
         if lb_now and not self._prev_lbutton and not self._dragging and self.mouse_tracking and not self.squeezed:
             self.sim.notify_mouse_click()
             self._wake_anim_timer()
@@ -589,36 +594,37 @@ class GeminiCatPetWindow(QWidget):
             self.typing_stats.record_key(code, fg_is_antigravity=is_agy)
         if self.typing_stats.flush():
             self._cached_key_counts = dict(self.typing_stats.load_stats().get("keyCounts") or {})
+            self._check_companion_rank_up()
             if self._stats_popup is not None and self._stats_popup.isVisible():
-                self._stats_popup.refresh_stats(self.language)
+                self._stats_popup.refresh_stats(self.language, lifetime_tokens=self._lifetime_tokens)
         ctrl, shift, alt = _is_vk_down(VK_CONTROL), _is_vk_down(VK_SHIFT), _is_vk_down(VK_MENU)
         for name, need_cs, need_alt, vk in _HOTKEY_SPECS:
             active = ((ctrl and shift) if need_cs else (alt and not ctrl if need_alt else True)) and _is_vk_down(vk)
             prev = self._hotkey_latched.get(name, False)
             self._hotkey_latched[name] = active
             if active and not prev:
+                self._wake_anim_timer()
                 self._handle_hotkey(name)
+        self._sync_input_poll_interval()
+
+    def _sync_input_poll_interval(self) -> None:
+        if not self.enable_global_hooks or not self._input_timer.isActive(): return
+        want_ms = compute_input_poll_interval_ms(self.sim, visible=self.isVisible(), hidden_by_follow=self._hidden_by_follow, hidden_by_fullscreen=self._hidden_by_fullscreen, dragging=self._dragging, focus_mode=self.focus_mode)
+        if want_ms != self._last_input_poll_ms:
+            self._last_input_poll_ms = want_ms; self._input_timer.setInterval(want_ms)
 
     def _handle_hotkey(self, name: str) -> None:
-        dispatch = {
-            "lock": lambda: self.set_locked(not self.locked),
-            "bubble": self.toggle_task_bubble,
-            "hud": self.cycle_key_hud_mode,
-            "frame": self.cycle_framing,
-            "squeeze": lambda: self.set_squeezed(not self.squeezed),
-            "goodnight": self.start_goodnight,
-            "exp5": self.sim.trigger_headpat,
-        }
-        if name in dispatch:
-            dispatch[name]()
+        dispatch = {"lock": lambda: self.set_locked(not self.locked), "focus": lambda: self.set_focus_mode(not self.focus_mode), "bubble": self.toggle_task_bubble, "hud": self.cycle_key_hud_mode, "frame": self.cycle_framing, "squeeze": lambda: self.set_squeezed(not self.squeezed), "goodnight": self.start_goodnight, "exp5": self.sim.trigger_headpat}
+        if name in dispatch: dispatch[name]()
         elif name in _EXP_PRESETS:
             mode, dur, q_zh, q_en = _EXP_PRESETS[name]
             self.sim.set_expression(mode, dur, q_en if resolve_language(self.language) == "en" else q_zh)
 
     def _wake_anim_timer(self) -> None:
         if self._last_anim_fps != 60:
-            self._last_anim_fps = 60
-            self._anim_timer.setInterval(16)
+            self._last_anim_fps = 60; self._anim_timer.setInterval(16)
+        if self.enable_global_hooks and self._input_timer.isActive() and self._last_input_poll_ms != 20:
+            self._last_input_poll_ms = 20; self._input_timer.setInterval(20)
 
     def _on_tick(self) -> None:
         now = time.monotonic()
@@ -679,6 +685,7 @@ class GeminiCatPetWindow(QWidget):
             whisper_active=bool(self._latest_frame.get("whisper_active")),
             bubble_visible=self.bubble_visible,
             gaze_settling=(now - self._last_cursor_change_at) < 0.6,
+            focus_mode=self.focus_mode,
         )
         if target_fps != self._last_anim_fps:
             self._last_anim_fps = target_fps
@@ -774,7 +781,13 @@ class GeminiCatPetWindow(QWidget):
             if delta.manhattanLength() > 4:
                 self._drag_moved = True
             m = self._compute_layout_metrics()
-            nx, ny = clamp_position(self._drag_start_pos.x() + delta.x(), self._drag_start_pos.y() + delta.y(), m["w"], m["h"], self._available_screen_tuple())
+            nx, ny = clamp_position_screens(
+                self._drag_start_pos.x() + delta.x(),
+                self._drag_start_pos.y() + delta.y(),
+                m["w"],
+                m["h"],
+                self._all_available_screen_tuples(),
+            )
             self.move(nx, ny)
             event.accept()
 
@@ -839,13 +852,17 @@ class GeminiCatPetWindow(QWidget):
     def hideEvent(self, event) -> None:  # noqa: N802
         for timer in (self._anim_timer, self._task_timer):
             if timer.isActive(): timer.stop()
-        if self._hidden_by_follow and self.enable_global_hooks: self._input_timer.setInterval(250)
-        elif self._input_timer.isActive(): self._input_timer.stop()
+        if (self._hidden_by_follow or self._hidden_by_fullscreen) and self.enable_global_hooks:
+            self._last_input_poll_ms = 300
+            self._input_timer.setInterval(300)
+        elif self._input_timer.isActive():
+            self._input_timer.stop()
         super().hideEvent(event)
     def showEvent(self, event) -> None:  # noqa: N802
         self._last_frame_at = time.monotonic()
         if not self._anim_timer.isActive(): self._anim_timer.start()
         if self.enable_global_hooks:
+            self._last_input_poll_ms = 20
             self._input_timer.setInterval(20)
             for t_obj in (self._input_timer, self._task_timer):
                 if not t_obj.isActive(): t_obj.start()

@@ -12,9 +12,11 @@ import {
   clearOwnerStyle,
   formatOwnerMirrorSnippet,
   getOwnerStylePayload,
+  isLoopbackEndpointUrl,
   maybeAutoDistillOwnerStyle,
   parsePersonaMarkdown,
   redactSecrets,
+  resolveAiProtocol,
   resolvePersonaMdPath,
   runAiDistill,
   sanitizeUserMessage,
@@ -44,6 +46,7 @@ test('sharedRules.json, i18n.json, and menuSpec.json expose defaultScale 0.9 and
   assert.equal(sharedRules.keyBubbleTtlMs, 1400);
   assert.equal(sharedRules.ownerStyle?.enabled, false);
   assert.equal(sharedRules.ownerStyle?.aiDistillEnabled, false);
+  assert.equal(sharedRules.ownerStyle?.autoDistillEnabled, false);
   assert.equal(sharedRules.ownerStyle?.dailyAiCap, 5);
   assert.equal(sharedRules.ownerStyle?.autoDistillMinNewTraces, 15);
   assert.equal(sharedRules.ownerStyle?.personaFilename, 'catgirl-persona.md');
@@ -519,6 +522,184 @@ test('sidecar HTTP /api/owner-style* endpoints enforce auth, hide secrets, broad
     abortCtrl.abort();
     await srv.close();
     await new Promise((r) => mockServer.close(r));
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('maybeAutoDistillOwnerStyle stays silent unless autoDistillEnabled is explicitly enabled, then caps snippets at 40', async () => {
+  const dataDir = makeTempDir('gcp-os-auto-data-');
+  const brainDir = makeTempDir('gcp-os-auto-brain-');
+  try {
+    const entries = Array.from({ length: 42 }, (_, idx) => ({
+      step_index: idx,
+      type: 'USER_INPUT',
+      created_at: new Date(Date.parse('2026-12-21T06:00:00Z') + idx * 1000).toISOString(),
+      content: `<USER_REQUEST>第${idx + 1}条测试风格消息~</USER_REQUEST>`,
+    }));
+    writeTranscript(brainDir, 'conv-auto-1', entries);
+
+    updateOwnerStyleConfig(dataDir, {
+      enabled: true,
+      noticeDismissed: true,
+      aiDistillEnabled: true,
+      aiApiKey: 'test-auto-key',
+      aiDailyCap: 5,
+    });
+    const scanRes = scanBrainForOwnerStyle({ dataDir, brainDir });
+    assert.equal(scanRes.payload.profile.totalTraces, 42);
+    assert.equal(scanRes.payload.config.autoDistillEnabled, false);
+
+    // 1) Even with 42 traces and API key, auto-distill MUST NOT fire while autoDistillEnabled is false.
+    let fetchCalls = 0;
+    const blocked = await maybeAutoDistillOwnerStyle({
+      dataDir,
+      minNewTraces: 15,
+      cooldownMs: 0,
+      fetchFn: async () => {
+        fetchCalls += 1;
+        throw new Error('must_not_call_fetch_when_auto_disabled');
+      },
+    });
+    assert.equal(blocked.triggered, false);
+    assert.equal(blocked.reason, 'auto_disabled');
+    assert.equal(fetchCalls, 0);
+
+    // 2) Only after explicit autoDistillEnabled: true does it trigger, sending at most 40 snippets.
+    updateOwnerStyleConfig(dataDir, { autoDistillEnabled: true });
+    let capturedPrompt = '';
+    const triggered = await maybeAutoDistillOwnerStyle({
+      dataDir,
+      minNewTraces: 15,
+      cooldownMs: 0,
+      fetchFn: async (_url, init) => {
+        fetchCalls += 1;
+        const body = JSON.parse(init.body);
+        capturedPrompt = body.contents[0].parts[0].text;
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: JSON.stringify({ tone: '简洁', catchphrases: [], sentenceStyle: '短句', topicNotes: '测试' }) }] } }],
+            usageMetadata: { totalTokenCount: 900 },
+          }),
+        };
+      },
+    });
+    assert.equal(triggered.triggered, true);
+    assert.equal(fetchCalls, 1);
+    const snippetLine = capturedPrompt.split('\n').find((line) => line.startsWith('Snippets: ')) || '';
+    const sentSnippets = JSON.parse(snippetLine.slice('Snippets: '.length));
+    assert.equal(sentSnippets.length, 40);
+    assert.ok(sentSnippets[0].includes('第3条'));
+    assert.ok(sentSnippets[39].includes('第42条'));
+
+    // 3) Turning aiDistillEnabled off also clears autoDistillEnabled.
+    const turnedOff = updateOwnerStyleConfig(dataDir, { aiDistillEnabled: false });
+    assert.equal(turnedOff.config.autoDistillEnabled, false);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('ownerStyle supports OpenAI & local Ollama endpoints without API key on loopback and enforces key on remote HTTPS', async () => {
+  const dataDir = makeTempDir('gcp-os-ollama-data-');
+  const brainDir = makeTempDir('gcp-os-ollama-brain-');
+  try {
+    assert.equal(isLoopbackEndpointUrl('http://127.0.0.1:11434/v1/chat/completions'), true);
+    assert.equal(isLoopbackEndpointUrl('http://localhost:11434/api/chat'), true);
+    assert.equal(isLoopbackEndpointUrl('https://api.openai.com/v1/chat/completions'), false);
+
+    assert.equal(resolveAiProtocol('http://127.0.0.1:11434/v1/chat/completions', 'auto'), 'openai');
+    assert.equal(resolveAiProtocol('http://localhost:11434/api/chat', 'auto'), 'openai');
+    assert.equal(resolveAiProtocol('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', 'auto'), 'gemini');
+    assert.equal(resolveAiProtocol('https://custom.local/proxy', 'openai'), 'openai');
+
+    writeTranscript(brainDir, 'conv-local-1', [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-21T07:00:00Z', content: '<USER_REQUEST>用本地 Ollama 帮我整理一下台词风格~</USER_REQUEST>' },
+    ]);
+
+    // Configure local Ollama OpenAI-compatible endpoint with NO API key and colon model name
+    const cfg = updateOwnerStyleConfig(dataDir, {
+      enabled: true,
+      noticeDismissed: true,
+      aiDistillEnabled: true,
+      aiProtocol: 'auto',
+      aiModel: 'qwen2.5:7b',
+      aiEndpoint: 'http://127.0.0.1:11434/v1/chat/completions',
+      aiApiKey: '',
+    });
+    assert.equal(cfg.config.aiModel, 'qwen2.5:7b');
+    assert.equal(cfg.config.aiProtocol, 'auto');
+    scanBrainForOwnerStyle({ dataDir, brainDir });
+
+    let capturedReq = null;
+    const openAiRes = await runAiDistill({
+      dataDir,
+      confirmTokenCost: true,
+      fetchFn: async (url, init) => {
+        capturedReq = { url, headers: init.headers, body: JSON.parse(init.body) };
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    tone: '本地轻量俏皮',
+                    catchphrases: ['喵呜'],
+                    sentenceStyle: '短句直给',
+                    topicNotes: '本地模型协作',
+                    customLines: { headpat: ['本地大脑运转中喵~'] },
+                  }),
+                },
+              },
+            ],
+            usage: { prompt_tokens: 420, completion_tokens: 180, total_tokens: 600 },
+          }),
+        };
+      },
+    });
+    assert.equal(openAiRes.ok, true);
+    assert.equal(openAiRes.tokensUsed, 600);
+    assert.equal(openAiRes.profile.aiProfileSummary.tone, '本地轻量俏皮');
+    assert.equal(capturedReq.body.model, 'qwen2.5:7b');
+    assert.equal(capturedReq.body.messages[0].role, 'user');
+    assert.equal(capturedReq.headers.Authorization, undefined, 'loopback request without key should not emit empty Authorization header');
+
+    // Native Ollama /api/chat format also works and parses prompt_eval_count + eval_count
+    const ollamaRes = await runAiDistill({
+      dataDir,
+      confirmTokenCost: true,
+      endpoint: 'http://localhost:11434/api/chat',
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        assert.equal(body.format, 'json');
+        assert.equal(body.stream, false);
+        return {
+          ok: true,
+          json: async () => ({
+            message: { content: JSON.stringify({ tone: 'Ollama原生', catchphrases: [], sentenceStyle: '清爽', topicNotes: '本地' }) },
+            prompt_eval_count: 300,
+            eval_count: 150,
+          }),
+        };
+      },
+    });
+    assert.equal(ollamaRes.ok, true);
+    assert.equal(ollamaRes.tokensUsed, 450);
+
+    // Remote HTTPS endpoint without API key must still be rejected
+    const remoteNoKey = await runAiDistill({
+      dataDir,
+      confirmTokenCost: true,
+      endpoint: 'https://api.openai.com/v1/chat/completions',
+      apiKey: '',
+      fetchFn: async () => { throw new Error('must_not_fetch_remote_without_key'); },
+    });
+    assert.equal(remoteNoKey.ok, false);
+    assert.equal(remoteNoKey.error, 'missing_api_key');
+  } finally {
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(brainDir, { recursive: true, force: true });
   }

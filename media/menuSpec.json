@@ -15,6 +15,7 @@
       ]
     },
     { "id": "lock", "zh": "锁定位置（鼠标穿透）", "en": "Lock (click-through)", "key": "Ctrl+Shift+T" },
+    { "id": "focusMode", "zh": "专注模式（勿扰）", "en": "Focus Mode (DND)", "key": "Ctrl+Shift+D" },
     { "id": "visible", "zh": "显示桌宠", "en": "Show pet", "only": "desktop" },
     { "id": "toggleCapsule", "zh": "切换胶囊模式", "en": "Toggle capsule", "only": "overlay" },
     { "type": "sep" },
@@ -126,6 +127,7 @@
         },
         { "type": "sep" },
         { "id": "followAntigravity", "zh": "仅在 Antigravity 前台显示", "en": "Only with Antigravity", "only": "desktop" },
+        { "id": "autoHideFullscreen", "zh": "全屏应用自动避让", "en": "Auto-hide on fullscreen", "only": "desktop" },
         { "id": "reset", "zh": "重置位置", "en": "Reset position" }
       ]
     },

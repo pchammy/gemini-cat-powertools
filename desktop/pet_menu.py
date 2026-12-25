@@ -8,7 +8,7 @@ from typing import Any
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QAction
-from PyQt6.QtWidgets import QMenu
+from PyQt6.QtWidgets import QMenu, QSystemTrayIcon
 
 from pet_core import IDLE_MICRO_ACTIONS, resolve_language
 
@@ -140,6 +140,10 @@ def _owner_style_status_text(window: Any) -> str:
 def _build_handlers(window: Any) -> dict[str, dict[str, Any]]:
     return {
         "lock": {"run": lambda: window.set_locked(not window.locked), "checked": bool(window.locked)},
+        "focusMode": {
+            "run": lambda: window.set_focus_mode(not getattr(window, "focus_mode", False)),
+            "checked": bool(getattr(window, "focus_mode", False)),
+        },
         "taskBubble": {"run": window.toggle_task_bubble, "checked": bool(window.bubble_visible)},
         "framing": {"select": window.set_framing, "current": window.framing},
         "scalePreset": {
@@ -195,6 +199,10 @@ def _build_handlers(window: Any) -> dict[str, dict[str, Any]]:
         "followAntigravity": {
             "run": lambda: window._toggle_follow_antigravity(not window.follow_antigravity),
             "checked": bool(window.follow_antigravity),
+        },
+        "autoHideFullscreen": {
+            "run": lambda: window.set_auto_hide_fullscreen(not getattr(window, "auto_hide_fullscreen", True)),
+            "checked": bool(getattr(window, "auto_hide_fullscreen", True)),
         },
         "reset": {"run": window.reset_to_bottom_right},
         "privacy": {"run": window.show_privacy_notice},
@@ -280,3 +288,27 @@ def populate_pet_context_menu(menu: QMenu, window: Any) -> None:
     _apply_liquid_glass_menu(menu)
     lang = resolve_language(getattr(window, "language", "auto"))
     _render_entries(menu, _MENU_SPEC.get("root", ()), _build_handlers(window), window, lang)
+
+
+def setup_pet_tray_icon(window: Any) -> QSystemTrayIcon | None:
+    """Attach a shared-spec system tray icon to the desktop pet window."""
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        return None
+    tray = QSystemTrayIcon(window.avatar_icon, window)
+    tray.setToolTip("Gemini Cat 悬浮桌宠 (Ctrl+Shift+T 锁定穿透 / Ctrl+Shift+D 专注模式)")
+
+    def _on_activated(reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            if window.isVisible():
+                window.set_locked(not window.locked)
+            else:
+                window.show()
+                window.raise_()
+
+    tray.activated.connect(_on_activated)
+    menu = QMenu(window)
+    menu.aboutToShow.connect(lambda: populate_pet_context_menu(menu, window))
+    populate_pet_context_menu(menu, window)
+    tray.setContextMenu(menu)
+    tray.show()
+    return tray

@@ -479,10 +479,19 @@ function buildHostHtml(bootstrapJson) {
     };
   </script>
   <script src="/media/catRigManifest.js"></script>
+  <script src="/media/live2dRigCore.js"></script>
+  <script src="/media/live2dRigDeform.js"></script>
+  <script src="/media/live2dRigBackends.js"></script>
   <script src="/media/live2dRig.js"></script>
   <script>
     window.__GEMINI_CAT_BOOTSTRAP__ = ${bootstrapJson};
   </script>
+  <script src="/media/floatingOverlayOwnerQuotaUi.js"></script>
+  <script src="/media/floatingOverlayTodoUi.js"></script>
+  <script src="/media/floatingOverlayRoam.js"></script>
+  <script src="/media/floatingOverlayHands.js"></script>
+  <script src="/media/floatingOverlayProps.js"></script>
+  <script src="/media/floatingOverlayMenuUi.js"></script>
   <script src="/media/floatingOverlay.js"></script>
 </body>
 </html>`;

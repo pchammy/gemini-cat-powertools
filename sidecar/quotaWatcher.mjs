@@ -54,6 +54,16 @@ export function readQuotaSamples(samplesPath = getDefaultQuotaSamplesPath()) {
   return Array.isArray(data) ? data : [];
 }
 
+export function getQuotaSourceStatus(samplesPath = getDefaultQuotaSamplesPath()) {
+  const resolved = samplesPath || '';
+  return {
+    available: Boolean(resolved && existsSync(resolved)),
+    path: resolved,
+    source: 'agy-powertools',
+    envOverride: 'AGY_QUOTA_SAMPLES_PATH',
+  };
+}
+
 function classifySampleId(rawId) {
   const lower = String(rawId || '').trim().toLowerCase();
   if (!lower) return null;

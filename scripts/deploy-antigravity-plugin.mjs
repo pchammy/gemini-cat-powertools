@@ -84,10 +84,19 @@ const RUNTIME_MEDIA = [
   'panel.html',
   'catRigManifest.js',
   'gemini-cat-atlas.webp',
+  'floatingOverlayOwnerQuotaUi.js',
+  'floatingOverlayTodoUi.js',
+  'floatingOverlayRoam.js',
+  'floatingOverlayHands.js',
+  'floatingOverlayProps.js',
+  'floatingOverlayMenuUi.js',
   'floatingOverlay.js',
   'menuSpec.json',
   'sharedRules.json',
   'i18n.json',
+  'live2dRigCore.js',
+  'live2dRigDeform.js',
+  'live2dRigBackends.js',
   'live2dRig.js',
 ];
 const OPTIONAL_MEDIA = [
@@ -122,7 +131,20 @@ if (existsSync(avatarSrc)) {
 }
 
 cpSync(join(REPO_ROOT, 'hooks', 'task-complete-hook.mjs'), join(HOOKS_DIR, 'task-complete-hook.mjs'));
-for (const f of ['atomicFs.mjs', 'server.mjs', 'telemetry.mjs', 'keyMonitor.mjs', 'nativeOverlayHost.mjs', 'typingStats.mjs', 'ownerStyle.mjs', 'quotaWatcher.mjs']) {
+for (const f of [
+  'atomicFs.mjs',
+  'server.mjs',
+  'telemetry.mjs',
+  'telemetryShared.mjs',
+  'telemetryState.mjs',
+  'telemetryIncomplete.mjs',
+  'telemetryIncompleteAnalysis.mjs',
+  'keyMonitor.mjs',
+  'nativeOverlayHost.mjs',
+  'typingStats.mjs',
+  'ownerStyle.mjs',
+  'quotaWatcher.mjs',
+]) {
   cpSync(join(REPO_ROOT, 'sidecar', f), join(SIDECAR_DIR, f));
 }
 const popupSrc = join(REPO_ROOT, 'desktop', 'quota_bubble_popup.py');

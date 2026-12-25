@@ -1,9 +1,10 @@
-// Gemini Cat PowerTools v1.0.0 — WebGL2 ArtMesh + Cubism-Param Antigravity In-Page Gemini Cat (Gemini 娘) Overlay
+// Gemini Cat PowerTools v1.0.1 — WebGL2 ArtMesh + Cubism-Param Antigravity In-Page Gemini Cat (Gemini 娘) Overlay
 // Dual-canvas WebGL2/2D, 16 idle micro-actions, compact perch mode, lip-sync, drag inertia & squash-stretch, ZH/EN i18n.
 (function (root) {
   'use strict';
+  let _part_ownerQuota;
 
-  const OVERLAY_VERSION = '1.0.0';
+  const OVERLAY_VERSION = '1.0.1';
   const OVERLAY_THEME = 'light-starry';
   const DEFAULT_SCALE = 0.9;
   const MIN_SCALE = 0.35;
@@ -109,6 +110,29 @@
     },
   ];
 
+  const COMPANION_RANKS = [
+    { rank: 1, minScore: 0, badge: '✦', zh: '星尘初遇', en: 'Stardust Sprout', accent: '#60a5fa' },
+    { rank: 2, minScore: 150_000, badge: '✧', zh: '星辉共振', en: 'Starlight Sync', accent: '#818cf8' },
+    { rank: 3, minScore: 600_000, badge: '★', zh: '极光协奏', en: 'Aurora Ensemble', accent: '#a855f7' },
+    { rank: 4, minScore: 2_000_000, badge: '❖', zh: '银河星咏', en: 'Galaxy Chanter', accent: '#ec4899' },
+    { rank: 5, minScore: 8_000_000, badge: '♕', zh: '苍穹星神', en: 'Celestial Sovereign', accent: '#f59e0b' },
+  ];
+
+  function resolveCompanionRank(lifetimeTokens, totalKeystrokes = 0) {
+    const tok = Math.max(0, Math.round(Number(lifetimeTokens) || 0));
+    const keys = Math.max(0, Math.round(Number(totalKeystrokes) || 0));
+    const score = tok + keys * 40;
+    let curIdx = 0;
+    for (let i = 0; i < COMPANION_RANKS.length; i++) {
+      if (score >= COMPANION_RANKS[i].minScore) curIdx = i;
+    }
+    const cur = COMPANION_RANKS[curIdx];
+    const isMax = curIdx >= COMPANION_RANKS.length - 1;
+    const nextScore = isMax ? cur.minScore : COMPANION_RANKS[curIdx + 1].minScore;
+    const progress = isMax ? 1 : clamp((score - cur.minScore) / Math.max(1, nextScore - cur.minScore), 0, 1);
+    return { ...cur, score, nextRankScore: nextScore, progress, isMax };
+  }
+
   const I18N = {
     zh: {
       stage1Name: 'Lv.1 星尘幼猫 (9-10岁)',
@@ -153,6 +177,11 @@
       bugBonk: '啪叽!',
       lockedWhisper: '已锁定 · 穿透开启 (Ctrl+Shift+T 解锁)',
       unlockedWhisper: '已解锁 · 可左键拖动，设置菜单或重置按钮可调大小',
+      focusOnWhisper: '专注勿扰已开启 · 静默陪伴中 (Ctrl+Shift+D 退出)',
+      focusOffWhisper: '专注勿扰已关闭 · 恢复日常互动喵 ✨',
+      rankUpWhisper: '{badge} 羁绊晋升 Lv.{rank}「{title}」喵！无衰减永久累计 ✨',
+      rankMaxLabel: '已满阶 · 永不衰减',
+      rankNextFmt: '距下阶 {pct}% · 零衰减',
       scaleWhisper: '已切换尺寸为 {pct}% 喵 ✨',
       skinAutoWhisper: '已切换随成长切换形态（Lv.1-2 Q版 / Lv.3-4 成年）喵 ✨',
       skinAdultWhisper: '已固定为成年星穹形态喵 ✨ 今天也要优雅写代码~',
@@ -243,6 +272,11 @@
       bugBonk: 'Bonk!',
       lockedWhisper: 'Locked · Click-through active (Ctrl+Shift+T to unlock)',
       unlockedWhisper: 'Unlocked · Drag to move, resize in Settings or Reset button',
+      focusOnWhisper: 'Focus Mode (DND) ON · Quietly keeping company (Ctrl+Shift+D to exit)',
+      focusOffWhisper: 'Focus Mode OFF · Daily interactions restored ✨',
+      rankUpWhisper: '{badge} Companion Rank Up: Lv.{rank} {title}! Permanent zero-decay progress ✨',
+      rankMaxLabel: 'MAX · Zero decay',
+      rankNextFmt: '{pct}% to next · Zero decay',
       scaleWhisper: 'Size set to {pct}% nya ✨',
       skinAutoWhisper: 'Switched to Auto form by level (Lv.1-2 Chibi / Lv.3-4 Adult) ✨',
       skinAdultWhisper: 'Locked to Adult form~ Elegant coding mode ✨',
@@ -789,8 +823,8 @@
     return next;
   }
   function pickOwnerCustomLine(action, vars = {}) {
-    if (typeof ownerStyleData === 'undefined' || !ownerStyleData?.config?.enabled) return '';
-    const rawPool = ownerStyleData?.profile?.customLines?.[action];
+    if ((_part_ownerQuota ? typeof _part_ownerQuota.ownerStyleData : 'undefined') === 'undefined' || !(_part_ownerQuota?.ownerStyleData)?.config?.enabled) return '';
+    const rawPool = (_part_ownerQuota?.ownerStyleData)?.profile?.customLines?.[action];
     if (!Array.isArray(rawPool) || rawPool.length === 0) return '';
     const pool = rawPool.map((x) => String(x || '').trim()).filter(Boolean);
     if (!pool.length) return '';
@@ -1054,6 +1088,12 @@
     .gcp-wpm-pill.is-on{display:inline-flex;align-items:center;gap:4px}
     .gcp-wpm-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;padding:5px 10px;border-radius:10px;background:rgba(255,255,255,.48);border:1px solid rgba(255,255,255,.68);font-size:11.5px;font-weight:600;color:var(--lg-ink-soft);box-shadow:0 0 0 0.5px rgba(15,23,42,.06),inset 0 1px 0 rgba(255,255,255,.78)}
     .gcp-wpm-item strong{font-family:Consolas,ui-monospace,monospace;font-size:12.5px;font-weight:800;color:var(--lg-ink)}
+    .gcp-rank-row{display:flex;flex-direction:column;gap:4px;margin-top:6px;padding:6px 10px;border-radius:10px;background:rgba(255,255,255,.52);border:1px solid rgba(255,255,255,.72);font-size:11.5px;color:var(--lg-ink);box-shadow:0 0 0 0.5px rgba(15,23,42,.06),inset 0 1px 0 rgba(255,255,255,.80)}
+    .gcp-rank-head{display:flex;align-items:center;justify-content:space-between;gap:6px}
+    .gcp-rank-title{font-weight:700}
+    .gcp-rank-sub{font-size:10.5px;color:var(--lg-ink-soft);font-weight:600}
+    .gcp-rank-track{height:5px;border-radius:999px;background:rgba(15,23,42,.08);overflow:hidden}
+    .gcp-rank-fill{height:100%;border-radius:999px;transition:width 240ms ease}
 
     .gcp-whisper{position:absolute;bottom:calc(100% + var(--gcp-rail-h, 52px) + var(--gcp-above-hud, 0px));right:12px;margin:0;z-index:20;width:max-content;max-width:min(272px,calc(100vw - 36px));box-sizing:border-box;padding:8px 14px;border-radius:18px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);font-size:13px;font-weight:600;line-height:1.42;white-space:normal;word-break:break-word;text-wrap:pretty;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow);pointer-events:none;display:none}
     .gcp-whisper.is-on{display:block}
@@ -1233,7 +1273,7 @@
   statsPop.className = 'gcp-stats-pop';
   statsPop.setAttribute('role', 'dialog');
   statsPop.setAttribute('aria-label', '✦ 星穹英文字母统计');
-  statsPop.innerHTML = `<div class="gcp-scard"><div class="gcp-shead"><span class="gcp-stitle" id="gcp-stitle">✦ 星穹英文字母统计</span><div class="gcp-sctrls"><button type="button" class="gcp-btn" id="gcp-sc-today">今日</button><button type="button" class="gcp-btn is-on" id="gcp-sc-all">累计</button><button type="button" class="gcp-btn" id="gcp-sc-close" aria-label="关闭统计">×</button></div></div><div class="gcp-grid" style="margin-top:8px"><div class="gcp-mc"><span class="gcp-mlbl" id="gcp-slbl-chars">累计英文</span><span class="gcp-mval" id="gcp-sval-chars">0 字母</span><span class="gcp-msub" id="gcp-ssub-chars">今日 0 字母</span></div><div class="gcp-mc"><span class="gcp-mlbl" id="gcp-slbl-keys">总击键</span><span class="gcp-mval" id="gcp-sval-keys">0 击</span><span class="gcp-msub" id="gcp-ssub-keys">今日 0 次</span></div><div class="gcp-mc usd"><span class="gcp-mlbl" id="gcp-slbl-top">最常用</span><span class="gcp-mval" id="gcp-sval-top">-</span><span class="gcp-msub" id="gcp-ssub-top">0 次</span></div></div><div class="gcp-wpm-row"><span class="gcp-wpm-item"><span id="gcp-slbl-wpm">⚡ 实时 WPM:</span> <strong id="gcp-sval-wpm">0</strong></span><span class="gcp-wpm-item"><span id="gcp-slbl-peak-wpm">🏆 峰值 WPM:</span> <strong id="gcp-sval-peak-wpm">0</strong></span></div><div class="gcp-stabs"><button type="button" class="gcp-stab is-on" id="gcp-tab-chars">英文字母</button><button type="button" class="gcp-stab" id="gcp-tab-keys">物理按键</button></div><div class="gcp-srank" id="gcp-srank"></div><div class="gcp-sfoot"><span id="gcp-sfoot-note">仅统计英文字母 (含拼音打字) · 不统计中文</span><button type="button" class="gcp-btn danger" id="gcp-sc-reset">清空统计</button></div></div>`;
+  statsPop.innerHTML = `<div class="gcp-scard"><div class="gcp-shead"><span class="gcp-stitle" id="gcp-stitle">✦ 星穹英文字母统计</span><div class="gcp-sctrls"><button type="button" class="gcp-btn" id="gcp-sc-today">今日</button><button type="button" class="gcp-btn is-on" id="gcp-sc-all">累计</button><button type="button" class="gcp-btn" id="gcp-sc-close" aria-label="关闭统计">×</button></div></div><div class="gcp-grid" style="margin-top:8px"><div class="gcp-mc"><span class="gcp-mlbl" id="gcp-slbl-chars">累计英文</span><span class="gcp-mval" id="gcp-sval-chars">0 字母</span><span class="gcp-msub" id="gcp-ssub-chars">今日 0 字母</span></div><div class="gcp-mc"><span class="gcp-mlbl" id="gcp-slbl-keys">总击键</span><span class="gcp-mval" id="gcp-sval-keys">0 击</span><span class="gcp-msub" id="gcp-ssub-keys">今日 0 次</span></div><div class="gcp-mc usd"><span class="gcp-mlbl" id="gcp-slbl-top">最常用</span><span class="gcp-mval" id="gcp-sval-top">-</span><span class="gcp-msub" id="gcp-ssub-top">0 次</span></div></div><div class="gcp-wpm-row"><span class="gcp-wpm-item"><span id="gcp-slbl-wpm">⚡ 实时 WPM:</span> <strong id="gcp-sval-wpm">0</strong></span><span class="gcp-wpm-item"><span id="gcp-slbl-peak-wpm">🏆 峰值 WPM:</span> <strong id="gcp-sval-peak-wpm">0</strong></span></div><div class="gcp-rank-row" id="gcp-rank-row"><div class="gcp-rank-head"><span class="gcp-rank-title" id="gcp-rank-title">✦ Lv.1 星尘初遇</span><span class="gcp-rank-sub" id="gcp-rank-sub">0%</span></div><div class="gcp-rank-track"><div class="gcp-rank-fill" id="gcp-rank-fill" style="width:0%"></div></div></div><div class="gcp-stabs"><button type="button" class="gcp-stab is-on" id="gcp-tab-chars">英文字母</button><button type="button" class="gcp-stab" id="gcp-tab-keys">物理按键</button></div><div class="gcp-srank" id="gcp-srank"></div><div class="gcp-sfoot"><span id="gcp-sfoot-note">仅统计英文字母 (含拼音打字) · 不统计中文</span><button type="button" class="gcp-btn danger" id="gcp-sc-reset">清空统计</button></div></div>`;
 
   const squeezeBubble = document.createElement('button');
   squeezeBubble.type = 'button';
@@ -1636,6 +1676,8 @@
     framing: ['full', 'half', 'micro', 'capsule'].includes(INITIAL_STATE.framing) ? INITIAL_STATE.framing : 'full',
     keyHudMode: ['desk', 'compact', 'full', 'bubble', 'hidden'].includes(INITIAL_STATE.keyHudMode) ? INITIAL_STATE.keyHudMode : 'desk',
     locked: Boolean(INITIAL_STATE.locked),
+    focusMode: Boolean(INITIAL_STATE.focusMode),
+    companionRankSeen: Math.max(1, Math.round(Number(INITIAL_STATE.companionRankSeen) || 1)),
     autoSqueeze: INITIAL_STATE.autoSqueeze !== false,
     autoComposerRoam: INITIAL_STATE.autoComposerRoam !== false,
     squeezed: Boolean(INITIAL_STATE.squeezed),
@@ -1658,583 +1700,112 @@
 
   let latestAgentState = INITIAL_AGENT_STATE;
   let latestQuotaSnapshot = INITIAL_QUOTA;
-  function isSmallScaleSimplified() {
-    const threshold = Number(SHARED_RULES.smallScaleSimplifyThreshold ?? 0.9);
-    return Number(state.scale || DEFAULT_SCALE) < threshold;
-  }
-  function renderAgentBadge() {
-    const st = String(latestAgentState?.state || 'idle');
-    if (st === 'idle' || state.squeezed) {
-      agentBadgeEl.classList.remove('is-on');
-      return;
-    }
-    const en = getLocale() === 'en';
-    const labels = {
-      thinking: en ? 'Thinking' : '思考中',
-      running_tool: en ? 'Tool' : '调用工具',
-      waiting_approval: en ? 'Approve' : '待你审批',
-      error: en ? 'Error' : '任务报错',
-      done: en ? 'Done' : '已完成',
-    };
-    agentBadgeEl.dataset.state = st;
-    agentBadgeEl.innerHTML = `<span class="gcp-agent-dot"></span><span>${escHtml(labels[st] || st)}</span>`;
-    agentBadgeEl.title = latestAgentState?.detail || (latestAgentState?.conversationId ? `/c/${latestAgentState.conversationId}` : '');
-    agentBadgeEl.classList.add('is-on');
-  }
-  agentBadgeEl.addEventListener('click', (e) => {
-    e.stopPropagation();
-    const cid = String(latestAgentState?.conversationId || '').trim();
-    if (!cid || !/^[a-zA-Z0-9_-]{6,128}$/.test(cid)) return;
-    const link = document.querySelector(`a[href*="/c/${cid}"]`);
-    if (link && typeof link.click === 'function') { link.click(); return; }
-    try { root.location.assign(`/c/${cid}`); } catch (err) { logSwallowed('jumpConversation', err); }
-  });
-  function quotaColor(f) {
-    const warn = Number(SHARED_RULES.quotaWarnFraction ?? 0.2);
-    const crit = Number(SHARED_RULES.quotaCriticalFraction ?? 0.05);
-    if (f <= crit) return '#e11d48';
-    if (f <= warn) return '#d97706';
-    return '#0ea5e9';
-  }
-  function renderQuotaRing() {
-    const gem = latestQuotaSnapshot?.gemini || {};
-    const q5 = gem['5h']?.fraction;
-    const qw = gem.weekly?.fraction;
-    if (typeof q5 !== 'number' && typeof qw !== 'number') {
-      quotaWrapEl.classList.remove('is-on');
-      return;
-    }
-    const cOut = 2 * Math.PI * 8.5, cIn = 2 * Math.PI * 5.2;
-    const wFrac = typeof qw === 'number' ? clamp(qw, 0, 1) : 0;
-    const hFrac = typeof q5 === 'number' ? clamp(q5, 0, 1) : 0;
-    const pct = `${Math.round((typeof q5 === 'number' ? hFrac : wFrac) * 100)}%`;
-    const usdVal = Number(lastTaskEvent?.totalCostUsd || 0);
-    const usdPart = usdVal > 0 ? `$${usdVal.toFixed(usdVal < 0.1 ? 3 : 2)}·` : '';
-    const svg = `<svg width="20" height="20" viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8.5" fill="none" stroke="rgba(148,163,184,.35)" stroke-width="2.2"/><circle cx="11" cy="11" r="8.5" fill="none" stroke="${quotaColor(wFrac)}" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="${(wFrac * cOut).toFixed(1)} ${cOut.toFixed(1)}" transform="rotate(-90 11 11)"/><circle cx="11" cy="11" r="5.2" fill="none" stroke="rgba(148,163,184,.3)" stroke-width="2"/><circle cx="11" cy="11" r="5.2" fill="none" stroke="${quotaColor(hFrac)}" stroke-width="2" stroke-linecap="round" stroke-dasharray="${(hFrac * cIn).toFixed(1)} ${cIn.toFixed(1)}" transform="rotate(-90 11 11)"/></svg>`;
-    quotaWrapEl.innerHTML = `${svg}<span>${escHtml(usdPart + pct)}</span>`;
-    quotaWrapEl.title = `5h: ${typeof q5 === 'number' ? Math.round(hFrac * 100) + '%' : '-'} · weekly: ${typeof qw === 'number' ? Math.round(wFrac * 100) + '%' : '-'}`;
-    quotaWrapEl.classList.add('is-on');
-  }
-  function showPrivacyNotice() {
-    const en = getLocale() === 'en';
-    const pver = Number(SHARED_RULES.privacyNoticeVersion || 1);
-    privacyModalEl.innerHTML = `<div class="gcp-privacy-title">${en ? 'About & Privacy · Gemini Cat' : '关于与隐私说明 · Gemini 娘'}</div><div class="gcp-privacy-body">${en ? '1. Keystrokes are counted locally for animation & typing stats only (never uploaded).<br>2. Personalized memory & custom .md persona are OFF by default; turning them ON requires an explicit declaration and may consume Antigravity / Gemini AI tokens when AI distill is enabled. You can turn it OFF anytime to revert to stock lines.<br>3. This in-page overlay uses Chromium CDP injection scoped to main hub pages (advanced feature; disable anytime if policy forbids CDP).<br>4. Agent status & quota rings read local plugin files only.' : '1. 按键监听仅在本地驱动动画与统计次数，不上传明文内容。<br>2. 专属记忆与 .md 人设默认关闭；开启前需先同意声明，开启后可在本地记录说话习惯并在开启 AI 提炼时消耗 Antigravity / Gemini Token，随时关闭即立刻退回原生台词。<br>3. 页面内浮层通过 Chromium CDP 注入，仅作用域为主站对话页（属高级机制；如受策略限制请关闭）。<br>4. Agent 状态徽章与配额环仅读取本机插件状态文件。'}</div><div class="gcp-privacy-actions"><button type="button" class="gcp-btn is-on" id="gcp-privacy-ok">${en ? 'Got it' : '我知道了'}</button></div>`;
-    privacyModalEl.classList.add('is-open');
-    ownerNoticeEl.classList.toggle('is-below-privacy', true);
-    privacyModalEl.querySelector('#gcp-privacy-ok')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      privacyModalEl.classList.remove('is-open');
-      ownerNoticeEl.classList.toggle('is-below-privacy', false);
-      saveState({ privacyNoticeShown: true, privacyNoticeVersion: pver });
-    });
-  }
-
-  // Owner Memory & Custom .md Persona (OFF by default; explicit opt-in declaration + .md hot-reload + optional AI distill)
-  const OWNER_STYLE_DEFAULTS = (SHARED_RULES.ownerStyle && typeof SHARED_RULES.ownerStyle === 'object') ? SHARED_RULES.ownerStyle : {};
-  let ownerStyleData = {
-    config: {
-      enabled: Boolean(OWNER_STYLE_DEFAULTS.enabled),
-      noticeDismissed: Boolean(OWNER_STYLE_DEFAULTS.noticeSeen),
-      aiDistillEnabled: Boolean(OWNER_STYLE_DEFAULTS.aiDistillEnabled),
-      aiModel: String(OWNER_STYLE_DEFAULTS.aiModel || 'gemini-2.5-flash'),
-      aiDailyCap: Number(OWNER_STYLE_DEFAULTS.dailyAiCap ?? 5),
-      aiDailyCount: 0,
-      aiDayKey: '',
-      aiEstimatedTokensPerRun: Number(OWNER_STYLE_DEFAULTS.aiEstimatedTokensPerRun ?? 1800),
-      hasApiKey: false,
-      hasCustomEndpoint: false,
-      maxTraces: Number(OWNER_STYLE_DEFAULTS.maxTraces ?? 200),
-    },
-    profile: {
-      version: 1,
-      enabled: Boolean(OWNER_STYLE_DEFAULTS.enabled),
-      noticeDismissed: Boolean(OWNER_STYLE_DEFAULTS.noticeSeen),
-      totalTraces: 0,
-      lastUpdatedAt: null,
-      recentTraces: [],
-      recentTopics: [],
-      topPhrases: [],
-      fillers: [],
-      punctuationProfile: { tildeRate: 0, exclaimRate: 0, ellipsisRate: 0, questionRate: 0, periodRate: 0 },
-      avgLen: 0,
-      activeHours: {},
-      stylePromptHint: '',
-      tokenMode: 'off',
-      aiProfileSummary: null,
-      customLines: {},
-      personaPath: '',
-      personaExists: false,
-      personaUpdatedAt: null,
-      personaRulesSummary: '',
-      personaTotalLines: 0,
-    },
-    noticeRequired: false,
-    tokenMode: 'off',
-    estimatedTokensPerRun: Number(OWNER_STYLE_DEFAULTS.aiEstimatedTokensPerRun ?? 1800),
-    personaPath: '',
-    personaExists: false,
-    personaTotalLines: 0,
+  const overlayUiCtx = {
+    get root() { return root; },
+    get ANCHOR_HEAD() { return ANCHOR_HEAD; },
+    get API_BASE() { return API_BASE; },
+    get API_TOKEN() { return API_TOKEN; },
+    get DEFAULT_SCALE() { return DEFAULT_SCALE; },
+    get DISMISSED_TODO_STORAGE_KEY() { return DISMISSED_TODO_STORAGE_KEY; },
+    get IDLE_MICRO_ACTIONS() { return IDLE_MICRO_ACTIONS; },
+    get MAX_SCALE() { return MAX_SCALE; },
+    get MENU_SPEC() { return MENU_SPEC; },
+    get MIN_SCALE() { return MIN_SCALE; },
+    get SCALE_PRESETS() { return SCALE_PRESETS; },
+    get SHARED_RULES() { return SHARED_RULES; },
+    get agentBadgeEl() { return agentBadgeEl; },
+    get aiBackdropEl() { return aiBackdropEl; },
+    get aiConfirmEl() { return aiConfirmEl; },
+    announceTaskComplete: (...args) => announceTaskComplete(...args),
+    get apiHeaders() { return _part_todo.apiHeaders; },
+    applyLocaleToStaticDom: (...args) => applyLocaleToStaticDom(...args),
+    get clamp() { return clamp; },
+    get clearOwnerStyleTraces() { return _part_ownerQuota.clearOwnerStyleTraces; },
+    detectAntigravityLocale: (...args) => detectAntigravityLocale(...args),
+    get escHtml() { return escHtml; },
+    get expandedTodoIds() { return expandedTodoIds; },
+    findAntigravityComposer: (...args) => findAntigravityComposer(...args),
+    get getLocale() { return getLocale; },
+    get getOwnerStyleStatusText() { return _part_ownerQuota.getOwnerStyleStatusText; },
+    getTodoDismissKey: (...args) => getTodoDismissKey(...args),
+    hasUnseenTodoItems: (...args) => hasUnseenTodoItems(...args),
+    get hostEl() { return hostEl; },
+    installWelcomeGreetingObserver: (...args) => installWelcomeGreetingObserver(...args),
+    get isCompactPerchActive() { return isCompactPerchActive; },
+    get isOwnerStyleEnabled() { return _part_ownerQuota.isOwnerStyleEnabled; },
+    get lastComposerFillAt() { return lastComposerFillAt; },
+    set lastComposerFillAt(v) { lastComposerFillAt = v; },
+    get lastComposerFillSig() { return lastComposerFillSig; },
+    set lastComposerFillSig(v) { lastComposerFillSig = v; },
+    get lastTaskEvent() { return lastTaskEvent; },
+    get latestAgentState() { return latestAgentState; },
+    get latestQuotaSnapshot() { return latestQuotaSnapshot; },
+    get locallyResolvedTodoIds() { return locallyResolvedTodoIds; },
+    logSwallowed: (...args) => logSwallowed(...args),
+    get menuEl() { return menuEl; },
+    normalizeDismissedList: (...args) => normalizeDismissedList(...args),
+    normalizeIncompleteTasks: (...args) => normalizeIncompleteTasks(...args),
+    get openAiDistillConfirmModal() { return _part_ownerQuota.openAiDistillConfirmModal; },
+    get openOwnerStyleMd() { return _part_ownerQuota.openOwnerStyleMd; },
+    get ownerMemCardEl() { return ownerMemCardEl; },
+    get ownerNoticeEl() { return ownerNoticeEl; },
+    pickAgeQuote: (...args) => pickAgeQuote(...args),
+    positionFloatingOverlays: (...args) => positionFloatingOverlays(...args),
+    get postToHost() { return postToHost; },
+    get privacyModalEl() { return privacyModalEl; },
+    get quotaWrapEl() { return quotaWrapEl; },
+    readComposerText: (...args) => readComposerText(...args),
+    renderFrame: (...args) => renderFrame(...args),
+    get renderTodoBubble() { return _part_todo.renderTodoBubble; },
+    get requestEnableOwnerStyle() { return _part_ownerQuota.requestEnableOwnerStyle; },
+    resetPosAndScale: (...args) => resetPosAndScale(...args),
+    resizeCanvas: (...args) => resizeCanvas(...args),
+    saveState: (...args) => saveState(...args),
+    scalePresetFromValue: (...args) => scalePresetFromValue(...args),
+    scanAndApplyWelcomeGreetings: (...args) => scanAndApplyWelcomeGreetings(...args),
+    setCameraPreset: (...args) => setCameraPreset(...args),
+    setSqueezed: (...args) => setSqueezed(...args),
+    setWhisper: (...args) => setWhisper(...args),
+    get showPrivacyNotice() { return _part_ownerQuota.showPrivacyNotice; },
+    get sim() { return sim; },
+    spawnSparkles: (...args) => spawnSparkles(...args),
+    get stageWrap() { return stageWrap; },
+    startEntrance: (...args) => startEntrance(...args),
+    startGoodnightRitual: (...args) => startGoodnightRitual(...args),
+    get state() { return state; },
+    get statsOpen() { return statsOpen; },
+    get submenuEl() { return submenuEl; },
+    get subsubmenuEl() { return subsubmenuEl; },
+    t: (...args) => t(...args),
+    get todoBubbleEl() { return todoBubbleEl; },
+    get todoBubbleOpen() { return todoBubbleOpen; },
+    set todoBubbleOpen(v) { todoBubbleOpen = v; },
+    get todoFeedback() { return todoFeedback; },
+    set todoFeedback(v) { todoFeedback = v; },
+    get todoFeedbackTimer() { return todoFeedbackTimer; },
+    set todoFeedbackTimer(v) { todoFeedbackTimer = v; },
+    get todoLeadKey() { return todoLeadKey; },
+    set todoLeadKey(v) { todoLeadKey = v; },
+    get todoLeadQuote() { return todoLeadQuote; },
+    set todoLeadQuote(v) { todoLeadQuote = v; },
+    get todoMutationSeq() { return todoMutationSeq; },
+    set todoMutationSeq(v) { todoMutationSeq = v; },
+    get toggleOwnerMemCard() { return _part_ownerQuota.toggleOwnerMemCard; },
+    toggleStatsPopover: (...args) => toggleStatsPopover(...args),
+    triggerBellyPet: (...args) => triggerBellyPet(...args),
+    triggerBugSwat: (...args) => triggerBugSwat(...args),
+    triggerComposerRoam: (...args) => triggerComposerRoam(...args),
+    triggerCursorDizzy: (...args) => triggerCursorDizzy(...args),
+    triggerCursorPounce: (...args) => triggerCursorPounce(...args),
+    triggerCuteFistPose: (...args) => triggerCuteFistPose(...args),
+    triggerHeadpat: (...args) => triggerHeadpat(...args),
+    triggerIdleAction: (...args) => triggerIdleAction(...args),
+    triggerStarlightFishFeast: (...args) => triggerStarlightFishFeast(...args),
+    triggerTailPet: (...args) => triggerTailPet(...args),
+    get updateOwnerStyleConfig() { return _part_ownerQuota.updateOwnerStyleConfig; },
   };
-  let ownerMemOpen = false;
-  let ownerMemMsg = { text: '', kind: '' };
-  let ownerToastTimer = null;
-  let ownerDistillBusy = false;
-
-  const isOwnerStyleEnabled = () => Boolean(ownerStyleData?.config?.enabled);
-
-  function getOwnerPersonaLineCount() {
-    const reported = Number(ownerStyleData?.personaTotalLines ?? ownerStyleData?.profile?.personaTotalLines ?? 0);
-    if (reported > 0) return reported;
-    const customMap = ownerStyleData?.profile?.customLines;
-    if (!customMap || typeof customMap !== 'object') return 0;
-    let sum = 0;
-    for (const arr of Object.values(customMap)) {
-      if (Array.isArray(arr)) sum += arr.filter(Boolean).length;
-    }
-    return sum;
-  }
-
-  function getOwnerStyleStatusText() {
-    const en = getLocale() === 'en';
-    const on = isOwnerStyleEnabled();
-    const aiOn = on && Boolean(ownerStyleData?.config?.aiDistillEnabled);
-    const lines = getOwnerPersonaLineCount();
-    if (!on) return en ? 'OFF (Stock)' : '已关闭（原生台词）';
-    if (aiOn) return en ? `ON · AI (${lines} lines)` : `已开启 · AI提炼（${lines} 条）`;
-    return en ? `ON · Local (${lines} lines)` : `已开启 · 本地学习（${lines} 条）`;
-  }
-
-  function applyOwnerStylePayload(payload, opts = {}) {
-    if (!payload || typeof payload !== 'object') return;
-    if (payload.config && typeof payload.config === 'object') {
-      ownerStyleData.config = { ...ownerStyleData.config, ...payload.config };
-    }
-    if (payload.profile && typeof payload.profile === 'object') {
-      ownerStyleData.profile = { ...ownerStyleData.profile, ...payload.profile };
-    }
-    if (typeof payload.personaPath === 'string') {
-      ownerStyleData.personaPath = payload.personaPath;
-      ownerStyleData.profile.personaPath = payload.personaPath;
-    } else if (typeof payload.profile?.personaPath === 'string') {
-      ownerStyleData.personaPath = payload.profile.personaPath;
-    }
-    if (typeof payload.personaExists === 'boolean') {
-      ownerStyleData.personaExists = payload.personaExists;
-      ownerStyleData.profile.personaExists = payload.personaExists;
-    } else if (typeof payload.profile?.personaExists === 'boolean') {
-      ownerStyleData.personaExists = payload.profile.personaExists;
-    }
-    if (typeof payload.personaTotalLines === 'number') {
-      ownerStyleData.personaTotalLines = payload.personaTotalLines;
-      ownerStyleData.profile.personaTotalLines = payload.personaTotalLines;
-    } else if (typeof payload.profile?.personaTotalLines === 'number') {
-      ownerStyleData.personaTotalLines = payload.profile.personaTotalLines;
-    }
-
-    if (typeof payload.noticeRequired === 'boolean') {
-      ownerStyleData.noticeRequired = payload.noticeRequired;
-    } else if (payload.config) {
-      ownerStyleData.noticeRequired = Boolean(ownerStyleData.config.enabled && !ownerStyleData.config.noticeDismissed);
-    }
-    if (typeof payload.tokenMode === 'string') ownerStyleData.tokenMode = payload.tokenMode;
-    if (typeof payload.estimatedTokensPerRun === 'number') ownerStyleData.estimatedTokensPerRun = payload.estimatedTokensPerRun;
-    if (ownerMemOpen) renderOwnerMemCard();
-    if (opts.syncNotice !== false && ownerStyleData.noticeRequired && !opts.suppressNotice) showOwnerNotice();
-    else if (!ownerStyleData.noticeRequired && opts.syncNotice !== false) hideOwnerNotice();
-  }
-
-  function showOwnerMemMsg(text, kind = 'ok', autoHideMs = 4000) {
-    ownerMemMsg = { text: String(text || ''), kind };
-    if (ownerToastTimer) { clearTimeout(ownerToastTimer); ownerToastTimer = null; }
-    if (ownerMemOpen) renderOwnerMemCard();
-    if (autoHideMs > 0 && ownerMemMsg.text) {
-      ownerToastTimer = setTimeout(() => {
-        ownerMemMsg = { text: '', kind: '' };
-        if (ownerMemOpen) renderOwnerMemCard();
-      }, autoHideMs);
-    }
-  }
-
-  function requestEnableOwnerStyle(opts = {}) {
-    if (isOwnerStyleEnabled()) {
-      void updateOwnerStyleConfig({ enabled: false });
-      return;
-    }
-    showOwnerNotice({ pendingEnable: true, ...opts });
-  }
-
-  function showOwnerNotice(opts = {}) {
-    const en = getLocale() === 'en';
-    const pendingEnable = Boolean(opts && opts.pendingEnable);
-    ownerNoticeEl.classList.toggle('is-below-privacy', privacyModalEl.classList.contains('is-open'));
-    const title = en
-      ? (pendingEnable ? 'Custom Catgirl Persona · Declaration' : 'Custom Persona Active · Notice')
-      : (pendingEnable ? '开启专属猫娘定制与记忆 · 声明' : '专属猫娘定制已开启 · 说明');
-    const badge = en
-      ? (pendingEnable ? 'Opt-in · Token Notice' : 'Opt-in Active')
-      : (pendingEnable ? '默认关闭 · 需确认' : '已开启定制');
-    const body = en
-      ? 'Enabling Custom Memory allows Gemini Cat to read redacted user messages locally (stripping code blocks, keys, and URLs — never assistant replies), record your speaking habits into local catgirl-persona.md, and optionally consume Antigravity / Gemini AI tokens when AI distill is active. Turn OFF anytime to stop scanning immediately and revert to stock catgirl lines.'
-      : '开启后，猫娘会在本机读取你发出的用户消息（自动脱敏剔除代码块、命令行与密钥，绝不记录助手回复），总结你的说话习惯与偏好并写入本地专属人设文件（catgirl-persona.md）；如同时开启 AI 提炼并配置 API Key，提炼专属风格与台词时会消耗 Antigravity / Gemini Token。你也可以直接在 Antigravity 对话中让助手调整该 .md 文件。随时关闭后将立即停止扫描并退回原生猫娘台词。';
-    const cancelLabel = en ? (pendingEnable ? 'Keep OFF' : 'Disable') : (pendingEnable ? '暂不开启' : '关闭定制');
-    const okLabel = en ? (pendingEnable ? 'Accept & Enable' : 'Got it') : (pendingEnable ? '我已了解并开启' : '我知道了');
-    ownerNoticeEl.innerHTML =
-      `<div class="gcp-owner-notice-head">` +
-        `<span class="gcp-owner-notice-title">${escHtml(title)}</span>` +
-        `<span class="gcp-owner-badge">${escHtml(badge)}</span>` +
-      `</div>` +
-      `<div class="gcp-privacy-body">${escHtml(body)}</div>` +
-      `<div class="gcp-privacy-actions">` +
-        `<button type="button" class="gcp-btn danger" id="gcp-owner-notice-disable">${escHtml(cancelLabel)}</button>` +
-        `<button type="button" class="gcp-btn is-on" id="gcp-owner-notice-ok">${escHtml(okLabel)}</button>` +
-      `</div>`;
-    ownerNoticeEl.classList.add('is-open');
-    ownerNoticeEl.querySelector('#gcp-owner-notice-disable')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      hideOwnerNotice();
-      void updateOwnerStyleConfig({ enabled: false, noticeDismissed: true });
-    });
-    ownerNoticeEl.querySelector('#gcp-owner-notice-ok')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      hideOwnerNotice();
-      const patch = pendingEnable ? { enabled: true, noticeDismissed: true } : { noticeDismissed: true };
-      void updateOwnerStyleConfig(patch);
-      if (pendingEnable) {
-        if (opts.openCardAfter) toggleOwnerMemCard(true);
-        showOwnerMemMsg(en ? 'Custom persona enabled and synced with catgirl-persona.md nya~' : '已开启专属定制，已同步加载本地 .md 人设喵~', 'ok', 4200);
-      }
-    });
-  }
-
-  function hideOwnerNotice() {
-    ownerNoticeEl.classList.remove('is-open');
-  }
-
-  function mapOwnerStyleError(errCode, en) {
-    const map = {
-      owner_style_disabled: en ? 'Enable Custom Persona & Memory before running AI distill.' : '请先开启「专属定制记忆」开关后再执行 AI 提炼。',
-      missing_api_key: en ? 'Configure a local Gemini API Key before running manual AI distill.' : '请先配置本地 Gemini API Key 后再执行 AI 提炼。',
-      daily_cap_exceeded: en ? 'Daily AI distill cap reached. Try again tomorrow or raise the cap.' : '已达到今日 AI 提炼次数上限，请明天再试或调高上限。',
-      ai_distill_disabled: en ? 'AI persona distill is currently disabled.' : 'AI 风格提炼开关当前已关闭。',
-      confirmation_required: en ? 'Explicit token cost confirmation is required.' : '需要明确确认 Token 消耗后才能执行。',
-      invalid_endpoint: en ? 'Endpoint must be HTTPS or localhost.' : '自定义 Endpoint 必须是 HTTPS 或本机地址。',
-    };
-    return map[errCode] || (en ? 'AI distill request failed. Check network or API key.' : 'AI 提炼请求失败，请检查网络或 API Key。');
-  }
-
-  function formatOwnerUpdatedAt(ts) {
-    if (!ts) return '-';
-    const d = new Date(ts);
-    if (Number.isNaN(d.getTime())) return String(ts).slice(0, 16);
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  }
-
-  function closeAiDistillConfirmModal() {
-    aiBackdropEl.classList.remove('is-open');
-    aiConfirmEl.classList.remove('is-open');
-  }
-  aiBackdropEl.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    closeAiDistillConfirmModal();
-  });
-
-  function openAiDistillConfirmModal() {
-    const en = getLocale() === 'en';
-    if (!isOwnerStyleEnabled()) {
-      showOwnerMemMsg(mapOwnerStyleError('owner_style_disabled', en), 'err', 4500);
-      return;
-    }
-    const cfg = ownerStyleData.config || {};
-    if (!cfg.aiDistillEnabled) {
-      showOwnerMemMsg(mapOwnerStyleError('ai_distill_disabled', en), 'err', 4500);
-      return;
-    }
-    const model = cfg.aiModel || 'gemini-2.5-flash';
-    const count = Number(cfg.aiDailyCount || 0);
-    const cap = Number(cfg.aiDailyCap ?? 5);
-    aiConfirmEl.innerHTML =
-      `<div class="gcp-privacy-title" style="color:#5b21b6">${escHtml(en ? 'Confirm Token Cost for AI Persona Distill?' : '确认消耗 Token 提炼专属人设与台词？')}</div>` +
-      `<div class="gcp-privacy-body">${escHtml(en ? `Model: ${model}` : `模型：${model}`)}<br>` +
-      `${escHtml(en ? 'Estimated cost: ~1,000–2,500 tokens / run' : '预估消耗：约 1,000–2,500 tokens / 次')}<br>` +
-      `${escHtml(en ? `Daily usage: ${count} / ${cap}` : `今日额度：${count} / ${cap}`)}<br>` +
-      `${escHtml(en ? 'Updates AI habits and custom lines inside catgirl-persona.md without overwriting your manual rules.' : '仅发送脱敏后的用户表达特征，生成/更新 catgirl-persona.md 中的专属人设与台词（保留你手动写的规则）。')}</div>` +
-      `<div class="gcp-privacy-actions">` +
-        `<button type="button" class="gcp-btn" id="gcp-aic-cancel">${escHtml(en ? 'Cancel' : '取消')}</button>` +
-        `<button type="button" class="gcp-btn is-on" id="gcp-aic-ok" style="background:#7c3aed;border-color:#7c3aed">${escHtml(en ? 'Confirm & Run' : '确认提炼')}</button>` +
-      `</div>`;
-    aiBackdropEl.classList.add('is-open');
-    aiConfirmEl.classList.add('is-open');
-    aiConfirmEl.querySelector('#gcp-aic-cancel')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      closeAiDistillConfirmModal();
-    });
-    aiConfirmEl.querySelector('#gcp-aic-ok')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      closeAiDistillConfirmModal();
-      void executeOwnerAiDistill();
-    });
-  }
-
-  function renderOwnerMemCard() {
-    const en = getLocale() === 'en';
-    const r = hostEl.getBoundingClientRect();
-    ownerMemCardEl.classList.toggle('is-above', r.left < 340);
-    ownerMemCardEl.classList.toggle('is-open', ownerMemOpen);
-    if (!ownerMemOpen) return;
-    const cfg = ownerStyleData.config || {};
-    const pr = ownerStyleData.profile || {};
-    const on = Boolean(cfg.enabled);
-    const aiOn = Boolean(cfg.aiDistillEnabled);
-    const lineCount = getOwnerPersonaLineCount();
-    const badgeCls = !on ? 'is-off' : aiOn ? 'is-ai' : '';
-    const badgeTxt = !on
-      ? (en ? 'OFF · Stock' : '已关闭 · 原生台词')
-      : aiOn
-        ? (en ? 'ON · AI Distill' : '已开启 · AI 提炼')
-        : (en ? 'ON · Local 0T' : '已开启 · 本地学习');
-    const phrases = [
-      ...(Array.isArray(pr.fillers) ? pr.fillers.map((x) => `${x.token} ×${x.count}`) : []),
-      ...(Array.isArray(pr.topPhrases) ? pr.topPhrases.map((x) => `${x.phrase} ×${x.count}`) : []),
-    ].slice(0, 8);
-    const punct = pr.punctuationProfile || {};
-    const punctItems = [
-      `~ ${Math.round((Number(punct.tildeRate) || 0) * 100)}%`,
-      `! ${Math.round((Number(punct.exclaimRate) || 0) * 100)}%`,
-      `? ${Math.round((Number(punct.questionRate) || 0) * 100)}%`,
-      `… ${Math.round((Number(punct.ellipsisRate) || 0) * 100)}%`,
-    ];
-    const aiSum = pr.aiProfileSummary;
-    const mdName = 'catgirl-persona.md';
-    const rulesSum = String(pr.personaRulesSummary || '').trim();
-    const msgCls = ownerMemMsg.text ? `is-on ${ownerMemMsg.kind === 'err' ? 'is-err' : 'is-ok'}` : '';
-    ownerMemCardEl.innerHTML =
-      `<div class="gcp-scard">` +
-        `<div class="gcp-shead">` +
-          `<span class="gcp-stitle">${escHtml(en ? 'Memory & Persona' : '记忆与专属人设')}</span>` +
-          `<div class="gcp-sctrls"><span class="gcp-owner-badge ${badgeCls}">${escHtml(badgeTxt)}</span><button type="button" class="gcp-btn" id="gcp-om-close" aria-label="Close">×</button></div>` +
-        `</div>` +
-        `<div class="gcp-om-row">` +
-          `<span class="gcp-om-lbl">${escHtml(en ? 'Custom Memory & Persona (.md)' : '专属记忆与人设定制（默认关闭）')}</span>` +
-          `<button type="button" class="gcp-om-switch${on ? ' is-on' : ''}" id="gcp-om-toggle" role="switch" aria-checked="${on}"></button>` +
-        `</div>` +
-        `<div class="gcp-grid" style="margin-top:6px">` +
-          `<div class="gcp-mc"><span class="gcp-mlbl">${escHtml(en ? 'Traces' : '已学痕迹')}</span><span class="gcp-mval">${Number(pr.totalTraces || 0)}</span></div>` +
-          `<div class="gcp-mc"><span class="gcp-mlbl">${escHtml(en ? '.md Lines' : '.md 台词行数')}</span><span class="gcp-mval">${lineCount}</span></div>` +
-          `<div class="gcp-mc"><span class="gcp-mlbl">${escHtml(en ? 'Updated' : '最近更新')}</span><span class="gcp-mval" style="font-size:11.5px">${escHtml(formatOwnerUpdatedAt(pr.lastUpdatedAt))}</span></div>` +
-        `</div>` +
-        `<div class="gcp-om-sec">` +
-          `<div class="gcp-om-btn-row" style="margin-top:0">` +
-            `<span class="gcp-om-lbl">${escHtml(en ? `Persona File: ${mdName}` : `专属人设文件：${mdName}`)}</span>` +
-            `<button type="button" class="gcp-btn is-on" id="gcp-om-open-md">${escHtml(en ? 'Open .md' : '打开专属人设 (.md)')}</button>` +
-          `</div>` +
-          (rulesSum ? `<div class="gcp-om-sub" style="margin-top:4px">${escHtml(rulesSum)}</div>` : '') +
-          `<div class="gcp-om-tip">${escHtml(en ? 'Tip: Edit catgirl-persona.md directly or ask Antigravity in chat to update your custom catgirl rules & lines — changes hot-reload automatically when ON.' : '💡 提示：除自动/AI提炼外，你还可以直接在 Antigravity 对话中让助手修改 catgirl-persona.md，开启定制后保存即热加载生效。关闭开关后会立刻退回原生猫娘台词。')}</div>` +
-        `</div>` +
-        `<div class="gcp-om-sec">` +
-          `<div class="gcp-mlbl">${escHtml(en ? 'Phrases & Fillers' : '高频用词与语气词')}</div>` +
-          (phrases.length
-            ? `<div class="gcp-om-chips">${phrases.map((x) => `<span class="gcp-om-chip">${escHtml(x)}</span>`).join('')}</div>`
-            : `<div class="gcp-om-sub">${escHtml(en ? 'No traces yet — enable custom memory to learn your style nya~' : '暂无本地痕迹，开启定制并聊天后会逐步提炼到 .md 喵~')}</div>`) +
-          `<div class="gcp-mlbl" style="margin-top:7px">${escHtml(en ? 'Punctuation' : '标点习惯')}</div>` +
-          `<div class="gcp-om-chips">${punctItems.map((x) => `<span class="gcp-om-chip">${escHtml(x)}</span>`).join('')}</div>` +
-        `</div>` +
-        `<div class="gcp-om-row" style="margin-top:8px">` +
-          `<span class="gcp-om-sub">${escHtml(en ? 'Manual .md rules kept on Clear' : '清空痕迹时保留你手写的人设与禁区')}</span>` +
-          `<button type="button" class="gcp-btn danger" id="gcp-om-clear">${escHtml(en ? 'Clear Traces & AI Lines' : '清空痕迹与 AI 台词')}</button>` +
-        `</div>` +
-        `<div class="gcp-om-sec">` +
-          `<div class="gcp-om-row" style="margin-top:0">` +
-            `<span class="gcp-om-lbl">${escHtml(en ? 'AI Distill (auto after 15+ msgs + manual)' : 'AI 风格提炼（消耗 Token · 满15句自动+手动）')}</span>` +
-            `<button type="button" class="gcp-om-switch is-ai${aiOn ? ' is-on' : ''}" id="gcp-om-ai-toggle" role="switch" aria-checked="${aiOn}"></button>` +
-          `</div>` +
-          `<div class="gcp-om-sub">${escHtml(en ? `Model: ${cfg.aiModel || 'gemini-2.5-flash'} · Est. ~1,000–2,500 tokens / run` : `提炼模型：${cfg.aiModel || 'gemini-2.5-flash'} · 预估约 1,000–2,500 tokens / 次`)}</div>` +
-          `<div class="gcp-om-row">` +
-            `<span class="gcp-om-sub">${escHtml(en ? `Daily cap: ${cfg.aiDailyCount || 0} / ${cfg.aiDailyCap ?? 5}` : `今日次数：${cfg.aiDailyCount || 0} / ${cfg.aiDailyCap ?? 5}`)}</span>` +
-            `<input type="number" min="0" max="50" class="gcp-om-num" id="gcp-om-cap" value="${Number(cfg.aiDailyCap ?? 5)}" />` +
-          `</div>` +
-          `<div class="gcp-om-row" style="gap:5px">` +
-            `<input type="password" class="gcp-om-input" id="gcp-om-apikey" autocomplete="off" placeholder="${escHtml(cfg.hasApiKey ? (en ? 'Local key saved (enter to replace)' : '已保存本地 Key（输入可替换）') : (en ? 'Enter local Gemini API Key' : '输入本地 Gemini API Key（仅存本机）'))}" />` +
-            `<button type="button" class="gcp-btn" id="gcp-om-savekey">${escHtml(en ? 'Save' : '保存')}</button>` +
-          `</div>` +
-          `<div class="gcp-om-row" style="justify-content:space-between;margin-top:6px">` +
-            `<span class="gcp-om-sub">${escHtml(cfg.hasApiKey ? (en ? 'Key saved locally' : '已保存本地 Key') : (en ? 'No API key configured' : '未配置 API Key'))}</span>` +
-            `<button type="button" class="gcp-btn${aiOn ? ' is-on' : ''}" id="gcp-om-distill"${ownerDistillBusy ? ' disabled' : ''}>${escHtml(ownerDistillBusy ? (en ? 'Running…' : '提炼中…') : (en ? 'Run AI Distill' : '立即提炼专属人设（需确认）'))}</button>` +
-          `</div>` +
-          (aiSum ? `<div class="gcp-om-ai-sum"><strong>${escHtml(aiSum.tone || '')}</strong>${aiSum.sentenceStyle ? ` · ${escHtml(aiSum.sentenceStyle)}` : ''}${Array.isArray(aiSum.catchphrases) && aiSum.catchphrases.length ? `<br>${escHtml(aiSum.catchphrases.join(' / '))}` : ''}</div>` : '') +
-        `</div>` +
-        `<div class="gcp-om-msg ${msgCls}">${escHtml(ownerMemMsg.text)}</div>` +
-      `</div>`;
-    ownerMemCardEl.querySelector('#gcp-om-close')?.addEventListener('click', (ev) => { ev.stopPropagation(); ownerMemOpen = false; renderOwnerMemCard(); });
-    ownerMemCardEl.querySelector('#gcp-om-toggle')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      if (isOwnerStyleEnabled()) void updateOwnerStyleConfig({ enabled: false });
-      else requestEnableOwnerStyle({ openCardAfter: true });
-    });
-    ownerMemCardEl.querySelector('#gcp-om-open-md')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      void openOwnerStyleMd();
-    });
-    ownerMemCardEl.querySelector('#gcp-om-ai-toggle')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      void updateOwnerStyleConfig({ aiDistillEnabled: !ownerStyleData.config.aiDistillEnabled });
-    });
-    ownerMemCardEl.querySelector('#gcp-om-cap')?.addEventListener('change', (ev) => {
-      ev.stopPropagation();
-      const cap = clamp(Math.round(Number(ev.target.value) || 0), 0, 50);
-      void updateOwnerStyleConfig({ aiDailyCap: cap });
-    });
-    ownerMemCardEl.querySelector('#gcp-om-savekey')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      const inp = ownerMemCardEl.querySelector('#gcp-om-apikey');
-      const val = String(inp?.value || '').trim();
-      if (!val) return;
-      if (inp) inp.value = '';
-      void updateOwnerStyleConfig({ aiApiKey: val });
-      showOwnerMemMsg(en ? 'API key saved locally (never echoed).' : '本地 API Key 已保存（不回显）。', 'ok', 3200);
-    });
-    ownerMemCardEl.querySelector('#gcp-om-clear')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      void clearOwnerStyleTraces();
-    });
-    ownerMemCardEl.querySelector('#gcp-om-distill')?.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      openAiDistillConfirmModal();
-    });
-  }
-
-  function toggleOwnerMemCard(forceState) {
-    ownerMemOpen = typeof forceState === 'boolean' ? forceState : !ownerMemOpen;
-    if (ownerMemOpen && statsOpen) toggleStatsPopover(false);
-    renderOwnerMemCard();
-    if (ownerMemOpen) void fetchOwnerStyle();
-  }
-
-  async function fetchOwnerStyle() {
-    if (!API_BASE || typeof fetch !== 'function') return;
-    try {
-      const res = await fetch(`${API_BASE}/api/owner-style`, { headers: apiHeaders(false) });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data && data.ok !== false) applyOwnerStylePayload(data);
-    } catch (err) { logSwallowed('fetchOwnerStyle', err); }
-  }
-
-  async function openOwnerStyleMd() {
-    const en = getLocale() === 'en';
-    if (!API_BASE || typeof fetch !== 'function') {
-      toggleOwnerMemCard(true);
-      showOwnerMemMsg(en ? 'Sidecar API unavailable in preview mode.' : '预览模式下暂无法直接打开本地 .md 文件。', 'err', 3500);
-      return;
-    }
-    try {
-      const res = await fetch(`${API_BASE}/api/owner-style/open-md`, {
-        method: 'POST',
-        headers: apiHeaders(true),
-        body: JSON.stringify({}),
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data) {
-        if (data.path) ownerStyleData.personaPath = data.path;
-        if (ownerMemOpen) showOwnerMemMsg(en ? `Opened ${data.path || 'catgirl-persona.md'}` : '已打开本地专属人设文件（catgirl-persona.md）喵~', 'ok', 4200);
-        else setWhisper(en ? 'Opened catgirl-persona.md ✨' : '已打开本地专属人设文件（catgirl-persona.md）喵~ ✨', 3.0, 'happy');
-      } else {
-        showOwnerMemMsg(en ? 'Failed to open .md persona file.' : '打开专属人设文件失败，请检查 Sidecar 状态。', 'err', 4000);
-      }
-    } catch (err) {
-      logSwallowed('openOwnerStyleMd', err);
-    }
-  }
-
-  async function updateOwnerStyleConfig(patch) {
-    const en = getLocale() === 'en';
-    ownerStyleData.config = { ...ownerStyleData.config, ...patch };
-    if (typeof patch.enabled === 'boolean') ownerStyleData.profile.enabled = patch.enabled;
-    ownerStyleData.noticeRequired = Boolean(ownerStyleData.config.enabled && !ownerStyleData.config.noticeDismissed);
-    if (ownerMemOpen) renderOwnerMemCard();
-    if (!API_BASE || typeof fetch !== 'function') return;
-    try {
-      const res = await fetch(`${API_BASE}/api/owner-style/config`, {
-        method: 'POST',
-        headers: apiHeaders(true),
-        body: JSON.stringify(patch),
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data) applyOwnerStylePayload(data);
-      else if (data?.error) showOwnerMemMsg(mapOwnerStyleError(data.error, en), 'err', 4000);
-    } catch (err) { logSwallowed('updateOwnerStyleConfig', err); }
-  }
-
-  async function clearOwnerStyleTraces() {
-    const en = getLocale() === 'en';
-    if (!API_BASE || typeof fetch !== 'function') {
-      ownerStyleData.profile.totalTraces = 0;
-      ownerStyleData.profile.topPhrases = [];
-      ownerStyleData.profile.fillers = [];
-      ownerStyleData.profile.recentTopics = [];
-      ownerStyleData.profile.aiProfileSummary = null;
-      ownerStyleData.profile.customLines = {};
-      ownerStyleData.personaTotalLines = 0;
-      showOwnerMemMsg(en ? 'Traces and AI lines cleared (manual rules kept) ✨' : '已清空痕迹与 AI 生成台词（保留你手写的规则）喵 ✨', 'ok', 3500);
-      return;
-    }
-    try {
-      const res = await fetch(`${API_BASE}/api/owner-style/clear`, {
-        method: 'POST',
-        headers: apiHeaders(true),
-        body: JSON.stringify({ resetEnabled: false, resetNotice: false }),
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data) {
-        applyOwnerStylePayload(data, { suppressNotice: true });
-        showOwnerMemMsg(en ? 'Traces and AI lines cleared (manual rules kept) ✨' : '已清空痕迹与 AI 生成台词（保留你手写的规则）喵 ✨', 'ok', 3500);
-      }
-    } catch (err) { logSwallowed('clearOwnerStyleTraces', err); }
-  }
-
-  async function executeOwnerAiDistill() {
-    const en = getLocale() === 'en';
-    if (!API_BASE || typeof fetch !== 'function') {
-      showOwnerMemMsg(mapOwnerStyleError('missing_api_key', en), 'err', 4500);
-      return;
-    }
-    ownerDistillBusy = true;
-    renderOwnerMemCard();
-    try {
-      const res = await fetch(`${API_BASE}/api/owner-style/distill`, {
-        method: 'POST',
-        headers: apiHeaders(true),
-        body: JSON.stringify({ confirmTokenCost: true }),
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data) {
-        applyOwnerStylePayload(data, { suppressNotice: true });
-        showOwnerMemMsg(en ? 'AI persona distill synced to catgirl-persona.md nya ✨' : 'AI 风格提炼已完成并写入 catgirl-persona.md 喵 ✨', 'ok', 4200);
-      } else {
-        showOwnerMemMsg(mapOwnerStyleError(data?.error, en), 'err', 5000);
-      }
-    } catch (err) {
-      logSwallowed('executeOwnerAiDistill', err);
-      showOwnerMemMsg(mapOwnerStyleError('ai_request_failed', en), 'err', 5000);
-    } finally {
-      ownerDistillBusy = false;
-      if (ownerMemOpen) renderOwnerMemCard();
-    }
-  }
-
-  function applyOwnerStyleMirror(rawText, _kind) {
-    let out = String(rawText || '');
-    if (!out || !isOwnerStyleEnabled()) return out;
-    const pr = ownerStyleData.profile || {};
-    if (Number(pr.totalTraces || 0) <= 0) return out;
-    const punct = pr.punctuationProfile || {};
-    if ((Number(punct.tildeRate) || 0) >= 0.25 && /[。]$/.test(out)) {
-      out = out.slice(0, -1) + '~';
-    } else if ((Number(punct.exclaimRate) || 0) >= 0.35 && /[。]$/.test(out)) {
-      out = out.slice(0, -1) + '!';
-    }
-    return out;
-  }
+  _part_ownerQuota = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createOwnerQuotaUi)(overlayUiCtx);
+  const { applyOwnerStyleMirror, applyOwnerStylePayload, closeAiDistillConfirmModal, fetchOwnerStyle, hideOwnerNotice, isOwnerStyleEnabled, isSmallScaleSimplified, openAiDistillConfirmModal, openOwnerStyleMd, renderAgentBadge, renderOwnerMemCard, renderQuotaRing, requestEnableOwnerStyle, showOwnerNotice, showPrivacyNotice, toggleOwnerMemCard } = _part_ownerQuota;
 
   let todoBubbleOpen = hasUnseenTodoItems(state.incompleteTasks, state.dismissedTodoFingerprints);
   let todoLeadQuote = '';
@@ -2288,6 +1859,12 @@
     if (patch && patch.locked === true && sim && sim.roamPhase !== 'none') {
       retreatComposerRoam();
     }
+    if (patch && patch.focusMode === true && sim) {
+      if (sim.roamPhase !== 'none') retreatComposerRoam(true);
+      sim.idleAction = 'none';
+      todoBubbleOpen = false;
+      renderTodoBubble();
+    }
     if (patch && patch.framing === 'capsule' && sim && sim.roamPhase !== 'none') {
       retreatComposerRoam(true);
     }
@@ -2296,7 +1873,8 @@
       patch: {
         x: state.x, y: state.y, scale: state.scale, scaleCompactMigrated: state.scaleCompactMigrated, scaleHalfMigrated: state.scaleHalfMigrated, scale125Migrated: state.scale125Migrated, scale09Migrated: state.scale09Migrated, scale110Migrated: state.scale110Migrated,
         skin: state.skin, framing: state.framing,
-        keyHudMode: state.keyHudMode, locked: state.locked, autoSqueeze: state.autoSqueeze,
+        keyHudMode: state.keyHudMode, locked: state.locked, focusMode: state.focusMode,
+        companionRankSeen: state.companionRankSeen, autoSqueeze: state.autoSqueeze,
         autoComposerRoam: state.autoComposerRoam,
         squeezed: state.manualSqueeze, expressionOverride: state.expressionOverride, sceneOverride: state.sceneOverride,
         milestoneOverride: state.milestoneOverride, showKeyBubbles: state.showKeyBubbles,
@@ -2440,414 +2018,8 @@
   const tabCharsBtn = shadow.getElementById('gcp-tab-chars');
   const tabKeysBtn = shadow.getElementById('gcp-tab-keys');
 
-  function apiHeaders(withJson = false) {
-    const h = {};
-    if (withJson) h['Content-Type'] = 'application/json';
-    if (API_TOKEN) h['X-Sidecar-Token'] = API_TOKEN;
-    return h;
-  }
-
-  function persistDismissedTodoFingerprints(list) {
-    const clean = normalizeDismissedList(list);
-    state.dismissedTodoFingerprints = clean;
-    try {
-      root.localStorage?.setItem(DISMISSED_TODO_STORAGE_KEY, JSON.stringify(clean));
-    } catch (err) { logSwallowed('saveDismissed', err); }
-    saveState({ dismissedTodoFingerprints: clean });
-  }
-
-  function dismissTodoBubble() {
-    const merged = [
-      ...(state.dismissedTodoFingerprints || []),
-      ...state.incompleteTasks.map(getTodoDismissKey).filter(Boolean),
-    ];
-    persistDismissedTodoFingerprints(merged);
-    todoBubbleOpen = false;
-    renderTodoBubble();
-  }
-
-  function syncIncompleteTasks(items, opts = {}) {
-    const nowMs = Date.now();
-    for (const [rid, rTs] of locallyResolvedTodoIds.entries()) {
-      if (nowMs - rTs > 25000) locallyResolvedTodoIds.delete(rid);
-    }
-    const nextItems = normalizeIncompleteTasks(items).filter(
-      (it) => opts.forceFromComplete || !locallyResolvedTodoIds.has(it.id),
-    );
-    state.incompleteTasks = nextItems;
-    const activeIds = new Set(nextItems.map((it) => it.id));
-    for (const id of [...expandedTodoIds]) {
-      if (!activeIds.has(id)) expandedTodoIds.delete(id);
-    }
-    const activeDismissKeys = new Set(nextItems.map(getTodoDismissKey).filter(Boolean));
-    const curDismissed = Array.isArray(state.dismissedTodoFingerprints) ? state.dismissedTodoFingerprints : [];
-    const prunedDismissed = curDismissed.filter((k) => activeDismissKeys.has(k));
-    if (prunedDismissed.length !== curDismissed.length) {
-      persistDismissedTodoFingerprints(prunedDismissed);
-    }
-    const hasNew = hasUnseenTodoItems(nextItems, state.dismissedTodoFingerprints);
-    if (nextItems.length === 0) {
-      todoBubbleOpen = false;
-      todoLeadKey = '';
-      todoLeadQuote = '';
-    } else if (opts.manualOpen) {
-      todoBubbleOpen = true;
-    } else if (hasNew && opts.autoOpen !== false) {
-      todoBubbleOpen = true;
-    }
-    renderTodoBubble();
-  }
-
-  function hydrateIncompleteTasks() {
-    if (!API_BASE || typeof fetch !== 'function') return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-    const seqAtStart = todoMutationSeq;
-    fetch(`${API_BASE}/api/incomplete-tasks`, { headers: apiHeaders(false) })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (seqAtStart !== todoMutationSeq) return;
-        if (data && Array.isArray(data.items)) {
-          syncIncompleteTasks(data.items, { autoOpen: false });
-        }
-      })
-      .catch(() => {});
-  }
-
-  function formatTodoAge(createdAtMs) {
-    const ms = Math.max(0, Date.now() - (Number(createdAtMs) || Date.now()));
-    const mins = Math.floor(ms / 60000);
-    if (mins < 1) return t('todoJustNow');
-    if (mins < 60) return t('todoMinAgoFmt', { n: mins });
-    const hrs = Math.min(99, Math.floor(mins / 60));
-    return t('todoHrAgoFmt', { n: hrs });
-  }
-
-  function todoCategoryLabel(category) {
-    if (category === 'fix') return t('todoCatFix');
-    if (category === 'edit') return t('todoCatEdit');
-    if (category === 'blocked') return t('todoCatBlocked');
-    return t('todoCatStep');
-  }
-
-  function buildTodoFollowUpPrompt(item) {
-    const loc = getLocale();
-    if (loc === 'zh' && item.prompt) return item.prompt;
-    const tgt = item.target ? (loc === 'zh' ? `（涉及 ${item.target}）` : ` (${item.target})`) : '';
-    const detailTxt = item.detail && item.detail !== item.title ? item.detail : '';
-    if (loc === 'en') {
-      const verb = item.category === 'fix'
-        ? 'Please help fix this issue'
-        : item.category === 'blocked'
-          ? 'Please help unblock this item'
-          : item.category === 'step'
-            ? 'Please help continue this step'
-            : 'Please make this change';
-      return `${verb}: ${item.title}${tgt}.${detailTxt ? ` Details: ${detailTxt}` : ''}`;
-    }
-    if (item.prompt) return item.prompt;
-    const verb = item.category === 'fix'
-      ? '请帮我修复这个问题'
-      : item.category === 'blocked'
-        ? '请帮我排查并推进这个阻塞项'
-        : item.category === 'step'
-          ? '请帮我继续完成这一步'
-          : '请帮我按这项需求修改';
-    return `${verb}：${item.title}${tgt}。${detailTxt ? `具体情况：${detailTxt}` : ''}`;
-  }
-
-  function copyTextFallback(text) {
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        void navigator.clipboard.writeText(text).catch(() => {});
-        return true;
-      }
-    } catch (err) { logSwallowed('clipboardCopy', err); }
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.setAttribute('readonly', '');
-      ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0';
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand('copy');
-      ta.remove();
-      return Boolean(ok);
-    } catch (err) {
-      logSwallowed('execCommandCopy', err);
-      return false;
-    }
-  }
-
-  function buildAllTodosFollowUpPrompt(items) {
-    const list = Array.isArray(items) ? items : [];
-    if (list.length === 0) return '';
-    if (list.length === 1) return buildTodoFollowUpPrompt(list[0]);
-    const loc = getLocale();
-    const lines = list.map((it, idx) => {
-      const cat = todoCategoryLabel(it.category || 'edit');
-      const tgt = it.target ? `（${it.target}）` : '';
-      const detailTxt = it.detail && it.detail !== it.title ? it.detail : '';
-      if (loc === 'en') {
-        const enTgt = it.target ? ` (${it.target})` : '';
-        return `${idx + 1}. [${cat}] ${it.title || it.text}${enTgt}${detailTxt ? `: ${detailTxt}` : ''}`;
-      }
-      return `${idx + 1}. [${cat}] ${it.title || it.text}${tgt}${detailTxt ? `：${detailTxt}` : ''}`;
-    });
-    const header = loc === 'en'
-      ? `Please help handle these ${list.length} items in priority order:`
-      : `请帮我按优先级依次处理以下 ${list.length} 项待改内容：`;
-    return `${header}\n${lines.join('\n')}`;
-  }
-
-  function insertPromptIntoComposer(prompt, feedbackId, { doneKey = 'todoSentDone', copiedKey = 'todoCopiedDone' } = {}) {
-    const cleanPrompt = String(prompt || '').trim();
-    if (!cleanPrompt) return;
-    const nowMs = Date.now();
-    const sig = `${feedbackId}:${cleanPrompt.slice(0, 64)}`;
-    if (nowMs - lastComposerFillAt < 600 && lastComposerFillSig === sig) return;
-    lastComposerFillAt = nowMs;
-    lastComposerFillSig = sig;
-
-    let inserted = false;
-    try {
-      const found = findAntigravityComposer();
-      let el = found && found.el;
-      if (el && el.tagName !== 'TEXTAREA' && el.tagName !== 'INPUT' && !el.isContentEditable) {
-        const inner = el.querySelector?.('textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"], .ProseMirror, [data-lexical-editor]');
-        if (inner) el = inner;
-      }
-      if (el) {
-        el.focus();
-        const beforeRaw = readComposerText(el);
-        const hasExisting = beforeRaw.trim().length > 0;
-        const toInsert = hasExisting ? `\n${cleanPrompt}` : cleanPrompt;
-        if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-          const nextVal = `${String(el.value || '')}${toInsert}`;
-          const proto = el.tagName === 'TEXTAREA' ? root.HTMLTextAreaElement?.prototype : root.HTMLInputElement?.prototype;
-          const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
-          if (desc && typeof desc.set === 'function') desc.set.call(el, nextVal);
-          else el.value = nextVal;
-          try { el.setSelectionRange(nextVal.length, nextVal.length); } catch (err) { logSwallowed('setSelection', err); }
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          inserted = true;
-        } else {
-          try {
-            const sel = root.getSelection?.();
-            if (sel && document.createRange) {
-              const range = document.createRange();
-              range.selectNodeContents(el);
-              range.collapse(false);
-              sel.removeAllRanges();
-              sel.addRange(range);
-            }
-          } catch (err) { logSwallowed('rangeCollapse', err); }
-          let beforeInputPrevented = false;
-          let sawInputEvent = false;
-          const onBeforeInput = (ev) => {
-            if (ev.defaultPrevented) beforeInputPrevented = true;
-          };
-          const onInput = () => {
-            sawInputEvent = true;
-          };
-          // Listen on root bubble phase so framework listeners (React/Lexical on document) run first
-          root.addEventListener('beforeinput', onBeforeInput, false);
-          root.addEventListener('input', onInput, false);
-          let cmdOk = false;
-          try {
-            cmdOk = Boolean(document.execCommand?.('insertText', false, toInsert));
-          } catch {
-            cmdOk = false;
-          } finally {
-            root.removeEventListener('beforeinput', onBeforeInput, false);
-            root.removeEventListener('input', onInput, false);
-          }
-          const changedSync = readComposerText(el).length > beforeRaw.length;
-          if (cmdOk || beforeInputPrevented || sawInputEvent || changedSync) {
-            inserted = true;
-          } else {
-            el.textContent = `${beforeRaw}${toInsert}`;
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            inserted = readComposerText(el).length > beforeRaw.length;
-          }
-        }
-      }
-    } catch (err) { logSwallowed('fillComposer', err); }
-
-    if (inserted) {
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-          void navigator.clipboard.writeText(cleanPrompt).catch(() => {});
-        }
-      } catch (err) { logSwallowed('fillClipboard', err); }
-    } else {
-      copyTextFallback(cleanPrompt);
-    }
-
-    todoFeedback = {
-      id: feedbackId,
-      label: t(inserted ? doneKey : copiedKey),
-      until: Date.now() + 1800,
-    };
-    if (todoFeedbackTimer) clearTimeout(todoFeedbackTimer);
-    todoFeedbackTimer = setTimeout(() => {
-      if (Date.now() >= todoFeedback.until) {
-        todoFeedback = { id: '', label: '', until: 0 };
-        if (todoBubbleOpen) renderTodoBubble();
-      }
-    }, 1850);
-    if (sim && inserted) {
-      sim.happyUntil = Math.max(sim.happyUntil, sim.t + 1.4);
-      spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1], 5, 36);
-    }
-    renderTodoBubble();
-  }
-
-  function fillComposerWithTodo(item) {
-    if (!item) return;
-    insertPromptIntoComposer(buildTodoFollowUpPrompt(item), item.id, {
-      doneKey: 'todoSentDone',
-      copiedKey: 'todoCopiedDone',
-    });
-  }
-
-  function fillComposerWithAllTodos() {
-    if (!state.incompleteTasks.length) return;
-    insertPromptIntoComposer(buildAllTodosFollowUpPrompt(state.incompleteTasks), '__all__', {
-      doneKey: 'todoFillAllDone',
-      copiedKey: 'todoCopyAllDone',
-    });
-  }
-
-  function resolveIncompleteTaskItem(id) {
-    const targetId = String(id || '');
-    if (!targetId) return;
-    todoMutationSeq += 1;
-    locallyResolvedTodoIds.set(targetId, Date.now());
-    expandedTodoIds.delete(targetId);
-    state.incompleteTasks = state.incompleteTasks.filter((it) => it.id !== targetId);
-    if (state.incompleteTasks.length === 0) {
-      todoBubbleOpen = false;
-      if (sim) {
-        sim.happyUntil = Math.max(sim.happyUntil, sim.t + 2.2);
-        spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1], 7, 46);
-        setWhisper(t('todoResolvedAllWhisper'), 3.2, 'happy');
-      }
-    }
-    renderTodoBubble();
-    postToHost({ type: 'command', command: 'resolveIncompleteTask', id: targetId });
-    if (API_BASE && typeof fetch === 'function') {
-      fetch(`${API_BASE}/api/incomplete-tasks/resolve`, {
-        method: 'POST',
-        headers: apiHeaders(true),
-        body: JSON.stringify({ id: targetId }),
-      }).catch(() => {});
-    }
-  }
-
-  function renderTodoBubble() {
-    const isStageVisible = !sim?.asleepInCorner && state.framing !== 'capsule' && !state.squeezed;
-    const show = Boolean(isStageVisible && todoBubbleOpen && state.incompleteTasks.length > 0);
-    todoBubbleEl.classList.toggle('is-on', show);
-    if (!show) {
-      if (state.incompleteTasks.length === 0) todoBubbleEl.innerHTML = '';
-      positionFloatingOverlays();
-      return;
-    }
-    const loc = getLocale();
-    const age = (sim && sim.milestone && sim.milestone.age) || '9-10';
-    const nextLeadKey = `${loc}:${age}`;
-    if (nextLeadKey !== todoLeadKey || !todoLeadQuote) {
-      todoLeadKey = nextLeadKey;
-      todoLeadQuote = pickAgeQuote('incompleteLead');
-    }
-    const hasUrgentFix = state.incompleteTasks.some((it) => it.category === 'fix');
-    const nowFeedback = Date.now();
-    const rowsHtml = state.incompleteTasks.map((it) => {
-      const cat = it.category || 'edit';
-      const isExpanded = expandedTodoIds.has(it.id);
-      const hasDetail = Boolean(it.detail && it.detail !== it.title);
-      const showToggle = hasDetail && (isExpanded || it.detail.length > 52);
-      const isDoneFeedback = todoFeedback.id === it.id && nowFeedback < todoFeedback.until;
-      const sendLabel = isDoneFeedback ? todoFeedback.label : t('todoSendLabel');
-      return (
-        `<div class="gcp-todo-item${isExpanded ? ' is-expanded' : ''}" data-todo-id="${escHtml(it.id)}" data-cat="${escHtml(cat)}">` +
-          `<div class="gcp-todo-body" data-toggle-id="${escHtml(it.id)}">` +
-            `<div class="gcp-todo-top">` +
-              `<span class="gcp-todo-cat" data-cat="${escHtml(cat)}">${escHtml(todoCategoryLabel(cat))}</span>` +
-              (it.target ? `<span class="gcp-todo-target" title="${escHtml(it.target)}">${escHtml(it.target)}</span>` : '') +
-              `<span class="gcp-todo-age">${escHtml(formatTodoAge(it.createdAtMs))}</span>` +
-            `</div>` +
-            `<div class="gcp-todo-title">${escHtml(it.title || it.text)}</div>` +
-            (hasDetail ? `<div class="gcp-todo-detail">${escHtml(it.detail)}</div>` : '') +
-            (showToggle ? `<span class="gcp-todo-toggle">${escHtml(t(isExpanded ? 'todoCollapseHint' : 'todoExpandHint'))}</span>` : '') +
-          `</div>` +
-          `<div class="gcp-todo-actions">` +
-            `<button type="button" class="gcp-todo-resolve" data-resolve-id="${escHtml(it.id)}" title="${escHtml(t('todoResolveTitle'))}" aria-label="${escHtml(t('todoResolveTitle'))}">✓</button>` +
-            `<button type="button" class="gcp-todo-send${isDoneFeedback ? ' is-done' : ''}" data-send-id="${escHtml(it.id)}" title="${escHtml(t('todoSendTitle'))}" aria-label="${escHtml(t('todoSendTitle'))}">${escHtml(sendLabel)}</button>` +
-          `</div>` +
-        `</div>`
-      );
-    }).join('');
-    const allDoneFeedback = todoFeedback.id === '__all__' && nowFeedback < todoFeedback.until;
-    const fillAllLabel = allDoneFeedback
-      ? todoFeedback.label
-      : state.incompleteTasks.length > 1
-        ? `${t('todoFillAllLabel')} (${state.incompleteTasks.length})`
-        : t('todoFillAllLabel');
-    todoBubbleEl.innerHTML =
-      `<div class="gcp-todo-head">` +
-      `<span class="gcp-todo-lead" title="${escHtml(todoLeadQuote)}">${escHtml(todoLeadQuote)}</span>` +
-      `<span class="gcp-todo-meta">` +
-      `<span class="gcp-todo-badge${hasUrgentFix ? ' has-fix' : ''}">${escHtml(t('todoCountFmt', { n: state.incompleteTasks.length }))}</span>` +
-      `<button type="button" class="gcp-todo-close" id="gcp-todo-close" title="${escHtml(t('todoCloseTitle'))}" aria-label="${escHtml(t('todoCloseTitle'))}">×</button>` +
-      `</span></div>` +
-      `<div class="gcp-todo-list">${rowsHtml}</div>` +
-      `<div class="gcp-todo-foot">` +
-      `<span class="gcp-todo-foot-hint">${escHtml(t('todoFootHint'))}</span>` +
-      `<button type="button" class="gcp-todo-fill-all${allDoneFeedback ? ' is-done' : ''}" id="gcp-todo-fill-all" title="${escHtml(t('todoFillAllTitle'))}" aria-label="${escHtml(t('todoFillAllTitle'))}">${escHtml(fillAllLabel)}</button>` +
-      `</div>`;
-    const closeBtn = todoBubbleEl.querySelector('#gcp-todo-close');
-    if (closeBtn) {
-      closeBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        dismissTodoBubble();
-      });
-    }
-    const fillAllBtn = todoBubbleEl.querySelector('#gcp-todo-fill-all');
-    if (fillAllBtn) {
-      fillAllBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        fillComposerWithAllTodos();
-      });
-    }
-    for (const body of todoBubbleEl.querySelectorAll('.gcp-todo-body')) {
-      body.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const tid = body.getAttribute('data-toggle-id');
-        if (!tid) return;
-        const item = state.incompleteTasks.find((x) => x.id === tid);
-        if (!item || !item.detail || item.detail.length <= 52) return;
-        if (expandedTodoIds.has(tid)) expandedTodoIds.delete(tid);
-        else expandedTodoIds.add(tid);
-        renderTodoBubble();
-      });
-    }
-    for (const btn of todoBubbleEl.querySelectorAll('.gcp-todo-send')) {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const tid = btn.getAttribute('data-send-id');
-        const item = state.incompleteTasks.find((x) => x.id === tid);
-        if (item) fillComposerWithTodo(item);
-      });
-    }
-    for (const btn of todoBubbleEl.querySelectorAll('.gcp-todo-resolve')) {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        resolveIncompleteTaskItem(btn.getAttribute('data-resolve-id'));
-      });
-    }
-    positionFloatingOverlays();
-  }
+  const _part_todo = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createTodoUi)(overlayUiCtx);
+  const { hydrateIncompleteTasks, renderTodoBubble, syncIncompleteTasks } = _part_todo;
 
   function applyLocaleToStaticDom() {
     const loc = getLocale();
@@ -2875,7 +2047,7 @@
     domCache.pillHtml = '';
     domCache.gnKey = '';
     if (todoBubbleOpen) renderTodoBubble();
-    if (typeof ownerMemOpen !== 'undefined' && ownerMemOpen && typeof renderOwnerMemCard === 'function') renderOwnerMemCard();
+    if ((_part_ownerQuota ? typeof _part_ownerQuota.ownerMemOpen : 'undefined') !== 'undefined' && _part_ownerQuota.ownerMemOpen && typeof renderOwnerMemCard === 'function') renderOwnerMemCard();
   }
 
   const CENTER_KEY_CODES = new Set(['KeyG', 'KeyH', 'KeyT', 'KeyY', 'KeyB', 'KeyN', 'KeyF', 'KeyJ', 'KeyV', 'KeyM', 'Digit5', 'Digit6']);
@@ -2976,6 +2148,25 @@
     if (peakWpmEl) peakWpmEl.textContent = `${sim.peakWpm} WPM`;
     domCache.renderedWpm = sim.currentWpm;
     domCache.renderedPeakWpm = sim.peakWpm;
+
+    const rankInfo = resolveCompanionRank(state.lifetimeTokens, typingStats.totalKeystrokes);
+    const rankTitleEl = shadow.getElementById('gcp-rank-title');
+    const rankSubEl = shadow.getElementById('gcp-rank-sub');
+    const rankFillEl = shadow.getElementById('gcp-rank-fill');
+    const isEnRank = getLocale() === 'en';
+    const rankTitle = isEnRank ? rankInfo.en : rankInfo.zh;
+    const rankPct = Math.round(rankInfo.progress * 100);
+    if (rankTitleEl) {
+      rankTitleEl.textContent = `${rankInfo.badge} ${isEnRank ? 'Rank' : '羁绊'} Lv.${rankInfo.rank} ${rankTitle}`;
+      rankTitleEl.style.color = rankInfo.accent;
+    }
+    if (rankSubEl) {
+      rankSubEl.textContent = rankInfo.isMax ? t('rankMaxLabel') : t('rankNextFmt', { pct: rankPct });
+    }
+    if (rankFillEl) {
+      rankFillEl.style.width = `${Math.max(4, rankPct)}%`;
+      rankFillEl.style.background = rankInfo.accent;
+    }
 
     const rankEl = shadow.getElementById('gcp-srank');
     if (!ranked.length) {
@@ -3141,11 +2332,25 @@
     if (sim && sim.squashSpring) sim.squashSpring.vel += vel;
   }
   function setWhisper(text, durSec = 3.0, kind = 'normal', opts = {}) {
+    if (state.focusMode && !(opts && opts.force)) return;
     const finalTxt = opts && opts.raw ? String(text || '') : applyOwnerStyleMirror(text, kind);
     sim.whisperText = finalTxt; sim.whisperKind = kind; sim.whisperUntil = sim.t + Math.max(0.5, durSec);
     sim.speechText = finalTxt;
     sim.speechStartT = sim.t;
     sim.speechDur = sim.speechText ? clamp(sim.speechText.length * 0.085 + 0.35, 0.85, Math.min(Math.max(1.2, durSec), 4.5)) : 0;
+  }
+  function checkCompanionRankUp(announce = true) {
+    const rankInfo = resolveCompanionRank(state.lifetimeTokens, typingStats.totalKeystrokes);
+    if (rankInfo.rank > (state.companionRankSeen || 1)) {
+      saveState({ companionRankSeen: rankInfo.rank });
+      if (announce && !state.focusMode && !sim.asleepInCorner && !state.squeezed) {
+        const title = getLocale() === 'en' ? rankInfo.en : rankInfo.zh;
+        sim.happyUntil = Math.max(sim.happyUntil, sim.t + 3.2);
+        spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1], 10, 56);
+        setWhisper(t('rankUpWhisper', { badge: rankInfo.badge, rank: rankInfo.rank, title }), 5.2, 'happy');
+      }
+    }
+    return rankInfo;
   }
   function setCameraPreset(preset, instant = false) {
     const k = (preset === 'half' || preset === 'micro') ? preset : 'full';
@@ -3573,9 +2778,9 @@
     if (!ev || typeof ev !== 'object') return;
     lastTaskEvent = ev;
     if (Array.isArray(ev.incompleteTasks)) {
-      syncIncompleteTasks(ev.incompleteTasks, { autoOpen: true });
+      syncIncompleteTasks(ev.incompleteTasks, { autoOpen: !state.focusMode });
     }
-    if (sim.asleepInCorner || state.squeezed) return;
+    if (state.focusMode || sim.asleepInCorner || state.squeezed) return;
     if (todoBubbleOpen && state.incompleteTasks.length > 0) {
       sim.whisperText = '';
       sim.whisperUntil = -10;
@@ -3703,352 +2908,82 @@
     '从', '到', '对', '为', '以', '个', '中', '上', '下', '里',
     'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'have', 'has', 'had', 'not', 'but', 'are', 'was', 'were', 'you', 'your', 'can', 'will', 'just', 'use',
   ]);
-  function isVisibleComposerEl(el) {
-    if (!el || el.id === HOST_ID || hostEl.contains(el)) return false;
-    const r = el.getBoundingClientRect();
-    const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
-    if (r.width < 120 || r.height < 22 || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) return false;
-    try {
-      const cs = root.getComputedStyle(el);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
-    } catch (err) { logSwallowed('computedStyle', err); }
-    return true;
-  }
-  function readComposerText(el) {
-    if (!el) return '';
-    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return String(el.value || '');
-    const inner = el.querySelector?.('textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"], .ProseMirror, [data-lexical-editor]');
-    if (inner && inner !== el) return readComposerText(inner);
-    return String(el.innerText ?? el.textContent ?? '');
-  }
-  function findAntigravityComposer() {
-    const vh = root.innerHeight || 800;
-    const isEditable = (el) => Boolean(
-      el && (
-        el.tagName === 'TEXTAREA' ||
-        el.isContentEditable ||
-        el.getAttribute?.('contenteditable') === 'true' ||
-        el.getAttribute?.('role') === 'textbox' ||
-        el.classList?.contains('ProseMirror') ||
-        el.hasAttribute?.('data-lexical-editor') ||
-        (el.tagName === 'INPUT' && /^(text|search|)$/i.test(el.type || ''))
-      )
-    );
-    let ae = document.activeElement;
-    while (ae && ae.shadowRoot && ae.shadowRoot.activeElement && ae !== hostEl) ae = ae.shadowRoot.activeElement;
-    if (isEditable(ae) && isVisibleComposerEl(ae) && !ae.disabled && !ae.readOnly) {
-      const r = ae.getBoundingClientRect();
-      return { el: ae, rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }, text: readComposerText(ae) };
-    }
-    const editables = [];
-    for (const el of document.querySelectorAll('[contenteditable="true"][role="textbox"], .ProseMirror, [data-lexical-editor], textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"]')) {
-      if (!isVisibleComposerEl(el) || el.disabled || el.readOnly) continue;
-      const r = el.getBoundingClientRect();
-      const txt = readComposerText(el);
-      const score = (r.top >= vh * 0.40 ? 1000 : 0) + (txt.trim() ? 200 : 0) + Math.min(400, r.width) * 0.4 + r.bottom * 0.2;
-      editables.push({ el, rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }, text: txt, inBottom: r.top >= vh * 0.40, score });
-    }
-    const bottomEditables = editables.filter((it) => it.inBottom);
-    if (bottomEditables.length > 0) {
-      bottomEditables.sort((a, b) => b.score - a.score);
-      return bottomEditables[0];
-    }
-    const boxes = [];
-    for (const el of document.querySelectorAll('.composer, [class*="composer"], [class*="chat-input"], [class*="ChatInput"]')) {
-      if (!isVisibleComposerEl(el)) continue;
-      const r = el.getBoundingClientRect();
-      const txt = readComposerText(el);
-      const score = (r.top >= vh * 0.40 ? 600 : 0) + (txt.trim() ? 140 : 0) + Math.min(400, r.width) * 0.3 + r.bottom * 0.2;
-      boxes.push({ el, rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }, text: txt, score });
-    }
-    if (boxes.length > 0) {
-      boxes.sort((a, b) => b.score - a.score);
-      return boxes[0];
-    }
-    if (editables.length > 0) {
-      editables.sort((a, b) => b.score - a.score);
-      return editables[0];
-    }
-    return null;
-  }
-  function extractComposerWord(rawText) {
-    if (typeof rawText !== 'string' || !rawText.trim()) return '';
-    let cleaned = rawText
-      .replace(/https?:\/\/\S+/gi, ' ')
-      .replace(/[a-zA-Z]:\\[^\s"'`<>|]+/g, ' ')
-      .replace(/(?:^|\s)(?:\/[\w.\-]+){2,}/g, ' ')
-      .replace(/(?:^|\s)\/[a-zA-Z][\w-]*/g, ' ')
-      .replace(/\b(?:sk-[a-zA-Z0-9_-]{6,}|AIza[0-9A-Za-z_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g, ' ')
-      .replace(/\bBearer\s+\S+/gi, ' ')
-      .replace(/\b(?:token|api[_-]?key|secret|password|passwd|auth)\s*[:=]\s*\S+/gi, ' ')
-      .replace(/[A-Za-z0-9_-]{20,}/g, ' ');
-    const rawTokens = [];
-    if (typeof Intl !== 'undefined' && Intl.Segmenter) {
-      try {
-        const seg = new Intl.Segmenter('zh-CN', { granularity: 'word' });
-        for (const part of seg.segment(cleaned)) {
-          if (part.isWordLike !== false) rawTokens.push(part.segment);
-        }
-      } catch (err) { logSwallowed('segmenter', err); }
-    }
-    if (rawTokens.length === 0) {
-      const m = cleaned.match(/[\u4e00-\u9fff]{1,10}|[A-Za-z][A-Za-z0-9_-]{0,9}/g);
-      if (m) rawTokens.push(...m);
-    }
-    const candidates = [];
-    for (let i = 0; i < rawTokens.length; i++) {
-      const tok = String(rawTokens[i] || '').trim();
-      if (!tok || tok.length > 10 || /^\d+$/.test(tok)) continue;
-      const isCjk = /^[\u4e00-\u9fff]+$/.test(tok);
-      const isEng = /^[A-Za-z][A-Za-z0-9_-]*$/.test(tok);
-      if (!isCjk && !isEng) continue;
-      const lower = tok.toLowerCase();
-      if (STOP_WORDS.has(lower)) continue;
-      if (isEng && tok.length < 2) continue;
-      let score = isCjk ? (tok.length >= 2 ? 5 : 2) : (tok.length >= 3 ? 4 : 2);
-      if (tok.length >= 2 && tok.length <= 6) score += 2;
-      if (/(bug|error|fix|test|code|refactor|cat|star|moon|gemini|猫|喵|星|虫|修|代码|重构|休息|累)/i.test(tok)) score += 3;
-      score += (i / Math.max(1, rawTokens.length)) * 2.2;
-      candidates.push({ tok, score });
-    }
-    if (candidates.length === 0) return '';
-    candidates.sort((a, b) => b.score - a.score);
-    return candidates[0].tok;
-  }
-  function buildComposerWordReply(word) {
-    const loc = getLocale();
-    if (!word) {
-      return loc === 'en'
-        ? 'The prompt box is empty~ Type a few words so I can pick one up ✨'
-        : '主人输入框空空的喵~ 快敲几个字让本猫帮你想灵感 ✨';
-    }
-    if (/(bug|error|fix|crash|fail|报错|异常|修|排查|卡住|问题)/i.test(word)) {
-      return loc === 'en'
-        ? `Picked up "${word}"! Let us squash any sneaky bug together 🐾`
-        : `叼走「${word}」喵！讨厌的 Bug 交给本猫一爪拍扁 🐾`;
-    }
-    if (/(code|func|class|api|test|type|lint|build|deploy|git|commit|refactor|代码|测试|重构|函数|接口|脚本|架构)/i.test(word)) {
-      return loc === 'en'
-        ? `"${word}" sparkles with sharp engineering energy ✨`
-        : `「${word}」这个词闪闪发光喵~ 主人写代码超帅的 ✨`;
-    }
-    if (/(cat|kitty|meow|neko|猫|喵|尾巴|爪|可爱|摸)/i.test(word)) {
-      return loc === 'en'
-        ? `Meow♡ Thinking about "${word}"? I am right here beside you~`
-        : `唔喵♡ 原来主人在念叨「${word}」呀，本猫就在这儿喵~`;
-    }
-    if (/(star|moon|galaxy|gemini|dream|宇宙|星|月|银河|星穹|光)/i.test(word)) {
-      return loc === 'en'
-        ? `"${word}" sounds straight out of the starry cosmos ✧`
-        : `「${word}」听起来像星穹里的小星星一样浪漫喵 ✧`;
-    }
-    if (/(rest|sleep|tired|tea|coffee|nap|累|困|休息|喝水|奶茶|早安|晚安|睡)/i.test(word)) {
-      return loc === 'en'
-        ? `Spotted "${word}"! Stretch with me once this paragraph wraps ☕`
-        : `看到「${word}」啦喵！忙完这句就和本猫伸个懒腰吧 ☕`;
-    }
-    return `${pickAgeQuote('composerRoam')} 「${word}」`;
-  }
-  function getStageHomeCenter() {
-    const sr = stageWrap.getBoundingClientRect();
-    if (sr.width > 10 && sr.height > 10) return [sr.left + sr.width * 0.5, sr.top + sr.height * 0.52];
-    const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
-    return [vw - 180, vh - 140];
-  }
-  function locateComposerWordTarget(comp, word) {
-    const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
-    const rect = (comp && comp.rect) || { left: Math.round(vw * 0.22), top: Math.round(vh - 130), right: Math.round(vw * 0.72), bottom: Math.round(vh - 28), width: Math.round(vw * 0.5), height: 102 };
-    const el = comp?.el || null;
-    let fontSize = 14, lineH = 22, padL = 12, padR = 12, padT = 8;
-    if (el) {
-      try {
-        const cs = root.getComputedStyle(el);
-        fontSize = parseFloat(cs.fontSize) || 14;
-        const lh = parseFloat(cs.lineHeight);
-        lineH = Number.isFinite(lh) && lh > 8 ? lh : Math.round(fontSize * 1.48);
-        padL = parseFloat(cs.paddingLeft) || 10;
-        padR = parseFloat(cs.paddingRight) || 10;
-        padT = parseFloat(cs.paddingTop) || 8;
-      } catch (err) { logSwallowed('composerMetrics', err); }
-    }
-
-    let wordX = rect.left + Math.min(rect.width * 0.45, 190);
-    let wordTopY = rect.top + padT;
-    let lineIndex = 0;
-
-    if (el && word) {
-      if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-        const raw = String(el.value || '');
-        let idx = raw.indexOf(word);
-        if (idx === -1) idx = raw.toLowerCase().indexOf(word.toLowerCase());
-        if (idx >= 0) {
-          const prefix = raw.slice(0, idx);
-          const lines = prefix.split(/\r?\n/);
-          const innerW = Math.max(80, rect.width - padL - padR);
-          let visualLines = 0;
-          let lastLinePx = 0;
-          for (let li = 0; li < lines.length; li++) {
-            let wPx = 0;
-            for (const ch of lines[li]) wPx += ch.charCodeAt(0) > 255 ? fontSize * 0.96 : fontSize * 0.56;
-            const wraps = Math.floor(wPx / innerW);
-            if (li < lines.length - 1) visualLines += 1 + wraps;
-            else { visualLines += wraps; lastLinePx = wPx % innerW; }
-          }
-          lineIndex = visualLines;
-          wordX = clamp(rect.left + padL + lastLinePx + word.length * fontSize * 0.35, rect.left + 32, rect.right - 32);
-          wordTopY = clamp(rect.top + padT + lineIndex * lineH, rect.top + 4, rect.bottom - 14);
-        }
-      } else {
-        try {
-          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-          let node;
-          while ((node = walker.nextNode())) {
-            const val = String(node.nodeValue || '');
-            let idx = val.indexOf(word);
-            if (idx === -1) idx = val.toLowerCase().indexOf(word.toLowerCase());
-            if (idx !== -1) {
-              const range = document.createRange();
-              range.setStart(node, idx);
-              range.setEnd(node, Math.min(val.length, idx + word.length));
-              const wr = range.getClientRects()[0] || range.getBoundingClientRect();
-              if (wr && wr.width > 0 && wr.height > 0) {
-                wordX = clamp(wr.left + wr.width * 0.5, rect.left + 26, rect.right - 26);
-                wordTopY = clamp(wr.top, rect.top + 2, rect.bottom - 14);
-                lineIndex = Math.max(0, Math.round((wr.top - (rect.top + padT)) / Math.max(14, lineH)));
-              }
-              break;
-            }
-          }
-        } catch (err) { logSwallowed('wordLocator', err); }
-      }
-    }
-
-    const halfBox = ROAM_BOX_SIZE * 0.5;
-    const footOffY = hasFullRoamSprites()
-      ? Math.round(ROAM_BOX_SIZE * 0.449)
-      : (isHybridV6Manifest(activeManifest) ? Math.round(48 * Math.min(1.3, state.scale)) : 58); // center -> shoes baseline inside scaled stage
-    const edgePadX = halfBox + Math.max(12, Math.round(14 * state.scale));
-    const edgePadB = halfBox + Math.max(12, Math.round(14 * state.scale));
-    const clampPt = (x, y) => [clamp(x, edgePadX, Math.max(edgePadX, vw - edgePadX)), clamp(y, halfBox + 8, Math.max(halfBox + 8, vh - edgePadB))];
-    const home = getStageHomeCenter();
-    const edgeStageCenter = clampPt(Math.max(rect.right + 18, Math.min(home[0] - 42, rect.right + 54)), Math.max(rect.top + 18, home[1] - 10));
-    const rightTopEdgeCenter = clampPt(rect.right - 36, rect.top - footOffY);
-    const topColCenter = clampPt(wordX, rect.top - footOffY);
-    const wordPerchCenter = clampPt(wordX, wordTopY - footOffY);
-
-    const stepWaypoints = [];
-    if (lineIndex >= 1) {
-      const steps = clamp(lineIndex, 1, 3);
-      for (let i = 1; i <= steps; i++) {
-        const u = i / steps;
-        stepWaypoints.push(clampPt(lerp(topColCenter[0], wordPerchCenter[0], u), lerp(topColCenter[1], wordPerchCenter[1], u)));
-      }
-    }
-    return { rect, wordX, wordTopY, lineIndex, home, edgeStageCenter, rightTopEdgeCenter, topColCenter, stepWaypoints, wordPerchCenter };
-  }
-  function buildRoamPlan(comp, word) {
-    const loc = locateComposerWordTarget(comp, word);
-    const stepDur = loc.stepWaypoints.length > 0 ? clamp(0.45 + loc.stepWaypoints.length * 0.26, 0.60, 1.15) : 0;
-    const t1 = 0.65;              // stand_walk_out
-    const t2 = t1 + 0.50;         // jump_to_edge
-    const t3 = t2 + 0.65;         // walk_top
-    const t4 = t3 + stepDur;      // step_on_words (0 if line 1)
-    const t5 = t4 + 0.55;         // reach_pickup
-    const t6 = t5 + 3.50;         // inspect_hold
-    const t7 = t6 + 0.85;         // return_chair
-    return { ...loc, stepDur, t1, t2, t3, t4, t5, t6, t7 };
-  }
-  function getRoamStateAtElapsed(rel, plan) {
-    if (!plan) return { phase: 'none', center: getStageHomeCenter(), u: 0, walkPhase: 0, leanDeg: 0, reachMix: 0, holdWord: false, dropU: 0, facingRight: false };
-    const home = getStageHomeCenter();
-    if (rel < plan.t1) {
-      const u = clamp(rel / 0.65, 0, 1), k = easeInOutCubic(u);
-      return { phase: 'stand_walk_out', center: [lerp(plan.home[0], plan.edgeStageCenter[0], k), lerp(plan.home[1], plan.edgeStageCenter[1], k)], u, walkPhase: u * Math.PI * 4, leanDeg: -2.4, reachMix: 0, holdWord: false, dropU: 0, facingRight: (plan.edgeStageCenter[0] - plan.home[0]) > 1 };
-    }
-    if (rel < plan.t2) {
-      const u = clamp((rel - plan.t1) / 0.50, 0, 1), k = easeInOutCubic(u);
-      return { phase: 'jump_to_edge', center: [lerp(plan.edgeStageCenter[0], plan.rightTopEdgeCenter[0], k), lerp(plan.edgeStageCenter[1], plan.rightTopEdgeCenter[1], k) - Math.sin(u * Math.PI) * 58], u, walkPhase: 0, leanDeg: lerp(-4, 2, u), reachMix: 0, holdWord: false, dropU: 0, facingRight: (plan.rightTopEdgeCenter[0] - plan.edgeStageCenter[0]) > 1 };
-    }
-    if (rel < plan.t3) {
-      const u = clamp((rel - plan.t2) / 0.65, 0, 1), k = easeInOutCubic(u);
-      const dx = plan.topColCenter[0] - plan.rightTopEdgeCenter[0];
-      const dir = dx < 0 ? -1 : 1;
-      return { phase: 'walk_top', center: [lerp(plan.rightTopEdgeCenter[0], plan.topColCenter[0], k), lerp(plan.rightTopEdgeCenter[1], plan.topColCenter[1], k)], u, walkPhase: u * Math.PI * 4, leanDeg: dir * 2.2, reachMix: 0, holdWord: false, dropU: 0, facingRight: dx > 1 };
-    }
-    if (plan.stepDur > 0 && rel < plan.t4) {
-      const u = clamp((rel - plan.t3) / plan.stepDur, 0, 1);
-      const pts = [plan.topColCenter, ...plan.stepWaypoints];
-      const segF = u * (pts.length - 1);
-      const idx = Math.min(pts.length - 2, Math.floor(segF));
-      const subU = segF - idx, sk = easeInOutCubic(subU);
-      const cx = lerp(pts[idx][0], pts[idx + 1][0], sk);
-      const cy = lerp(pts[idx][1], pts[idx + 1][1], sk) - Math.sin(subU * Math.PI) * 14;
-      return { phase: 'step_on_words', center: [cx, cy], u, walkPhase: u * Math.PI * 2 * (pts.length - 1), leanDeg: 2.5, reachMix: 0, holdWord: false, dropU: 0, stepIdx: idx + 1, facingRight: (pts[idx + 1][0] - pts[idx][0]) > 1 };
-    }
-    if (rel < plan.t5) {
-      const u = clamp((rel - plan.t4) / 0.55, 0, 1);
-      return { phase: 'reach_pickup', center: plan.wordPerchCenter, u, walkPhase: 0, leanDeg: smoothStep(u) * 3.0, reachMix: smoothStep(u), holdWord: u > 0.45, dropU: 0, facingRight: false };
-    }
-    if (rel < plan.t6) {
-      const u = clamp((rel - plan.t5) / 3.50, 0, 1);
-      return { phase: 'inspect_hold', center: plan.wordPerchCenter, u, walkPhase: 0, leanDeg: Math.sin(sim.t * 2.2) * 1.8, reachMix: 1, holdWord: true, dropU: 0, facingRight: false };
-    }
-    if (rel < plan.t7) {
-      const u = clamp((rel - plan.t6) / 0.85, 0, 1);
-      if (u < 0.26) {
-        const su = u / 0.26;
-        return { phase: 'return_chair', center: plan.wordPerchCenter, u, walkPhase: 0, leanDeg: (1 - su) * 3.0, reachMix: 1 - su, holdWord: su < 0.55, dropU: su, facingRight: false };
-      }
-      if (u < 0.62) {
-        const ju = (u - 0.26) / 0.36, jk = easeInOutCubic(ju);
-        return { phase: 'return_chair', center: [lerp(plan.wordPerchCenter[0], plan.edgeStageCenter[0], jk), lerp(plan.wordPerchCenter[1], plan.edgeStageCenter[1], jk) - Math.sin(ju * Math.PI) * 54], u, walkPhase: 0, leanDeg: 3.0, reachMix: 0, holdWord: false, dropU: 1, facingRight: (plan.edgeStageCenter[0] - plan.wordPerchCenter[0]) > 1 };
-      }
-      const wu = (u - 0.62) / 0.38, wk = easeInOutCubic(wu);
-      return { phase: 'return_chair', center: [lerp(plan.edgeStageCenter[0], home[0], wk), lerp(plan.edgeStageCenter[1], home[1], wk)], u, walkPhase: wu * Math.PI * 3, leanDeg: 2.2, reachMix: 0, holdWord: false, dropU: 1, facingRight: (home[0] - plan.edgeStageCenter[0]) > 1 };
-    }
-    return { phase: 'none', center: home, u: 1, walkPhase: 0, leanDeg: 0, reachMix: 0, holdWord: false, dropU: 1, facingRight: false };
-  }
-  function triggerComposerRoam(forceManual = false, wordOverride = null) {
-    if (state.squeezed || sim.asleepInCorner || state.framing === 'capsule') return false;
-    if (sim.entranceActive) skipEntrance();
-    const comp = findAntigravityComposer();
-    const plucked = wordOverride != null ? String(wordOverride) : (comp ? extractComposerWord(comp.text) : '');
-    if (!forceManual && (!comp || !plucked)) return false;
-    const plan = buildRoamPlan(comp, plucked);
-    sim.roamWord = plucked;
-    sim.roamReply = buildComposerWordReply(plucked);
-    sim.roamTarget = plan.rect;
-    sim.roamPlan = plan;
-    sim.roamFootprints = [];
-    sim.roamStartCenter = plan.home;
-    sim.roamPerchCenter = plan.wordPerchCenter;
-    sim.roamPhase = 'stand_walk_out';
-    sim.roamElapsed = 0;
-    sim.roamLastAt = sim.t;
-    sim.roamBurstKeys = 0;
-    sim.roamBurstWindowStart = sim.t;
-    sim.lastActivityAt = sim.t;
-    if (statsOpen) toggleStatsPopover(false);
-    return true;
-  }
-  function retreatComposerRoam(immediate = false) {
-    if (sim.roamPhase === 'none') return;
-    if (immediate || !sim.roamPlan) {
-      sim.roamPhase = 'none';
-      sim.roamElapsed = 0;
-      sim.roamCurRect = null;
-      sim.roamPlan = null;
-      sim.roamFootprints = [];
-      roamWrap.style.display = 'none';
-      return;
-    }
-    if (sim.roamPhase !== 'return_chair') {
-      const cur = getRoamStateAtElapsed(sim.roamElapsed, sim.roamPlan);
-      sim.roamPlan.wordPerchCenter = cur.center;
-      sim.roamPhase = 'return_chair';
-      sim.roamElapsed = sim.roamPlan.t6;
-    }
-  }
+  const overlayStageCtx = {
+    get root() { return root; },
+    get ANCHOR_HEAD() { return ANCHOR_HEAD; },
+    get ARM_KINEMATICS() { return ARM_KINEMATICS; },
+    get CENTER_KEY_CODES() { return CENTER_KEY_CODES; },
+    get DESK_KB_QUAD() { return DESK_KB_QUAD; },
+    get DESK_KEYS() { return DESK_KEYS; },
+    get DESK_KEY_BY_CODE() { return DESK_KEY_BY_CODE; },
+    get FINGER_BASE_R() { return FINGER_BASE_R; },
+    get FINGER_MAX_LEN() { return FINGER_MAX_LEN; },
+    get FINGER_TIP_R() { return FINGER_TIP_R; },
+    get HIP_ANCHOR() { return HIP_ANCHOR; },
+    get HOME_FINGER_KEYS() { return HOME_FINGER_KEYS; },
+    get HOST_ID() { return HOST_ID; },
+    get IRIS_MAX() { return IRIS_MAX; },
+    get KEY_FINGER_MAP() { return KEY_FINGER_MAP; },
+    get NECK_ANCHOR() { return NECK_ANCHOR; },
+    get PALM_LOCAL_REST_Y() { return PALM_LOCAL_REST_Y; },
+    get PEEK_CENTER_X() { return PEEK_CENTER_X; },
+    get PEEK_ORIGIN_Y() { return PEEK_ORIGIN_Y; },
+    get PEEK_SPAN() { return PEEK_SPAN; },
+    get PIVOTS() { return PIVOTS; },
+    get PRIMARY_CENTER_KEYS() { return PRIMARY_CENTER_KEYS; },
+    get REACH_PAD_BOT() { return REACH_PAD_BOT; },
+    get REACH_PAD_TOP() { return REACH_PAD_TOP; },
+    get REACH_PAD_X() { return REACH_PAD_X; },
+    get ROAM_BOX_SIZE() { return ROAM_BOX_SIZE; },
+    get SKIN_INK() { return SKIN_INK; },
+    get STOP_WORDS() { return STOP_WORDS; },
+    get activeGeom() { return activeGeom; },
+    get activeLayers() { return activeLayers; },
+    get activeManifest() { return activeManifest; },
+    get atlasImg() { return atlasImg; },
+    get atlasLoaded() { return atlasLoaded; },
+    bilerpQuad: (...args) => bilerpQuad(...args),
+    get bugBeetleProp() { return bugBeetleProp; },
+    get clamp() { return clamp; },
+    get deskMouseProp() { return deskMouseProp; },
+    drawBox: (...args) => drawBox(...args),
+    drawCrystalStar: (...args) => drawCrystalStar(...args),
+    drawStarlightMilkTeaCup: (...args) => drawStarlightMilkTeaCup(...args),
+    get easeInOutCubic() { return easeInOutCubic; },
+    get easeOutCubic() { return easeOutCubic; },
+    getCatchStarStagePos: (...args) => getCatchStarStagePos(...args),
+    get getKbBounds() { return _part_hands.getKbBounds; },
+    get getLocale() { return getLocale; },
+    get glRig() { return glRig; },
+    get hasFullRoamSprites() { return hasFullRoamSprites; },
+    get hostEl() { return hostEl; },
+    get isCompactPerchActive() { return isCompactPerchActive; },
+    isHybridV6Manifest: (...args) => isHybridV6Manifest(...args),
+    get isSmallScaleSimplified() { return isSmallScaleSimplified; },
+    get kbOverlayCanvas() { return kbOverlayCanvas; },
+    get kbOverlayCtx() { return kbOverlayCtx; },
+    get lastKbOverlayOn() { return lastKbOverlayOn; },
+    set lastKbOverlayOn(v) { lastKbOverlayOn = v; },
+    get lastKbOverlaySig() { return lastKbOverlaySig; },
+    set lastKbOverlaySig(v) { lastKbOverlaySig = v; },
+    get lerp() { return lerp; },
+    logSwallowed: (...args) => logSwallowed(...args),
+    pickAgeQuote: (...args) => pickAgeQuote(...args),
+    polyPath: (...args) => polyPath(...args),
+    get reachCanvas() { return reachCanvas; },
+    get roamWrap() { return roamWrap; },
+    selectActiveV6Expr: (...args) => selectActiveV6Expr(...args),
+    get sim() { return sim; },
+    skipEntrance: (...args) => skipEntrance(...args),
+    get smoothStep() { return smoothStep; },
+    get stageWrap() { return stageWrap; },
+    get starFishProp() { return starFishProp; },
+    get state() { return state; },
+    get statsOpen() { return statsOpen; },
+    toggleStatsPopover: (...args) => toggleStatsPopover(...args),
+  };
+  const _part_roam = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createRoamController)(overlayStageCtx);
+  const { buildComposerWordReply, findAntigravityComposer, getRoamStateAtElapsed, readComposerText, retreatComposerRoam, triggerComposerRoam } = _part_roam;
 
   // Sizing, DPR<=3 & Auto-Squeeze
   let rightDrawerOffset = 0, lastDpr = 1, curFpsCap = 60, hiddenPaused = Boolean(document.hidden);
@@ -5153,989 +4088,8 @@
     }
   }
 
-  function getKeycapStagePos(code, sideHint = 'left') {
-    const m = DESK_KEY_BY_CODE.get(code) || DESK_KEY_BY_CODE.get(sideHint === 'right' ? 'KeyJ' : 'KeyF');
-    const u = code === 'Space' ? m.u + m.uw * (sideHint === 'right' ? 0.68 : 0.32) : m.u + m.uw * 0.5;
-    const v = m.v + m.vh * (code === 'Space' ? 0.44 : 0.52);
-    return bilerpQuad(DESK_KB_QUAD, u, v);
-  }
-
-  function solveTwoBoneIK2D(sh, tgt, l1, l2, bendSign) {
-    const dx = tgt[0] - sh[0];
-    const dy = tgt[1] - sh[1];
-    const dRaw = Math.hypot(dx, dy) || 1;
-    const d = clamp(dRaw, Math.max(10, Math.abs(l1 - l2) + 4), Math.max(16, l1 + l2 - 3));
-    const ux = dx / dRaw;
-    const uy = dy / dRaw;
-    const a = (l1 * l1 - l2 * l2 + d * d) / (2 * d);
-    const h = Math.sqrt(Math.max(0, l1 * l1 - a * a));
-    const pxp = -uy * bendSign;
-    const pyp = ux * bendSign;
-    const el = [sh[0] + ux * a + pxp * h, sh[1] + uy * a + pyp * h];
-    const wr = [sh[0] + ux * d, sh[1] + uy * d];
-    return { elbow: el, wrist: wr };
-  }
-
-  function getKbBounds() {
-    if (Array.isArray(DESK_KB_QUAD) && DESK_KB_QUAD.length === 4) {
-      const xs = DESK_KB_QUAD.map((p) => Number(p[0]) || 0);
-      const ys = DESK_KB_QUAD.map((p) => Number(p[1]) || 0);
-      return { minX: Math.min(...xs), maxX: Math.max(...xs), minY: Math.min(...ys), maxY: Math.max(...ys) };
-    }
-    return { minX: 268, maxX: 713, minY: 761, maxY: 828 };
-  }
-
-  function getActiveHandStyle() {
-    const hs = activeGeom.handStyle || {};
-    return {
-      skinStops: Array.isArray(hs.skinStops) && hs.skinStops.length >= 3 ? hs.skinStops : ['#fff3ee', '#fde6dc', '#fad3c8'],
-      blushRgb: Array.isArray(hs.blushRgb) && hs.blushRgb.length >= 3 ? hs.blushRgb : [244, 143, 177],
-      inkColor: hs.inkColor || SKIN_INK,
-      cuffColor: hs.cuffColor || '#f8f5ff',
-      cuffInk: hs.cuffInk || '#4c3566',
-      sleeveColor: hs.sleeveColor || '#62498e',
-      fingerScale: Number(hs.fingerScale) || 1.0,
-      wristOffset: Number(hs.wristOffset) || 10.0,
-    };
-  }
-
-  function stepTenFingers(dt, snap = false) {
-    const expRate = (cur, tgt, rate) => (snap ? tgt : cur + (tgt - cur) * (1 - Math.exp(-dt * rate)));
-    const sides = ['left', 'right'];
-    const kbB = getKbBounds();
-    const midX = Number(PIVOTS.torso_body?.[0] ?? HIP_ANCHOR[0] ?? 500);
-    const homeCenterY = (getKeycapStagePos('KeyF', 'left')[1] + getKeycapStagePos('KeyJ', 'right')[1]) * 0.5;
-    for (const side of sides) {
-      const activeByFinger = Array(5).fill(null);
-      for (const c of sim.pressedExtended) {
-        const km = KEY_FINGER_MAP[c];
-        if (!km) continue;
-        const resolvedSide = km.side === 'space' ? sim.spaceActiveSide : km.side;
-        if (resolvedSide === side) activeByFinger[km.finger] = c;
-      }
-      const pulse = side === 'left' ? sim.leftTapPulse : sim.rightTapPulse;
-      const lastCode = sim.lastTypedKeyBySide?.[side];
-      if (!activeByFinger.some(Boolean) && pulse > 0.35 && lastCode) {
-        const km = KEY_FINGER_MAP[lastCode];
-        if (km && (km.side === side || (km.side === 'space' && sim.spaceActiveSide === side))) {
-          activeByFinger[km.finger] = lastCode;
-        }
-      }
-      // Compute compact palm anchor X near active key so idle fingers stay naturally clustered
-      const fMapLocal = side === 'left' ? [15, 7.5, 0, -7.5, -14.5] : [-15, -7.5, 0, 7.5, 14.5];
-      const sideKey = side === 'left' ? 'L' : 'R';
-      let palmAnchorX = Number(ARM_KINEMATICS[sideKey]?.keyboardHome?.[0] ?? (side === 'left' ? 392 : 608));
-      let palmAnchorY = homeCenterY;
-      let actSumX = 0, actSumY = 0, actCnt = 0;
-      for (let fi = 0; fi < 5; fi++) {
-        if (!activeByFinger[fi]) continue;
-        const [kx, ky] = getKeycapStagePos(activeByFinger[fi], side);
-        actSumX += kx - fMapLocal[fi];
-        actSumY += ky;
-        actCnt += 1;
-      }
-      if (actCnt > 0) {
-        palmAnchorX = clamp(actSumX / actCnt, side === 'left' ? kbB.minX - 8 : midX + 18, side === 'left' ? midX - 18 : kbB.maxX + 8);
-        palmAnchorY = clamp(actSumY / actCnt, kbB.minY - 6, kbB.maxY + 12);
-      }
-      const anyActive = actCnt > 0;
-      const list = sim.fingers[side];
-      for (let fi = 0; fi < 5; fi++) {
-        const f = list[fi];
-        const actCode = activeByFinger[fi];
-        const [defX, defY] = getKeycapStagePos(HOME_FINGER_KEYS[side][fi], side);
-        const clusterX = palmAnchorX + fMapLocal[fi];
-        const clusterY = palmAnchorY + PALM_LOCAL_REST_Y[fi];
-        const [kx, ky] = actCode ? getKeycapStagePos(actCode, side) : [lerp(defX, clusterX, 0.86), lerp(defY, clusterY, 0.86)];
-        const isPressing = Boolean(actCode);
-        const liftTgt = !isPressing && anyActive ? 1 : 0;
-        f.x = expRate(f.x, kx, 28);
-        f.y = expRate(f.y, ky, 28);
-        f.press = expRate(f.press, isPressing ? 1 : 0, isPressing ? 42 : 18);
-        f.lift = expRate(f.lift, liftTgt, 20);
-        f.code = actCode || HOME_FINGER_KEYS[side][fi];
-        f.active = isPressing;
-      }
-    }
-  }
-
-  function strokeFingerCapsules(c, list, extraPadW, styleOrGradFn, inkMode = false, blushRgb = [244, 143, 177]) {
-    c.lineCap = 'round';
-    c.lineJoin = 'round';
-    for (const f of list) {
-      const col = typeof styleOrGradFn === 'function' ? styleOrGradFn(f) : styleOrGradFn;
-      c.strokeStyle = col;
-      c.lineWidth = Math.max(0.4, f.rBase * 2 + extraPadW);
-      c.beginPath(); c.moveTo(f.kx, f.ky); c.lineTo(f.mx, f.my); c.stroke();
-      c.lineWidth = Math.max(0.4, f.rTip * 2 + extraPadW);
-      c.beginPath(); c.moveTo(f.mx, f.my); c.lineTo(f.tx, f.ty); c.stroke();
-      if (!inkMode) {
-        if (f.blush > 0.05) {
-          c.save();
-          c.fillStyle = `rgba(${blushRgb[0]}, ${blushRgb[1]}, ${blushRgb[2]}, ${(0.18 * f.blush).toFixed(3)})`;
-          c.beginPath(); c.arc(f.tx, f.ty, f.rTip * 0.86, 0, Math.PI * 2); c.fill();
-          c.restore();
-        }
-        if (f.nail !== false) {
-          const dx2 = f.tx - f.mx, dy2 = f.ty - f.my;
-          const nailX = lerp(f.mx, f.tx, 0.72), nailY = lerp(f.my, f.ty, 0.72);
-          c.fillStyle = 'rgba(255, 255, 255, 0.82)';
-          c.beginPath(); c.ellipse(nailX, nailY, f.rTip * 0.42, f.rTip * 0.28, Math.atan2(dy2, dx2), 0, Math.PI * 2); c.fill();
-        }
-      }
-    }
-  }
-
-  function renderUnifiedHand(c, px, py, sc, palmPathFn, palmGradFn, fingersRaw, { palmBlush = null, inkScale = 1.0, handStyle = null } = {}) {
-    const hs = handStyle || getActiveHandStyle();
-    const fScale = hs.fingerScale || 1.0;
-    const inkCol = hs.inkColor || SKIN_INK;
-    const [stop0, stop1, stop2] = hs.skinStops;
-    const inkW = clamp(1.28 * sc * inkScale, 0.50, 1.65);
-    const sepW = clamp(0.56 * sc, 0.34, 0.82);
-    const fingersPx = fingersRaw.map((f) => ({
-      ...f,
-      kx: px(f.kx), ky: py(f.ky), mx: px(f.mx), my: py(f.my), tx: px(f.tx), ty: py(f.ty),
-      rBase: (f.rBase ?? FINGER_BASE_R[f.fi ?? 1]) * sc * fScale * (f.rMul ?? 1),
-      rTip: (f.rTip ?? FINGER_TIP_R[f.fi ?? 1]) * sc * fScale * (f.rMul ?? 1),
-      blush: f.blush ?? 0,
-    }));
-    const makeFingerGrad = (f) => {
-      const g = c.createLinearGradient(f.kx, f.ky, f.tx, f.ty);
-      g.addColorStop(0, stop0);
-      g.addColorStop(0.56, stop1);
-      g.addColorStop(1, f.blush > 0.28 ? '#f8bcc0' : stop2);
-      return g;
-    };
-
-    // Pass 1: Unified outer silhouette contour (zero dark bleed into neighbor fingers)
-    c.save();
-    palmPathFn();
-    c.fillStyle = inkCol;
-    c.fill();
-    c.strokeStyle = inkCol;
-    c.lineWidth = inkW * 2;
-    c.lineJoin = 'round';
-    c.stroke();
-    strokeFingerCapsules(c, fingersPx, inkW * 2, inkCol, true, hs.blushRgb);
-    c.restore();
-
-    // Pass 2: Luminous porcelain-peach palm interior fill + soft center warmth
-    c.save();
-    palmPathFn();
-    c.fillStyle = palmGradFn();
-    c.fill();
-    if (palmBlush) palmBlush();
-    c.restore();
-
-    // Pass 3: Fingers ordered with delicate translucent separator line + bright peach fill
-    c.save();
-    c.lineCap = 'round';
-    c.lineJoin = 'round';
-    for (const f of fingersPx) {
-      c.strokeStyle = 'rgba(116, 84, 116, 0.42)';
-      c.lineWidth = f.rBase * 2 + sepW * 2;
-      c.beginPath(); c.moveTo(f.kx, f.ky); c.lineTo(f.mx, f.my); c.stroke();
-      c.lineWidth = f.rTip * 2 + sepW * 2;
-      c.beginPath(); c.moveTo(f.mx, f.my); c.lineTo(f.tx, f.ty); c.stroke();
-      strokeFingerCapsules(c, [f], 0, makeFingerGrad, false, hs.blushRgb);
-    }
-    c.restore();
-  }
-
-  function drawScallopedLaceCuff(c, px, py, sc, wx, wy, dirX, dirY, hs) {
-    const fScale = hs.fingerScale || 1.0;
-    const nx = -dirY, ny = dirX;
-    c.save();
-    c.fillStyle = hs.cuffColor || '#f8f5ff';
-    c.strokeStyle = hs.cuffInk || '#4c3566';
-    c.lineWidth = Math.max(0.7, 1.05 * sc);
-    for (let li = -2; li <= 2; li++) {
-      const lx = wx + nx * (li * 6.4 * fScale) - dirX * 1.5;
-      const ly = wy + ny * (li * 6.4 * fScale) - dirY * 1.5;
-      c.beginPath();
-      c.arc(px(lx), py(ly), 4.1 * fScale * sc, 0, Math.PI * 2);
-      c.fill();
-      c.stroke();
-    }
-    c.restore();
-  }
-
-  function drawArticulatedAnimeHand(c, opts) {
-    if (isHybridV6Manifest(activeManifest)) return;
-    const { mode, sideSign, px, py, sc, alpha = 1 } = opts;
-    if (alpha <= 0.02) return;
-    const hs = getActiveHandStyle();
-    const fScale = hs.fingerScale;
-    const [stop0, stop1, stop2] = hs.skinStops;
-    const [bR, bG, bB] = hs.blushRgb;
-    c.save();
-    c.globalAlpha *= alpha;
-
-    if (mode === 'desk') {
-      const { joint, fingers, postureMix = 0, kbDrop = 0, tapPulse = 0 } = opts;
-      if (!joint || !joint.wrist || !fingers) { c.restore(); return; }
-      const ang = joint.forearmAngle ?? Math.PI * 0.5;
-      const fx = Math.cos(ang), fy = Math.sin(ang);
-      const wx0 = joint.wrist[0] - fx * 3.5, wy0 = joint.wrist[1] - fy * 3.5;
-      let fSumX = 0, fSumY = 0;
-      for (let i = 0; i < 5; i++) { fSumX += fingers[i].x; fSumY += fingers[i].y; }
-      const fCentX = fSumX / 5, fCentY = fSumY / 5;
-      const idlePalmX = wx0 + fx * 15 * fScale, idlePalmY = wy0 + fy * 15 * fScale;
-      const deskPalmX = lerp(wx0, fCentX, 0.56), deskPalmY = clamp(wy0 + 16, wy0 + 10, fCentY - 10);
-      const palmX = lerp(idlePalmX, deskPalmX, postureMix);
-      const palmY = lerp(idlePalmY, deskPalmY, postureMix);
-      const tiltRad = lerp(ang - Math.PI * 0.5, clamp((fCentX - wx0) * 0.008, -0.20, 0.20), postureMix);
-      const cR = Math.cos(tiltRad), sR = Math.sin(tiltRad);
-      const rotPt = (lx, ly) => [palmX + (lx * cR - ly * sR) * fScale, palmY + (lx * sR + ly * cR) * fScale];
-
-      if (postureMix > 0.15) {
-        c.fillStyle = `rgba(79, 70, 229, ${(0.08 * postureMix).toFixed(3)})`;
-        c.beginPath();
-        c.ellipse(px(palmX), py(palmY + 14 + kbDrop), 24 * fScale * sc, 10 * fScale * sc, tiltRad, 0, Math.PI * 2);
-        c.fill();
-      }
-
-      // Align wrist width strictly in palm local X frame (prevents bowtie crossing!)
-      let wPerpX = -fy, wPerpY = fx;
-      if (wPerpX * cR + wPerpY * sR < 0) { wPerpX = -wPerpX; wPerpY = -wPerpY; }
-      const wLx = wx0 - wPerpX * 16.0 * fScale, wLy = wy0 - wPerpY * 16.0 * fScale;
-      const wRx = wx0 + wPerpX * 16.0 * fScale, wRy = wy0 + wPerpY * 16.0 * fScale;
-      const [pRimL0, pRimL1] = rotPt(-22.5, 2);
-      const [pRimR0, pRimR1] = rotPt(22.5, 2);
-      const [pBotL0, pBotL1] = rotPt(-20.0, 11);
-      const [pBotR0, pBotR1] = rotPt(20.0, 11);
-      const [pMidBot0, pMidBot1] = rotPt(0, 14);
-
-      const palmPathFn = () => {
-        c.beginPath();
-        c.moveTo(px(wLx), py(wLy));
-        c.quadraticCurveTo(px(pRimL0), py(pRimL1), px(pBotL0), py(pBotL1));
-        c.quadraticCurveTo(px(pMidBot0), py(pMidBot1), px(pBotR0), py(pBotR1));
-        c.quadraticCurveTo(px(pRimR0), py(pRimR1), px(wRx), py(wRy));
-        c.closePath();
-      };
-      const palmGradFn = () => {
-        const g = c.createLinearGradient(px(wx0), py(wy0), px(pMidBot0), py(pMidBot1));
-        g.addColorStop(0, stop0);
-        g.addColorStop(0.58, stop1);
-        g.addColorStop(1, stop2);
-        return g;
-      };
-      const palmBlush = () => {
-        c.save();
-        c.fillStyle = `rgba(${bR}, ${bG}, ${bB}, 0.14)`;
-        c.beginPath(); c.ellipse(px(palmX), py(palmY + 6), 11 * fScale * sc, 5 * fScale * sc, tiltRad, 0, Math.PI * 2); c.fill();
-        c.restore();
-      };
-
-      const kLayout = [
-        [sideSign * -18.5, 2.0],
-        [sideSign * -11.5, 7.2],
-        [sideSign * -3.2, 8.8],
-        [sideSign * 5.2, 8.0],
-        [sideSign * 13.5, 5.4],
-      ];
-      const restOff = [
-        [sideSign * -5.5, 13.5],
-        [sideSign * -1.8, 19.0],
-        [sideSign * 0.8, 20.5],
-        [sideSign * 2.8, 19.0],
-        [sideSign * 4.5, 15.5],
-      ];
-      const fingersRaw = [];
-      for (let fi = 0; fi < 5; fi++) {
-        const f = fingers[fi];
-        const [kx, ky] = rotPt(kLayout[fi][0], kLayout[fi][1]);
-        const [rx, ry] = rotPt(kLayout[fi][0] + restOff[fi][0], kLayout[fi][1] + restOff[fi][1]);
-        const hoverLift = (1 - f.press) * 7.5 + f.lift * 3.0;
-        const dx = f.x, dy = f.y + kbDrop - hoverLift;
-        let tx = lerp(rx, dx, postureMix);
-        let ty = lerp(ry, dy, postureMix);
-        const vdx = tx - kx, vdy = ty - ky;
-        const vLen = Math.hypot(vdx, vdy) || 1;
-        const maxL = FINGER_MAX_LEN[fi] * fScale;
-        if (vLen > maxL) {
-          tx = kx + (vdx / vLen) * maxL;
-          ty = ky + (vdy / vLen) * maxL;
-        }
-        const archUp = (1 - 0.58 * f.press) * (fi === 0 ? 4.0 : 6.8) * fScale;
-        const mx = lerp(kx, tx, 0.52);
-        const my = lerp(ky, ty, 0.52) - archUp;
-        fingersRaw.push({ fi, press: f.press, kx, ky, mx, my, tx, ty, blush: Math.max(f.press, tapPulse * 0.45) });
-
-        if (postureMix > 0.12) {
-          const surfY = f.y + kbDrop;
-          const shAlpha = (0.08 + f.press * 0.22) * postureMix;
-          const shRx = lerp(7.8, 5.4, f.press) * fScale * sc;
-          const shRy = lerp(3.4, 2.4, f.press) * fScale * sc;
-          c.fillStyle = `rgba(49, 46, 129, ${shAlpha.toFixed(3)})`;
-          c.beginPath();
-          c.ellipse(px(tx), py(surfY + 1.5), shRx, shRy, 0, 0, Math.PI * 2);
-          c.fill();
-          if (f.press > 0.45) {
-            c.strokeStyle = sideSign < 0
-              ? `rgba(56, 189, 248, ${(f.press * 0.72).toFixed(3)})`
-              : `rgba(244, 114, 182, ${(f.press * 0.72).toFixed(3)})`;
-            c.lineWidth = Math.max(0.8, 1.2 * sc);
-            c.beginPath(); c.ellipse(px(tx), py(surfY), 7.5 * fScale * sc, 3.6 * fScale * sc, 0, 0, Math.PI * 2); c.stroke();
-          }
-        }
-      }
-      fingersRaw.sort((a, b) => a.press - b.press);
-      renderUnifiedHand(c, px, py, sc, palmPathFn, palmGradFn, fingersRaw, { palmBlush, handStyle: hs });
-      if (isV6) drawScallopedLaceCuff(c, px, py, sc, wx0, wy0, fx, fy, hs);
-    } else if (mode === 'grasp') {
-      const { wristPt, aimAng, grabCurl = 0 } = opts;
-      const wx = wristPt[0], wy = wristPt[1];
-      const ux = Math.cos(aimAng), uy = Math.sin(aimAng);
-      const nx = -uy * sideSign, ny = ux * sideSign;
-      const palmLen = lerp(19, 15, grabCurl) * fScale;
-      const px0 = wx + ux * palmLen, py0 = wy + uy * palmLen;
-
-      const palmPathFn = () => {
-        c.save();
-        c.translate(px(px0), py(py0));
-        c.rotate(aimAng);
-        c.beginPath(); c.ellipse(0, 0, 19.0 * fScale * sc, 17.0 * fScale * sc, 0, 0, Math.PI * 2);
-        c.restore();
-      };
-      const palmGradFn = () => {
-        const g = c.createLinearGradient(px(wx), py(wy), px(px0), py(py0));
-        g.addColorStop(0, stop0);
-        g.addColorStop(0.65, stop1);
-        g.addColorStop(1, stop2);
-        return g;
-      };
-      const palmBlush = () => {
-        c.save();
-        c.translate(px(px0), py(py0));
-        c.rotate(aimAng);
-        c.fillStyle = `rgba(${bR}, ${bG}, ${bB}, 0.24)`;
-        c.beginPath(); c.ellipse(3.5 * fScale * sc, 0, 10.5 * fScale * sc, 8.8 * fScale * sc, 0, 0, Math.PI * 2); c.fill();
-        c.restore();
-      };
-      const splaySpecs = [
-        { kU: 2, kN: -15.5, baseA: -0.92, splayA: -1.18, reach: 38, curlIn: 0.76 },
-        { kU: 15, kN: -9.8, baseA: -0.26, splayA: -0.46, reach: 50, curlIn: 0.96 },
-        { kU: 17, kN: -1.8, baseA: 0.02, splayA: -0.02, reach: 54, curlIn: 1.00 },
-        { kU: 15, kN: 6.8, baseA: 0.28, splayA: 0.44, reach: 49, curlIn: 0.94 },
-        { kU: 10, kN: 14.0, baseA: 0.56, splayA: 0.86, reach: 40, curlIn: 0.86 },
-      ];
-      const fingersRaw = [];
-      for (let fi = 4; fi >= 0; fi--) {
-        const sp = splaySpecs[fi];
-        const kx = px0 + (ux * sp.kU + nx * sp.kN) * fScale;
-        const ky = py0 + (uy * sp.kU + ny * sp.kN) * fScale;
-        const fAng = aimAng + lerp(sp.splayA, sp.baseA * 0.45, grabCurl) * sideSign;
-        const outLen = lerp(sp.reach, sp.reach * 0.54, grabCurl) * fScale;
-        const mx = kx + Math.cos(fAng) * (outLen * 0.62);
-        const my = ky + Math.sin(fAng) * (outLen * 0.62);
-        const hookAng = fAng + (-0.18 + grabCurl * sp.curlIn * 1.15) * (fi === 0 ? -sideSign : sideSign);
-        const seg2Len = lerp(sp.reach * 0.46, sp.reach * 0.36, grabCurl) * fScale;
-        fingersRaw.push({ fi, kx, ky, mx, my, tx: mx + Math.cos(hookAng) * seg2Len, ty: my + Math.sin(hookAng) * seg2Len, rMul: 1.08, blush: 0.68 });
-      }
-      renderUnifiedHand(c, px, py, sc, palmPathFn, palmGradFn, fingersRaw, { palmBlush, handStyle: hs });
-      if (isV6) drawScallopedLaceCuff(c, px, py, sc, wx, wy, ux, uy, hs);
-    } else if (mode === 'chin_cup' || mode === 'paw_curl' || mode === 'palm_warm' || mode === 'desk_fold' || mode === 'point_up') {
-      const { wristPt, aimAng = -Math.PI * 0.5 } = opts;
-      const wx = wristPt[0], wy = wristPt[1];
-      const ux = Math.cos(aimAng), uy = Math.sin(aimAng);
-      const nx = -uy * sideSign, ny = ux * sideSign;
-      const palmDist = (mode === 'desk_fold' ? 14 : 16) * fScale;
-      const px0 = wx + ux * palmDist, py0 = wy + uy * palmDist;
-      const palmRx = (mode === 'paw_curl' ? 17.5 : mode === 'palm_warm' ? 16.5 : 18.0) * fScale;
-      const palmRy = (mode === 'paw_curl' ? 16.0 : mode === 'desk_fold' ? 14.5 : 15.5) * fScale;
-
-      const palmPathFn = () => {
-        c.save();
-        c.translate(px(px0), py(py0));
-        c.rotate(aimAng);
-        c.beginPath(); c.ellipse(0, 0, palmRx * sc, palmRy * sc, 0, 0, Math.PI * 2);
-        c.restore();
-      };
-      const palmGradFn = () => {
-        const g = c.createLinearGradient(px(wx), py(wy), px(px0), py(py0));
-        g.addColorStop(0, stop0);
-        g.addColorStop(0.6, stop1);
-        g.addColorStop(1, stop2);
-        return g;
-      };
-      const palmBlush = () => {
-        c.save();
-        c.translate(px(px0), py(py0));
-        c.rotate(aimAng);
-        c.fillStyle = mode === 'paw_curl' ? `rgba(${bR}, ${bG}, ${bB}, 0.34)` : `rgba(${bR}, ${bG}, ${bB}, 0.20)`;
-        c.beginPath(); c.ellipse(2 * fScale * sc, 0, 9.5 * fScale * sc, 7.2 * fScale * sc, 0, 0, Math.PI * 2); c.fill();
-        c.restore();
-      };
-
-      const fingersRaw = [];
-      if (mode === 'chin_cup') {
-        // Gentle cupped anime fingers cradling right jawline
-        const specs = [
-          [0, 1.5, -13.5, -0.55, -0.35, 19, 13],
-          [1, 11.5, -8.5, -0.38, -0.62, 18, 13],
-          [2, 13.5, -1.8, -0.32, -0.58, 19, 14],
-          [3, 12.0, 5.0, -0.22, -0.52, 18, 13],
-          [4, 8.5, 11.2, -0.10, -0.46, 15, 11],
-        ];
-        for (const [fi, ku, kn, a1, a2, l1, l2] of specs) {
-          const kx = px0 + (ux * ku + nx * kn) * fScale, ky = py0 + (uy * ku + ny * kn) * fScale;
-          const b1 = aimAng + a1 * sideSign;
-          const mx = kx + Math.cos(b1) * l1 * fScale, my = ky + Math.sin(b1) * l1 * fScale;
-          const b2 = b1 + a2 * sideSign;
-          fingersRaw.push({ fi, kx, ky, mx, my, tx: mx + Math.cos(b2) * l2 * fScale, ty: my + Math.sin(b2) * l2 * fScale, rMul: 1.06, blush: 0.55 });
-        }
-      } else if (mode === 'paw_curl') {
-        const specs = [
-          [0, 3, -12, -0.82, 0.52, 14, 10],
-          [1, 11, -7.5, -0.28, 1.15, 13, 10],
-          [2, 12.5, -1.5, -0.05, 1.18, 14, 11],
-          [3, 11.5, 5.0, 0.16, 1.15, 13, 10],
-          [4, 8.5, 10.8, 0.38, 1.10, 11, 9],
-        ];
-        for (const [fi, ku, kn, a1, curlA, l1, l2] of specs) {
-          const kx = px0 + (ux * ku + nx * kn) * fScale, ky = py0 + (uy * ku + ny * kn) * fScale;
-          const b1 = aimAng + a1 * sideSign;
-          const mx = kx + Math.cos(b1) * l1 * fScale, my = ky + Math.sin(b1) * l1 * fScale;
-          const b2 = b1 + curlA * (fi === 0 ? -sideSign : sideSign);
-          fingersRaw.push({ fi, kx, ky, mx, my, tx: mx + Math.cos(b2) * l2 * fScale, ty: my + Math.sin(b2) * l2 * fScale, rMul: 1.12, blush: 0.72, nail: false });
-        }
-      } else if (mode === 'palm_warm') {
-        const specs = [
-          [0, 3, -12.5, -0.52, 0.20, 17, 13],
-          [1, 12, -7.5, -0.18, 0.28, 22, 16],
-          [2, 13.5, -1.5, -0.04, 0.28, 24, 17],
-          [3, 12.0, 5.0, 0.12, 0.28, 22, 16],
-          [4, 9.0, 11.0, 0.28, 0.25, 18, 13],
-        ];
-        for (const [fi, ku, kn, a1, c2, l1, l2] of specs) {
-          const kx = px0 + (ux * ku + nx * kn) * fScale, ky = py0 + (uy * ku + ny * kn) * fScale;
-          const b1 = aimAng + a1 * sideSign;
-          const mx = kx + Math.cos(b1) * l1 * fScale, my = ky + Math.sin(b1) * l1 * fScale;
-          const b2 = b1 - c2 * sideSign;
-          fingersRaw.push({ fi, kx, ky, mx, my, tx: mx + Math.cos(b2) * l2 * fScale, ty: my + Math.sin(b2) * l2 * fScale, rMul: 1.05, blush: 0.80 });
-        }
-      } else if (mode === 'desk_fold') {
-        const specs = [
-          [0, 4, 11.5, 0.45, -0.15, 16, 12],
-          [1, 12, -7.5, -0.12, 0.08, 21, 15],
-          [2, 13.5, -2.0, 0.0, 0.08, 23, 16],
-          [3, 12.5, 3.8, 0.10, 0.08, 21, 15],
-          [4, 10.0, 9.2, 0.22, 0.08, 17, 12],
-        ];
-        for (const [fi, ku, kn, a1, a2, l1, l2] of specs) {
-          const kx = px0 + (ux * ku + nx * kn) * fScale, ky = py0 + (uy * ku + ny * kn) * fScale;
-          const b1 = aimAng + a1 * sideSign;
-          const mx = kx + Math.cos(b1) * l1 * fScale, my = ky + Math.sin(b1) * l1 * fScale;
-          const b2 = b1 + a2 * sideSign;
-          fingersRaw.push({ fi, kx, ky, mx, my, tx: mx + Math.cos(b2) * l2 * fScale, ty: my + Math.sin(b2) * l2 * fScale, rMul: 1.0, blush: 0.25 });
-        }
-      } else if (mode === 'point_up') {
-        // Extended index finger (fi=1) pointing neatly up; others tucked
-        const specs = [
-          [0, 3, -11.5, -0.58, 0.48, 14, 10],
-          [2, 10, 0.5, 0.22, 1.15, 12, 9],
-          [3, 9, 6.2, 0.34, 1.15, 11, 8],
-          [4, 7, 11.5, 0.45, 1.10, 9, 7],
-          [1, 13, -7.0, -0.04, 0.04, 24, 18],
-        ];
-        for (const [fi, ku, kn, a1, c2, l1, l2] of specs) {
-          const kx = px0 + (ux * ku + nx * kn) * fScale, ky = py0 + (uy * ku + ny * kn) * fScale;
-          const b1 = aimAng + a1 * sideSign;
-          const mx = kx + Math.cos(b1) * l1 * fScale, my = ky + Math.sin(b1) * l1 * fScale;
-          const b2 = b1 + (fi === 1 ? a1 * 0.1 : c2 * (fi === 0 ? -sideSign : sideSign));
-          fingersRaw.push({ fi, kx, ky, mx, my, tx: mx + Math.cos(b2) * l2 * fScale, ty: my + Math.sin(b2) * l2 * fScale, rMul: fi === 1 ? 1.06 : 1.0, blush: fi === 1 ? 0.65 : 0.35 });
-        }
-      }
-      renderUnifiedHand(c, px, py, sc, palmPathFn, palmGradFn, fingersRaw, { palmBlush, handStyle: hs });
-      if (isV6) drawScallopedLaceCuff(c, px, py, sc, wx, wy, ux, uy, hs);
-    }
-    c.restore();
-  }
-
-  function drawTaperedSleeveSeg(c, x0, y0, x1, y1, r0, r1, fillGrad, strokeCol, lineW) {
-    const dx = x1 - x0, dy = y1 - y0;
-    const len = Math.max(1e-3, Math.hypot(dx, dy));
-    const nx = -dy / len, ny = dx / len;
-    const ux = dx / len, uy = dy / len;
-    c.beginPath();
-    c.moveTo(x0 + nx * r0, y0 + ny * r0);
-    c.lineTo(x1 + nx * r1, y1 + ny * r1);
-    c.quadraticCurveTo(x1 + ux * r1 * 0.72, y1 + uy * r1 * 0.72, x1 - nx * r1, y1 - ny * r1);
-    c.lineTo(x0 - nx * r0, y0 - ny * r0);
-    c.quadraticCurveTo(x0 - ux * r0 * 0.72, y0 - uy * r0 * 0.72, x0 + nx * r0, y0 + ny * r0);
-    c.closePath();
-    c.fillStyle = fillGrad;
-    c.fill();
-    c.strokeStyle = strokeCol;
-    c.lineWidth = lineW;
-    c.lineJoin = 'round';
-    c.stroke();
-  }
-
-  function drawCelAnimeArm(c, px, py, sc, skin, sh, el, wr, alpha = 1) {
-    if (isHybridV6Manifest(activeManifest)) return;
-    if (alpha <= 0.02) return;
-    const inkW = Math.max(1.1, 1.9 * sc);
-    const inkCol = '#352754';
-    c.save();
-    c.globalAlpha *= alpha;
-
-    const upStart = [lerp(sh[0], el[0], 0.14), lerp(sh[1], el[1], 0.14)];
-    const upGrad = c.createLinearGradient(px(upStart[0]), py(upStart[1]), px(el[0]), py(el[1]));
-    upGrad.addColorStop(0, '#1e2246'); upGrad.addColorStop(0.55, '#31376e'); upGrad.addColorStop(1, '#232854');
-    drawTaperedSleeveSeg(c, px(upStart[0]), py(upStart[1]), px(el[0]), py(el[1]), 10.5 * sc, 18.5 * sc, upGrad, inkCol, inkW);
-
-    const faDirX = wr[0] - el[0], faDirY = wr[1] - el[1];
-    const faLen = Math.max(1, Math.hypot(faDirX, faDirY));
-    const cuffStart = [el[0] + faDirX * 0.62, el[1] + faDirY * 0.62];
-    const faGrad = c.createLinearGradient(px(el[0]), py(el[1]), px(cuffStart[0]), py(cuffStart[1]));
-    faGrad.addColorStop(0, '#31376e'); faGrad.addColorStop(1, '#242956');
-    drawTaperedSleeveSeg(c, px(el[0]), py(el[1]), px(cuffStart[0]), py(cuffStart[1]), 18.5 * sc, 22.0 * sc, faGrad, inkCol, inkW);
-
-    // Flared navy cuff with double gold bands + soft white scalloped lace
-    const cux = faDirX / faLen, cuy = faDirY / faLen;
-    const cnx = -cuy, cny = cux;
-    c.fillStyle = '#ffffff';
-    c.strokeStyle = '#56416c';
-    c.lineWidth = Math.max(0.75, 1.15 * sc);
-    for (let li = -2; li <= 2; li++) {
-      const lx = wr[0] + cnx * (li * 7.8) + cux * 2.5;
-      const ly = wr[1] + cny * (li * 7.8) + cuy * 2.5;
-      c.beginPath(); c.arc(px(lx), py(ly), 4.6 * sc, 0, Math.PI * 2); c.fill(); c.stroke();
-    }
-
-    const cuffGrad = c.createLinearGradient(px(cuffStart[0]), py(cuffStart[1]), px(wr[0]), py(wr[1]));
-    cuffGrad.addColorStop(0, '#232952'); cuffGrad.addColorStop(0.6, '#333b75'); cuffGrad.addColorStop(1, '#1e2246');
-    drawTaperedSleeveSeg(c, px(cuffStart[0]), py(cuffStart[1]), px(wr[0]), py(wr[1]), 22.2 * sc, 25.0 * sc, cuffGrad, inkCol, inkW);
-
-    for (const frac of [0.24, 0.45]) {
-      const bx = lerp(cuffStart[0], wr[0], frac), by = lerp(cuffStart[1], wr[1], frac);
-      c.strokeStyle = '#fbbf24';
-      c.lineWidth = Math.max(1.1, 2.3 * sc);
-      c.beginPath();
-      c.moveTo(px(bx - cnx * 20), py(by - cny * 20));
-      c.lineTo(px(bx + cnx * 20), py(by + cny * 20));
-      c.stroke();
-    }
-    const aimAng = Math.atan2(cuy, cux);
-    drawCrystalStar(c, px(lerp(cuffStart[0], wr[0], 0.70)), py(lerp(cuffStart[1], wr[1], 0.70)), 5.8 * sc, aimAng, 2, 0.92);
-    c.restore();
-  }
-
-  function drawIdleGestureArms(c, px, py, sc, st, joints, gMask, activeGestureEnv = 0) {
-    const isV6 = isHybridV6Manifest(activeManifest);
-    const { ia, iaEl, iaP, t } = st;
-    if (!ia || ia === 'none') return;
-    const baseShL = joints?.L?.shoulder || [398, 530];
-    const baseShR = joints?.R?.shoulder || [626, 530];
-    const shL = [baseShL[0] - 4, baseShL[1] + 6];
-    const shR = [baseShR[0] + 4, baseShR[1] + 6];
-    const skin = state.skin;
-    const wrJointL = joints?.L?.wrist;
-    const wrJointR = joints?.R?.wrist;
-    const hs = getActiveHandStyle();
-    const [stop0, stop1, stop2] = hs.skinStops;
-
-    if (ia === 'chin_rest' && gMask.right > 0.02) {
-      const m = gMask.right;
-      const el = [658, 762], wr = (isV6 && wrJointR) ? wrJointR : [568, 434];
-      if (!isV6) drawCelAnimeArm(c, px, py, sc, skin, shR, el, wr, m);
-      drawArticulatedAnimeHand(c, {
-        mode: 'chin_cup', sideSign: -1, wristPt: wr,
-        aimAng: Math.atan2(396 - wr[1], 544 - wr[0]), alpha: m, px, py, sc,
-      });
-    } else if (ia === 'sip_milk_tea' && gMask.right > 0.02) {
-      const m = gMask.right;
-      const bobY = Math.sin(iaEl * 3.8) * 4.5;
-      const el = [684, 650], wr = (isV6 && wrJointR) ? wrJointR : [576, 494 + bobY];
-      const cupX = isV6 ? wr[0] - 32 : 542;
-      const cupY = isV6 ? wr[1] - 30 : 462 + bobY;
-      if (!isV6) drawCelAnimeArm(c, px, py, sc, skin, shR, el, wr, m);
-      c.save();
-      c.globalAlpha *= m;
-      if (!isV6) {
-        renderUnifiedHand(c, px, py, sc,
-          () => { c.beginPath(); c.ellipse(px(cupX + 12), py(cupY + 4), 14 * hs.fingerScale * sc, 15 * hs.fingerScale * sc, -0.24, 0, Math.PI * 2); },
-          () => {
-            const g = c.createLinearGradient(px(wr[0]), py(wr[1]), px(cupX), py(cupY));
-            g.addColorStop(0, stop0); g.addColorStop(1, stop2);
-            return g;
-          },
-          [{ fi: 0, kx: cupX + 4, ky: cupY - 8, mx: cupX - 6, my: cupY - 12, tx: cupX - 13, ty: cupY - 9, blush: 0.45 }],
-          { handStyle: hs }
-        );
-      }
-      drawStarlightMilkTeaCup(c, px(cupX), py(cupY), sc * 1.12, t, {
-        held: true, tiltRad: -0.24, strawTipDx: -9, strawTipDy: -64,
-      });
-      if (!isV6) {
-        const frontF = [
-          [1, cupX + 18, cupY - 6, cupX + 5, cupY - 5, cupX - 7, cupY - 3],
-          [2, cupX + 18, cupY + 1, cupX + 4, cupY + 2, cupX - 8, cupY + 4],
-          [3, cupX + 17, cupY + 8, cupX + 4, cupY + 9, cupX - 7, cupY + 10],
-          [4, cupX + 15, cupY + 14, cupX + 4, cupY + 15, cupX - 5, cupY + 15],
-        ].map(([fi, kx, ky, mx, my, tx, ty]) => ({ fi, kx, ky, mx, my, tx, ty, blush: 0.6 }));
-        renderUnifiedHand(c, px, py, sc,
-          () => { c.beginPath(); c.arc(px(cupX + 17), py(cupY + 4), 4 * hs.fingerScale * sc, 0, Math.PI * 2); },
-          () => stop1,
-          frontF,
-          { handStyle: hs }
-        );
-      }
-      c.restore();
-    } else if (ia === 'stretch_yawn') {
-      const m = Math.max(gMask.left, gMask.right);
-      if (m > 0.02) {
-        const liftX = Math.sin(t * 2.5) * 4;
-        const elL = [292 - liftX, 378], wrL = (isV6 && wrJointL) ? wrJointL : [238 - liftX, 218];
-        const elR = [732 + liftX, 378], wrR = (isV6 && wrJointR) ? wrJointR : [786 + liftX, 218];
-        const curl = 0.24 + 0.16 * (0.5 + 0.5 * Math.sin(iaEl * 3.5));
-        if (!isV6) drawCelAnimeArm(c, px, py, sc, skin, shL, elL, wrL, m);
-        drawArticulatedAnimeHand(c, { mode: 'grasp', sideSign: -1, wristPt: wrL, aimAng: -2.08, grabCurl: curl, alpha: m, px, py, sc });
-        if (!isV6) drawCelAnimeArm(c, px, py, sc, skin, shR, elR, wrR, m);
-        drawArticulatedAnimeHand(c, { mode: 'grasp', sideSign: 1, wristPt: wrR, aimAng: -1.06, grabCurl: curl, alpha: m, px, py, sc });
-      }
-    } else if (ia === 'groom_paw' && gMask.right > 0.02) {
-      const m = gMask.right;
-      const rubY = Math.sin(iaEl * 7.8) * 9, rubX = Math.cos(iaEl * 7.8) * 5;
-      const el = [674, 628], wr = (isV6 && wrJointR) ? wrJointR : [566 + rubX, 444 + rubY];
-      if (!isV6) drawCelAnimeArm(c, px, py, sc, skin, shR, el, wr, m);
-      drawArticulatedAnimeHand(c, {
-        mode: 'paw_curl', sideSign: -1, wristPt: wr,
-        aimAng: Math.atan2(395 - wr[1], 534 - wr[0]), alpha: m, px, py, sc,
-      });
-    } else if (ia === 'warm_paws') {
-      const m = Math.max(gMask.left, gMask.right);
-      if (m > 0.02) {
-        const wig = Math.sin(iaEl * 5.6) * 4;
-        const elL = [368, 668], wrL = (isV6 && wrJointL) ? wrJointL : [476, 444 + wig];
-        const elR = [656, 668], wrR = (isV6 && wrJointR) ? wrJointR : [548, 444 - wig];
-        if (!isV6) {
-          drawCelAnimeArm(c, px, py, sc, skin, shL, elL, wrL, m);
-          drawCelAnimeArm(c, px, py, sc, skin, shR, elR, wrR, m);
-        }
-        drawArticulatedAnimeHand(c, { mode: 'palm_warm', sideSign: 1, wristPt: wrL, aimAng: Math.atan2(392 - wrL[1], 494 - wrL[0]), alpha: m, px, py, sc });
-        drawArticulatedAnimeHand(c, { mode: 'palm_warm', sideSign: -1, wristPt: wrR, aimAng: Math.atan2(392 - wrR[1], 530 - wrR[0]), alpha: m, px, py, sc });
-        c.save();
-        for (let bi = 0; bi < 3; bi++) {
-          const bp = ((iaEl * 0.85 + bi * 0.33 + 0.12) % 1);
-          const bx = px(512 + Math.sin(t * 3 + bi * 2.1) * 11);
-          const by = py(402 - bp * 44);
-          const ba = Math.sin(bp * Math.PI) * 0.86 * m;
-          c.fillStyle = `rgba(255, 240, 248, ${ba.toFixed(3)})`;
-          c.strokeStyle = `rgba(167, 139, 250, ${(ba * 0.92).toFixed(3)})`;
-          c.lineWidth = Math.max(1.0, 1.35 * sc);
-          c.beginPath(); c.ellipse(bx, by, (10.0 + bp * 6.0) * sc, (6.5 + bp * 4.2) * sc, 0, 0, Math.PI * 2); c.fill(); c.stroke();
-        }
-        c.restore();
-      }
-    } else if (ia === 'desk_doze' && !isCompactPerchActive()) {
-      const m = Math.max(gMask.left, gMask.right);
-      if (m > 0.02) {
-        const elL = [306, 718], wrL = (isV6 && wrJointL) ? wrJointL : [438, 742];
-        const elR = [718, 718], wrR = (isV6 && wrJointR) ? wrJointR : [586, 742];
-        if (!isV6) {
-          drawCelAnimeArm(c, px, py, sc, skin, shL, elL, wrL, m);
-          drawCelAnimeArm(c, px, py, sc, skin, shR, elR, wrR, m);
-        }
-        drawArticulatedAnimeHand(c, { mode: 'desk_fold', sideSign: 1, wristPt: wrL, aimAng: 0.14, alpha: m, px, py, sc });
-        drawArticulatedAnimeHand(c, { mode: 'desk_fold', sideSign: -1, wristPt: wrR, aimAng: Math.PI - 0.14, alpha: m, px, py, sc });
-      }
-    } else if (ia === 'wipe_keyboard' && isV6 && !isCompactPerchActive() && activeGestureEnv > 0.02) {
-      const m = activeGestureEnv;
-      const wrL = wrJointL || [385, 780];
-      const wrR = wrJointR || [639, 780];
-      drawArticulatedAnimeHand(c, { mode: 'desk_fold', sideSign: 1, wristPt: wrL, aimAng: Math.PI * 0.45, alpha: m, px, py, sc });
-      drawArticulatedAnimeHand(c, { mode: 'desk_fold', sideSign: -1, wristPt: wrR, aimAng: Math.PI * 0.55, alpha: m, px, py, sc });
-    } else if (ia === 'play_tail' && gMask.right > 0.02) {
-      const m = gMask.right;
-      const sw = Math.sin(iaEl * 6.8) * 18, swY = Math.cos(iaEl * 6.8) * 12;
-      const el = [704, 658], wr = (isV6 && wrJointR) ? wrJointR : [776 + sw, 608 + swY];
-      const aimAng = Math.atan2(592 - wr[1], 842 - wr[0]);
-      const curl = 0.42 + 0.42 * (0.5 + 0.5 * Math.sin(iaEl * 8));
-      if (!isV6) drawCelAnimeArm(c, px, py, sc, skin, shR, el, wr, m);
-      drawArticulatedAnimeHand(c, { mode: 'grasp', sideSign: 1, wristPt: wr, aimAng, grabCurl: curl, alpha: m, px, py, sc });
-    } else if (ia === 'catch_star' && gMask.left > 0.02) {
-      const m = gMask.left;
-      const [starX, starY] = getCatchStarStagePos(iaP);
-      let el = null, wr = (isV6 && wrJointL) ? wrJointL : null;
-      if (!wr) {
-        const dx = starX - shL[0], dy = starY - shL[1];
-        const d = Math.hypot(dx, dy) || 1;
-        const wrGoal = [starX - (dx / d) * 34, starY - (dy / d) * 34];
-        const ik = solveTwoBoneIK2D(shL, wrGoal, 165, 148, 1);
-        el = ik.elbow; wr = ik.wrist;
-      }
-      const catchOpen = smoothStep(clamp((iaP - 0.36) / 0.24, 0, 1)) * (1 - smoothStep(clamp((iaP - 0.72) / 0.24, 0, 1)) * 0.55);
-      const aimAng = Math.atan2(starY - wr[1], starX - wr[0]);
-      if (!isV6 && el) drawCelAnimeArm(c, px, py, sc, skin, shL, el, wr, m);
-      drawArticulatedAnimeHand(c, { mode: 'grasp', sideSign: -1, wristPt: wr, aimAng, grabCurl: catchOpen * 0.92, alpha: m, px, py, sc });
-    } else if (ia === 'peek_master' && gMask.right > 0.02) {
-      const m = gMask.right;
-      const el = [684, 656], wr = (isV6 && wrJointR) ? wrJointR : [616, 486 + Math.sin(iaEl * 6) * 5];
-      if (!isV6) drawCelAnimeArm(c, px, py, sc, skin, shR, el, wr, m);
-      drawArticulatedAnimeHand(c, { mode: 'paw_curl', sideSign: 1, wristPt: wr, aimAng: -Math.PI * 0.44, alpha: m, px, py, sc });
-    } else if (ia === 'count_stars' && gMask.right > 0.02) {
-      const m = gMask.right;
-      const tgtX = lerp(646, 758, iaP);
-      const el = [684, 620], wr = (isV6 && wrJointR) ? wrJointR : [632, 452];
-      if (!isV6) drawCelAnimeArm(c, px, py, sc, skin, shR, el, wr, m);
-      drawArticulatedAnimeHand(c, { mode: 'point_up', sideSign: -1, wristPt: wr, aimAng: Math.atan2(176 - wr[1], tgtX - wr[0]), alpha: m, px, py, sc });
-    }
-  }
-
-  function drawExtendedGraspArm(rc, dims, px, py, sc, st, joints, chaseSide) {
-    if (!rc) return;
-    const isV6 = isHybridV6Manifest(activeManifest);
-    const dpr = reachCanvas.width / Math.max(1, dims.w + REACH_PAD_X * 2);
-    rc.setTransform(dpr, 0, 0, dpr, 0, 0);
-    rc.clearRect(0, 0, dims.w + REACH_PAD_X * 2, dims.stageH + REACH_PAD_TOP + REACH_PAD_BOT);
-    const mix = easeOutCubic(clamp(sim.reachArmMix, 0, 1));
-    if (mix <= 0.01) return;
-    const rpx = (bx) => px(bx) + REACH_PAD_X;
-    const rpy = (by) => py(by) + REACH_PAD_TOP;
-    const isR = chaseSide === 'right';
-    const sideSign = isR ? 1 : -1;
-    const sideKey = isR ? 'R' : 'L';
-    const shJoint = joints?.[sideKey]?.shoulder;
-    const baseSh = shJoint ? [shJoint[0], shJoint[1]] : [isR ? 612 : 412, 514];
-    const sh = [baseSh[0] + sideSign * 14, baseSh[1] + 18];
-    const idleW = joints?.[sideKey]?.wrist || [isR ? 672 : 352, 764];
-
-    const rawCx = sim.cursorTargetBx ?? (isR ? 804 : 220);
-    const rawCy = sim.cursorTargetBy ?? 320;
-    if (isV6) {
-      // On hybrid-master-v6 both native raised curled cat paws live in WebGL2 (pose_right_tap + pose_left_tap).
-      // Render only a subtle starlight prey aura around the cursor target; zero vector hands or rainbow sleeve arcs.
-      rc.save();
-      rc.globalAlpha = clamp(mix * 0.9, 0, 1) * clamp(sim.goodnightAlpha, 0, 1);
-      const cpx = rpx(rawCx), cpy = rpy(rawCy);
-      const tgGrad = rc.createRadialGradient(cpx, cpy, 2 * sc, cpx, cpy, 36 * sc);
-      tgGrad.addColorStop(0, 'rgba(244,114,182,0.22)');
-      tgGrad.addColorStop(0.55, 'rgba(125,211,252,0.12)');
-      tgGrad.addColorStop(1, 'rgba(125,211,252,0)');
-      rc.fillStyle = tgGrad;
-      rc.beginPath(); rc.arc(cpx, cpy, 36 * sc, 0, Math.PI * 2); rc.fill();
-      rc.restore();
-      return;
-    }
-    let wr;
-    {
-      const cdx = rawCx - sh[0], cdy = rawCy - sh[1];
-      const cDist = Math.hypot(cdx, cdy) || 1;
-      const clampedDist = Math.min(cDist, 435);
-      const ux = cdx / cDist, uy = cdy / cDist;
-      const lungeBack = 34 + sim.reachGrabCurl * 26;
-      const reachGoalDist = Math.max(120, Math.min(315, clampedDist - lungeBack));
-      const reachWristGoal = [sh[0] + ux * reachGoalDist, sh[1] + uy * reachGoalDist];
-      const wristTarget = [lerp(idleW[0], reachWristGoal[0], mix), lerp(idleW[1], reachWristGoal[1], mix)];
-
-      const kinSide = ARM_KINEMATICS[sideKey] || {};
-      const l1 = Math.max(150, Number(kinSide.upperArmLength) || 156);
-      const l2 = Math.max(132, (Number(kinSide.forearmLength) || 124) + 22);
-      const ik = solveTwoBoneIK2D(sh, wristTarget, l1, l2, isR ? -1 : 1);
-      const el = ik.elbow;
-      wr = ik.wrist;
-
-      const inkW = Math.max(1.2, 2.0 * sc);
-      const inkCol = '#352754';
-      rc.save();
-      rc.globalAlpha = clamp(mix * 1.15, 0, 1) * clamp(sim.goodnightAlpha, 0, 1);
-
-      const upStart = [lerp(sh[0], el[0], 0.16), lerp(sh[1], el[1], 0.16)];
-      const upGrad = rc.createLinearGradient(rpx(upStart[0]), rpy(upStart[1]), rpx(el[0]), rpy(el[1]));
-      upGrad.addColorStop(0, '#1e2246'); upGrad.addColorStop(0.55, '#31376e'); upGrad.addColorStop(1, '#232854');
-      drawTaperedSleeveSeg(rc, rpx(upStart[0]), rpy(upStart[1]), rpx(el[0]), rpy(el[1]), 10.0 * sc, 20.0 * sc, upGrad, inkCol, inkW);
-
-      const faDirX = wr[0] - el[0], faDirY = wr[1] - el[1];
-      const faLen = Math.max(1, Math.hypot(faDirX, faDirY));
-      const cuffStart = [el[0] + faDirX * 0.62, el[1] + faDirY * 0.62];
-      const faGrad = rc.createLinearGradient(rpx(el[0]), rpy(el[1]), rpx(cuffStart[0]), rpy(cuffStart[1]));
-      faGrad.addColorStop(0, '#31376e'); faGrad.addColorStop(1, '#242956');
-      drawTaperedSleeveSeg(rc, rpx(el[0]), rpy(el[1]), rpx(cuffStart[0]), rpy(cuffStart[1]), 20 * sc, 24 * sc, faGrad, inkCol, inkW);
-
-      const cuffGrad = rc.createLinearGradient(rpx(cuffStart[0]), rpy(cuffStart[1]), rpx(wr[0]), rpy(wr[1]));
-      cuffGrad.addColorStop(0, '#232952'); cuffGrad.addColorStop(0.6, '#333b75'); cuffGrad.addColorStop(1, '#1e2246');
-      drawTaperedSleeveSeg(rc, rpx(cuffStart[0]), rpy(cuffStart[1]), rpx(wr[0]), rpy(wr[1]), 24.5 * sc, 28 * sc, cuffGrad, inkCol, inkW);
-
-      const cux = faDirX / faLen, cuy = faDirY / faLen;
-      const cnx = -cuy, cny = cux;
-      for (const frac of [0.22, 0.42]) {
-        const bx = lerp(cuffStart[0], wr[0], frac), by = lerp(cuffStart[1], wr[1], frac);
-        rc.strokeStyle = '#fbbf24';
-        rc.lineWidth = Math.max(1.2, 2.5 * sc);
-        rc.beginPath();
-        rc.moveTo(rpx(bx - cnx * 22), rpy(by - cny * 22));
-        rc.lineTo(rpx(bx + cnx * 22), rpy(by + cny * 22));
-        rc.stroke();
-      }
-      rc.fillStyle = '#e0e7ff';
-      rc.strokeStyle = inkCol;
-      rc.lineWidth = Math.max(0.9, 1.3 * sc);
-      for (let li = -2; li <= 2; li++) {
-        const lx = wr[0] + cnx * (li * 8.5) + cux * 3;
-        const ly = wr[1] + cny * (li * 8.5) + cuy * 3;
-        rc.beginPath(); rc.arc(rpx(lx), rpy(ly), 5.2 * sc, 0, Math.PI * 2); rc.fill(); rc.stroke();
-      }
-      const aimAngPre = Math.atan2(rawCy - wr[1], rawCx - wr[0]);
-      drawCrystalStar(rc, rpx(lerp(cuffStart[0], wr[0], 0.68)), rpy(lerp(cuffStart[1], wr[1], 0.68)), 6.2 * sc, aimAngPre, 2, 0.92);
-      rc.restore();
-    }
-
-    const aimAng = Math.atan2(rawCy - wr[1], rawCx - wr[0]);
-    rc.save();
-    rc.globalAlpha = clamp(mix * 1.15, 0, 1) * clamp(sim.goodnightAlpha, 0, 1);
-
-    const cpx = rpx(rawCx), cpy = rpy(rawCy);
-    const tgGrad = rc.createRadialGradient(cpx, cpy, 2 * sc, cpx, cpy, 44 * sc);
-    tgGrad.addColorStop(0, isR ? 'rgba(244,114,182,0.28)' : 'rgba(56,189,248,0.28)');
-    tgGrad.addColorStop(1, 'rgba(56,189,248,0)');
-    rc.fillStyle = tgGrad;
-    rc.beginPath(); rc.arc(cpx, cpy, 44 * sc, 0, Math.PI * 2); rc.fill();
-
-    drawArticulatedAnimeHand(rc, {
-      mode: 'grasp', sideSign, wristPt: wr, aimAng, grabCurl: sim.reachGrabCurl, alpha: 1, px: rpx, py: rpy, sc,
-    });
-
-    const swoopR = (42 + (1 - sim.reachGrabCurl) * 18) * sc;
-    for (let ai = 0; ai < 3; ai++) {
-      const a0 = aimAng - 0.65 + ai * 0.22;
-      const a1 = a0 + 0.95;
-      rc.strokeStyle = ai === 1 ? 'rgba(244,114,182,0.88)' : ai === 0 ? 'rgba(56,189,248,0.88)' : 'rgba(251,191,36,0.85)';
-      rc.lineWidth = Math.max(1.2, (2.6 - ai * 0.5) * sc);
-      rc.lineCap = 'round';
-      rc.beginPath();
-      rc.arc(rpx(wr[0] + Math.cos(aimAng) * 34), rpy(wr[1] + Math.sin(aimAng) * 34), swoopR + ai * 9 * sc, a0, a1);
-      rc.stroke();
-    }
-    rc.restore();
-  }
-
-  function drawDeskMouseAccessory(c, px, py, sc, kbDrop, t) {
-    if (isSmallScaleSimplified()) return;
-    if (!state.mouseTracking && state.keyHudMode === 'hidden') return;
-    const isV6AdultMouse = isHybridV6Manifest(activeManifest);
-    const grabMix = isV6AdultMouse ? clamp(sim.mouseGrabMix || 0, 0, 1) : 0;
-    const trackOn = state.mouseTracking !== false;
-    // Click star sparks follow the shoulder-pivoted painted mouse inside pose_left_tap (pivot 604,468 -> mouse 753.4,784.4)
-    if (isV6AdultMouse && grabMix > 0.25 && (sim.mouseLeftFlash > 0.12 || sim.mouseRightFlash > 0.12)) {
-      const bs = Math.max(0.5, Number(sim.milestone?.torsoScale || sim.milestone?.bodyScale || 1) * Number(sim.milestone?.overallScale || 1));
-      const waveAng = clamp(-((sim.mouseWaveDx || 0) / 24) * 0.052 + (sim.mouseWaveTilt || 0) * 0.18, -0.058, 0.058) * grabMix;
-      const pvX = 604.0, pvY = 468.0;
-      const rdx = 753.4 - pvX, rdy = 784.4 - pvY;
-      const cA = Math.cos(waveAng), sA = Math.sin(waveAng);
-      const baseMx = pvX + rdx * cA - rdy * sA;
-      const baseMy = pvY + rdx * sA + rdy * cA + (sim.mouseClickPulse || 0) * 2.8;
-      const wMx = HIP_ANCHOR[0] + (baseMx - HIP_ANCHOR[0]) * bs;
-      const wMy = HIP_ANCHOR[1] + (baseMy - HIP_ANCHOR[1]) * bs;
-      c.save();
-      if (sim.mouseLeftFlash > 0.12) {
-        drawCrystalStar(c, px(wMx - 8), py(wMy - 10), (7.0 + sim.mouseLeftFlash * 3.5) * sc, t * 6, 0, sim.mouseLeftFlash);
-      }
-      if (sim.mouseRightFlash > 0.12) {
-        drawCrystalStar(c, px(wMx + 8), py(wMy - 10), (7.0 + sim.mouseRightFlash * 3.5) * sc, -t * 6, 1, sim.mouseRightFlash);
-      }
-      c.restore();
-    }
-    const mouseFade = clamp(1 - grabMix * 1.15, 0, 1);
-    if (mouseFade <= 0.01) return;
-    const [mx0, my0] = activeGeom.deskMouse || [796, 814];
-    if (!deskMouseProp.isLoaded()) return;
-    const img = deskMouseProp.img;
-    const ox = trackOn ? clamp(sim.mouseSmoothX, -1, 1) * 14 * sc : 0;
-    const oy = trackOn ? clamp(sim.mouseSmoothY, -1, 1) * 6 * sc : 0;
-    const w = 56 * sc;
-    const h = w * (img.naturalHeight / Math.max(1, img.naturalWidth)) * 0.92;
-    c.save();
-    c.globalAlpha *= mouseFade;
-    c.translate(px(mx0) + ox, py(my0 + kbDrop) + oy);
-    c.rotate(0.04 + (trackOn ? sim.mouseSmoothX * 0.08 : 0));
-    c.fillStyle = 'rgba(49, 46, 129, 0.20)';
-    c.beginPath(); c.ellipse(2 * sc, 4 * sc, w * 0.44, h * 0.42, 0, 0, Math.PI * 2); c.fill();
-    c.drawImage(img, -w * 0.5, -h * 0.5, w, h);
-    if (sim.mouseLeftFlash > 0.15) {
-      drawCrystalStar(c, -6 * sc, -10 * sc, 6.4 * sc, t * 5, 0, sim.mouseLeftFlash);
-    }
-    if (sim.mouseRightFlash > 0.15) {
-      drawCrystalStar(c, 6 * sc, -10 * sc, 6.4 * sc, -t * 5, 1, sim.mouseRightFlash);
-    }
-    c.restore();
-  }
-
-  function drawCuteFistHands(c, px, py, sc, bodyY, mix, t) {
-    if (isHybridV6Manifest(activeManifest)) return;
-    if (mix <= 0.02) return;
-    const sleeveCol = '#2e2a5e';
-    const cuffFill = '#ddd6fe';
-    const trimCol = '#fbbf24';
-    const bounce = Math.sin(t * 7.6) * 6.5 * mix;
-    const sides = [
-      { dir: -1, shX: 408, shY: 548, fistX: 424, fistY: 438 + bounce, tilt: -0.26 },
-      { dir: 1, shX: 616, shY: 548, fistX: 600, fistY: 438 - bounce * 0.85, tilt: 0.26 },
-    ];
-    c.save();
-    c.globalAlpha *= clamp(mix, 0, 1);
-    for (const s of sides) {
-      const sx0 = px(s.shX), sy0 = py(s.shY + bodyY * 0.5);
-      const fx = px(s.fistX), fy = py(s.fistY + bodyY * 0.45);
-      const ang = Math.atan2(fy - sy0, fx - sx0);
-      const dist = Math.hypot(fx - sx0, fy - sy0);
-
-      // Raised sleeve connecting shoulder smoothly to raised curled fist
-      c.save();
-      c.translate(sx0, sy0);
-      c.rotate(ang);
-      const slW = dist * 0.92;
-      const slH = 34 * sc;
-      c.fillStyle = sleeveCol;
-      c.strokeStyle = '#1c1836';
-      c.lineWidth = Math.max(1.2, 2.0 * sc);
-      c.beginPath();
-      c.moveTo(-6 * sc, -slH * 0.52);
-      c.quadraticCurveTo(slW * 0.5, -slH * 0.58, slW, -slH * 0.44);
-      c.lineTo(slW, slH * 0.44);
-      c.quadraticCurveTo(slW * 0.5, slH * 0.58, -6 * sc, slH * 0.52);
-      c.closePath();
-      c.fill(); c.stroke();
-
-      // Sleeve cuff + gold trim
-      drawBox(c, slW - 11 * sc, -slH * 0.47, 13 * sc, slH * 0.94, 4 * sc, cuffFill, '#312e81', Math.max(1.0, 1.4 * sc));
-      c.strokeStyle = trimCol;
-      c.lineWidth = Math.max(1.0, 1.6 * sc);
-      c.beginPath(); c.moveTo(slW - 8 * sc, -slH * 0.40); c.lineTo(slW - 8 * sc, slH * 0.40); c.stroke();
-      c.restore();
-
-      // Curled human-style cat fist held near cheek/chin
-      c.save();
-      c.translate(fx, fy);
-      c.rotate(s.tilt + Math.sin(t * 6.8 + s.dir) * 0.08);
-      // Warm skin palm/fist body
-      c.fillStyle = '#fff3ee';
-      c.strokeStyle = SKIN_INK;
-      c.lineWidth = Math.max(1.0, 1.55 * sc);
-      c.beginPath();
-      c.ellipse(0, 0, 17 * sc, 15 * sc, 0, 0, Math.PI * 2);
-      c.fill(); c.stroke();
-      // Curled fingers silhouette along top-front edge
-      for (let i = 0; i < 4; i++) {
-        const cx0 = (-9.5 + i * 6.3) * sc;
-        const cy0 = (-7.5 + Math.abs(i - 1.5) * 1.1) * sc;
-        c.fillStyle = '#fde6dc';
-        c.beginPath(); c.ellipse(cx0, cy0, 3.6 * sc, 5.2 * sc, 0, 0, Math.PI * 2); c.fill(); c.stroke();
-      }
-      // Tucked inner thumb
-      c.fillStyle = '#fff3ee';
-      c.beginPath(); c.ellipse(-s.dir * 10 * sc, 2.5 * sc, 6.0 * sc, 4.4 * sc, s.dir * 0.45, 0, Math.PI * 2); c.fill(); c.stroke();
-      // Soft pink knuckle/cheek warmth
-      c.fillStyle = 'rgba(244,114,182,0.34)';
-      c.beginPath(); c.ellipse(0, -1 * sc, 9 * sc, 4 * sc, 0, 0, Math.PI * 2); c.fill();
-      c.restore();
-    }
-    c.restore();
-  }
+  const _part_hands = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createHandsRenderer)(overlayStageCtx);
+  const { drawArticulatedAnimeHand, drawCuteFistHands, drawDeskMouseAccessory, drawExtendedGraspArm, drawIdleGestureArms, getKbBounds, getKeycapStagePos, solveTwoBoneIK2D, stepTenFingers } = _part_hands;
 
   function drawGeminiStarRing(c, px, py, sc, t, projHead = null) {
     const center = activeGeom.starRingCenter || activeGeom.starCrown || [496, 108];
@@ -7297,899 +5251,11 @@
     }
   }
 
-  function syncDeskKeyboardOverlayLayer(compactPerch, kbDrop) {
-    if (!glRig || !glRig.setKeyboardOverlay) return;
-    if (compactPerch || isSmallScaleSimplified() || state.keyHudMode !== 'desk') {
-      if (lastKbOverlayOn) {
-        glRig.setKeyboardOverlay(null, null);
-        lastKbOverlayOn = false;
-        lastKbOverlaySig = '';
-      }
-      return;
-    }
-    const kbB = getKbBounds();
-    const pad = 26;
-    const x0 = kbB.minX - pad;
-    const y0 = kbB.minY - pad;
-    const x1 = kbB.maxX + pad;
-    const y1 = kbB.maxY + pad;
-    const hasFx = sim.pressedExtended.size > 0 || sim.keyGlows.size > 0 || sim.keyRipples.length > 0;
-    const qSig = Array.isArray(DESK_KB_QUAD) ? DESK_KB_QUAD.map((p) => `${Math.round(p[0])},${Math.round(p[1])}`).join(';') : '';
-    const sig = `idle|${qSig}|${kbDrop.toFixed(2)}`;
-    if (!hasFx && lastKbOverlayOn && sig === lastKbOverlaySig) return;
-    const texScale = 2;
-    const cw = Math.max(64, Math.round((x1 - x0) * texScale));
-    const ch = Math.max(32, Math.round((y1 - y0) * texScale));
-    if (kbOverlayCanvas.width !== cw || kbOverlayCanvas.height !== ch) {
-      kbOverlayCanvas.width = cw;
-      kbOverlayCanvas.height = ch;
-    }
-    const kc = kbOverlayCtx;
-    kc.clearRect(0, 0, cw, ch);
-    const kpx = (bx) => (bx - x0) * texScale;
-    const kpy = (by) => (by - y0) * texScale;
-    // Audit #13: subtle grounding shadow & hairline tray rim so white keyboard reads cleanly on light backgrounds without an ugly box
-    if (Array.isArray(DESK_KB_QUAD) && DESK_KB_QUAD.length === 4) {
-      kc.save();
-      const bMidX = (DESK_KB_QUAD[3][0] + DESK_KB_QUAD[2][0]) * 0.5;
-      const bMidY = (DESK_KB_QUAD[3][1] + DESK_KB_QUAD[2][1]) * 0.5 + kbDrop + 7;
-      const shRx = Math.max(60, (DESK_KB_QUAD[2][0] - DESK_KB_QUAD[3][0]) * 0.52) * texScale;
-      const shRy = 7.5 * texScale;
-      const sg = kc.createRadialGradient(kpx(bMidX), kpy(bMidY), 0, kpx(bMidX), kpy(bMidY), shRx);
-      sg.addColorStop(0, 'rgba(49, 46, 129, 0.14)');
-      sg.addColorStop(0.78, 'rgba(49, 46, 129, 0.08)');
-      sg.addColorStop(1, 'rgba(49, 46, 129, 0)');
-      kc.save();
-      kc.translate(kpx(bMidX), kpy(bMidY));
-      kc.scale(1, shRy / shRx);
-      kc.fillStyle = sg;
-      kc.beginPath();
-      kc.arc(0, 0, shRx, 0, Math.PI * 2);
-      kc.fill();
-      kc.restore();
-      polyPath(kc, DESK_KB_QUAD, kpx, kpy, kbDrop);
-      kc.strokeStyle = 'rgba(99, 102, 241, 0.20)';
-      kc.lineWidth = Math.max(1.0, 1.0 * texScale);
-      kc.stroke();
-      kc.restore();
-    }
-    if (hasFx) drawDeskKeyboardOverlay(kc, kpx, kpy, texScale, kbDrop);
-    glRig.setKeyboardOverlay(kbOverlayCanvas, [x0, y0, x1, y1]);
-    lastKbOverlayOn = true;
-    lastKbOverlaySig = hasFx ? '' : sig;
-  }
+  const _part_props = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createPropsRenderer)(overlayStageCtx);
+  const { drawBugSwatGraphic, drawDeskKeyboardOverlay, drawGoodnightLantern, drawSqueezedPeek, drawStarlightFishFeast, syncDeskKeyboardOverlayLayer } = _part_props;
 
-  function drawDeskKeyboardOverlay(c, px, py, sc, kbDrop) {
-    if (sim.pressedExtended.size === 0 && sim.keyGlows.size === 0 && sim.keyRipples.length === 0) return;
-    c.save();
-    for (const k of DESK_KEYS) {
-      const on = sim.pressedExtended.has(k.code);
-      const glow = on ? 1 : (sim.keyGlows.get(k.code) || 0);
-      if (!on && glow <= 0.04) continue;
-      const isCenter = CENTER_KEY_CODES.has(k.code);
-      const isPrimaryCenter = PRIMARY_CENTER_KEYS.has(k.code);
-      const dep = Math.max(sim.keyPressAnim.get(k.code) || 0, glow * 0.55);
-      const pressShift = dep * 2.9;
-      const basePoly = [
-        bilerpQuad(DESK_KB_QUAD, k.u, k.v),
-        bilerpQuad(DESK_KB_QUAD, k.u + k.uw, k.v),
-        bilerpQuad(DESK_KB_QUAD, k.u + k.uw, k.v + k.vh),
-        bilerpQuad(DESK_KB_QUAD, k.u, k.v + k.vh),
-      ];
-      // Pressed cavity shadow under top edge to show real keycap depression
-      polyPath(c, basePoly, px, py, kbDrop);
-      c.fillStyle = `rgba(30,27,75,${(0.28 + dep * 0.34).toFixed(3)})`;
-      c.fill();
-
-      // Depressed keycap surface shifted downward slightly
-      polyPath(c, basePoly, px, py, kbDrop + pressShift);
-      const fa = (glow * (isPrimaryCenter ? 0.96 : isCenter ? 0.90 : k.side === 'space' ? 0.84 : 0.82)).toFixed(3);
-      c.fillStyle = isPrimaryCenter
-        ? `rgba(245,158,11,${fa})`
-        : isCenter
-          ? (k.side === 'right' ? `rgba(217,70,239,${fa})` : `rgba(99,102,241,${fa})`)
-          : k.side === 'right'
-            ? `rgba(236,72,153,${fa})`
-            : k.side === 'space'
-              ? `rgba(99,102,241,${fa})`
-              : `rgba(14,165,233,${fa})`;
-      c.strokeStyle = isPrimaryCenter
-        ? `rgba(255,251,235,${(0.65 + glow * 0.35).toFixed(3)})`
-        : `rgba(255,255,255,${(0.45 + glow * 0.55).toFixed(3)})`;
-      c.lineWidth = Math.max(1.2, (isCenter ? 1.55 : 1.1) * sc);
-      c.fill(); c.stroke();
-
-      if (dep > 0.06) {
-        const [kcx, kcy] = bilerpQuad(DESK_KB_QUAD, k.u + k.uw * 0.5, k.v + k.vh * 0.5);
-        const hx = px(kcx), hy = py(kcy + kbDrop + pressShift);
-        const gRad = Math.max(14, (isPrimaryCenter ? 32 : isCenter ? 26 : 20) * sc);
-        const rg = c.createRadialGradient(hx, hy, 1, hx, hy, gRad);
-        const rgb = isPrimaryCenter ? '251,191,36' : isCenter ? '167,139,250' : k.side === 'right' ? '244,114,182' : k.side === 'space' ? '129,140,248' : '56,189,248';
-        rg.addColorStop(0, `rgba(${rgb},${(0.72 * glow).toFixed(3)})`);
-        rg.addColorStop(0.48, `rgba(${rgb},${(0.32 * glow).toFixed(3)})`);
-        rg.addColorStop(1, `rgba(${rgb},0)`);
-        c.fillStyle = rg;
-        c.beginPath(); c.arc(hx, hy, gRad, 0, Math.PI * 2); c.fill();
-        if (isCenter) {
-          c.strokeStyle = isPrimaryCenter ? `rgba(254,243,199,${(0.92 * glow).toFixed(3)})` : `rgba(255,255,255,${(0.84 * glow).toFixed(3)})`;
-          c.lineWidth = Math.max(1.2, 1.35 * sc);
-          c.beginPath(); c.ellipse(hx, hy, (isPrimaryCenter ? 13 : 10) * sc, (isPrimaryCenter ? 8 : 6.2) * sc, 0, 0, Math.PI * 2); c.stroke();
-        }
-        // Subtle fingertip contact spark dot right at pressed key center
-        drawCrystalStar(c, hx, hy - 1.5 * sc, (isPrimaryCenter ? 7.2 : isCenter ? 5.6 : 4.2) * sc, sim.t * 4, isPrimaryCenter ? 2 : k.side === 'right' ? 1 : 0, 0.92 * glow);
-      }
-    }
-    if (sim.keyRipples.length > 0) {
-      c.save();
-      polyPath(c, DESK_KB_QUAD, px, py, kbDrop);
-      c.clip();
-      for (const rp of sim.keyRipples) {
-        const p = clamp(rp.age / Math.max(0.01, rp.dur), 0, 1);
-        const [rx, ry] = bilerpQuad(DESK_KB_QUAD, rp.u, rp.v);
-        const cx = px(rx), cy = py(ry + kbDrop);
-        const rad = (12 + easeOutCubic(p) * 68) * sc;
-        const alpha = (1 - p) * (1 - p) * 0.62;
-        if (alpha <= 0.01) continue;
-        const rg = c.createRadialGradient(cx, cy, 0, cx, cy, rad);
-        const rgb = rp.side === 'right' ? '244,114,182' : rp.side === 'space' ? '129,140,248' : '56,189,248';
-        rg.addColorStop(0, `rgba(${rgb},${alpha.toFixed(3)})`);
-        rg.addColorStop(0.65, `rgba(${rgb},${(alpha * 0.4).toFixed(3)})`);
-        rg.addColorStop(1, `rgba(${rgb},0)`);
-        c.fillStyle = rg;
-        c.beginPath(); c.arc(cx, cy, rad, 0, Math.PI * 2); c.fill();
-      }
-      c.restore();
-    }
-    c.restore();
-  }
-
-  function drawBugSwatGraphic(c, px, py, uiS, kbDrop, t) {
-    const bx = px(sim.bugX), by = py(sim.bugY + kbDrop);
-    c.save();
-    if (sim.bugPhase === 'spot') {
-      if (bugBeetleProp.isLoaded()) {
-        const img = bugBeetleProp.img;
-        const w = 32 * uiS, h = w * (img.naturalHeight / Math.max(1, img.naturalWidth));
-        c.translate(bx, by);
-        c.rotate(Math.sin(t * 20) * 0.08);
-        c.drawImage(img, -w * 0.5, -h * 0.5, w, h);
-        c.restore();
-        return;
-      }
-      const bw = 16 * uiS, bh = 11 * uiS; c.strokeStyle = '#1e1b4b'; c.lineWidth = 1.5 * uiS;
-      for (let i = 0; i < 3; i++) {
-        const lx = (-0.4 + i * 0.4) * bw, w = Math.sin(t * 28 + i) * 2.5 * uiS;
-        c.beginPath(); c.moveTo(bx + lx, by - bh * 0.4); c.lineTo(bx + lx - 2 * uiS, by - bh * 0.85 - w);
-        c.moveTo(bx + lx, by + bh * 0.4); c.lineTo(bx + lx + 2 * uiS, by + bh * 0.85 + w); c.stroke();
-      }
-      c.fillStyle = '#ef4444'; c.beginPath(); c.ellipse(bx, by, bw * 0.5, bh * 0.5, 0, 0, Math.PI * 2); c.fill(); c.stroke();
-    } else if (sim.bugPhase === 'slap') {
-      const rad = (12 + sim.bugProgress * 22) * uiS;
-      c.strokeStyle = '#f59e0b'; c.lineWidth = 2.2 * uiS; c.beginPath(); c.ellipse(bx, by, rad, rad * 0.72, 0, 0, Math.PI * 2); c.stroke();
-      c.fillStyle = 'rgba(244,114,182,.88)'; c.beginPath(); c.ellipse(bx, by, 7.5 * uiS, 5.8 * uiS, 0, 0, Math.PI * 2); c.fill();
-      for (const [dx, dy] of [[-7.5, -5.5], [-2.6, -8.5], [2.6, -8.5], [7.5, -5.5]]) { c.beginPath(); c.arc(bx + dx * uiS, by + dy * uiS, 2.6 * uiS, 0, Math.PI * 2); c.fill(); }
-    }
-    c.restore();
-  }
-
-  function drawGoodnightLantern(c, px, py, uiS, t) {
-    const [lx0, ly0] = activeGeom.lantern || [375, 558], [wx0, wy0] = activeGeom.pawWave || [644, 470];
-    c.save();
-    const lx = px(lx0), ly = py(ly0 + Math.sin(t * 2.5) * 4), lg = c.createRadialGradient(lx, ly, 2, lx, ly, 28 * uiS);
-    lg.addColorStop(0, 'rgba(251,191,36,.62)'); lg.addColorStop(1, 'rgba(245,158,11,0)');
-    c.fillStyle = lg; c.beginPath(); c.arc(lx, ly, 28 * uiS, 0, Math.PI * 2); c.fill();
-    drawBox(c, lx - 6.5 * uiS, ly - 8.5 * uiS, 13 * uiS, 16 * uiS, 4 * uiS, '#fef08a', '#b45309', 1.4 * uiS);
-    if (sim.goodnightPhase === 'lantern_wave' || sim.goodnightPhase === 'fade_out') {
-      c.translate(px(wx0), py(wy0)); c.rotate((Math.sin(t * 8.5) * 12 * Math.PI) / 180);
-      c.fillStyle = 'rgba(255,245,252,.96)'; c.strokeStyle = 'rgba(236,72,153,.92)'; c.lineWidth = 1.8 * uiS;
-      c.beginPath(); c.ellipse(0, 0, 17 * uiS, 19 * uiS, 0, 0, Math.PI * 2); c.fill(); c.stroke();
-      c.fillStyle = '#f472b6'; c.beginPath(); c.ellipse(0, 4 * uiS, 9 * uiS, 7 * uiS, 0, 0, Math.PI * 2); c.fill();
-      for (const [dx, dy] of [[-9.5, -5], [-3.5, -9.5], [3.5, -9.5], [9.5, -5]]) { c.beginPath(); c.ellipse(dx * uiS, dy * uiS, 3 * uiS, 3.8 * uiS, 0, 0, Math.PI * 2); c.fill(); }
-    }
-    c.restore();
-  }
-
-  function drawStarlightFishBody(c, fx, fy, fScale, fRot, biteCount, t) {
-    c.save();
-    c.translate(fx, fy);
-    c.rotate(fRot);
-    c.scale(fScale, fScale);
-
-    // Rising warm aroma wisps
-    c.save();
-    c.strokeStyle = 'rgba(254,240,138,.64)';
-    c.lineWidth = 1.8;
-    c.lineCap = 'round';
-    for (const ox of [-10, 8]) {
-      const w = Math.sin(t * 4.5 + ox) * 4;
-      c.beginPath();
-      c.moveTo(ox, -20);
-      c.quadraticCurveTo(ox + w, -32, ox - w * 0.6, -44);
-      c.stroke();
-    }
-    c.restore();
-
-    if (biteCount > 0) {
-      c.beginPath();
-      c.rect(-120, -90, 240, 180);
-      const bites = [[-32, -2, 23], [-10, 3, 24], [14, -2, 25]];
-      for (let b = 0; b < Math.min(3, biteCount); b++) {
-        const [bx, by, br] = bites[b];
-        c.moveTo(bx + br, by);
-        c.arc(bx, by, br, 0, Math.PI * 2);
-      }
-      c.clip('evenodd');
-    }
-
-    // Dorsal & ventral fins with fin rays
-    c.fillStyle = '#fde047';
-    c.strokeStyle = '#312e81';
-    c.lineWidth = 1.8;
-    c.beginPath();
-    c.moveTo(-12, -17);
-    c.quadraticCurveTo(0, -34, 16, -24);
-    c.lineTo(14, -14);
-    c.closePath();
-    c.fill(); c.stroke();
-    c.beginPath();
-    c.moveTo(-4, 16);
-    c.quadraticCurveTo(4, 29, 14, 22);
-    c.lineTo(12, 13);
-    c.closePath();
-    c.fill(); c.stroke();
-
-    // Forked tail fin with lavender-amber shimmer & fin rays
-    const tg = c.createLinearGradient(26, -22, 60, 22);
-    tg.addColorStop(0, '#f59e0b');
-    tg.addColorStop(0.55, '#f472b6');
-    tg.addColorStop(1, '#a78bfa');
-    c.fillStyle = tg;
-    c.beginPath();
-    c.moveTo(28, 0);
-    c.quadraticCurveTo(44, -18, 58, -22);
-    c.quadraticCurveTo(47, -4, 44, 0);
-    c.quadraticCurveTo(47, 4, 58, 22);
-    c.quadraticCurveTo(44, 18, 28, 0);
-    c.closePath();
-    c.fill(); c.stroke();
-    c.strokeStyle = 'rgba(255,255,255,.55)';
-    c.lineWidth = 1.1;
-    for (const ty of [-12, 0, 12]) {
-      c.beginPath(); c.moveTo(31, 0); c.lineTo(50, ty); c.stroke();
-    }
-
-    // Main fusiform fish body with multi-stop golden-amber/lavender glaze
-    const bg = c.createLinearGradient(-44, -22, 34, 22);
-    bg.addColorStop(0, '#fef08a');
-    bg.addColorStop(0.42, '#f59e0b');
-    bg.addColorStop(0.75, '#f472b6');
-    bg.addColorStop(1, '#818cf8');
-    c.fillStyle = bg;
-    c.strokeStyle = '#1e1b4b';
-    c.lineWidth = 2.0;
-    c.beginPath();
-    c.moveTo(-44, 0);
-    c.bezierCurveTo(-30, -24, 14, -24, 34, 0);
-    c.bezierCurveTo(14, 24, -30, 24, -44, 0);
-    c.closePath();
-    c.fill(); c.stroke();
-
-    // Diamond iridescent scales clipped inside fish body
-    c.save();
-    c.clip();
-    c.strokeStyle = 'rgba(255,255,255,.52)';
-    c.fillStyle = 'rgba(224,231,255,.28)';
-    c.lineWidth = 1.0;
-    for (const [sx0, sy0] of [[-12, -6], [-2, -6], [8, -6], [-7, 5], [3, 5], [13, 5]]) {
-      c.beginPath();
-      c.moveTo(sx0, sy0 - 5);
-      c.lineTo(sx0 + 5, sy0);
-      c.lineTo(sx0, sy0 + 5);
-      c.lineTo(sx0 - 5, sy0);
-      c.closePath();
-      c.fill(); c.stroke();
-    }
-    c.restore();
-
-    // Crisp gill arc & glossy eye glint
-    c.strokeStyle = '#312e81';
-    c.lineWidth = 1.5;
-    c.beginPath();
-    c.arc(-18, 0, 10, -Math.PI * 0.35, Math.PI * 0.35);
-    c.stroke();
-    c.fillStyle = '#1e1b4b';
-    c.beginPath(); c.arc(-28, -3, 4.0, 0, Math.PI * 2); c.fill();
-    c.fillStyle = '#ffffff';
-    c.beginPath(); c.arc(-29.2, -4.4, 1.5, 0, Math.PI * 2); c.fill();
-    c.beginPath(); c.arc(-26.8, -1.8, 0.8, 0, Math.PI * 2); c.fill();
-    c.restore();
-  }
-
-  function drawStarlightFishFeast(c, px, py, sx, sy, sc, t) {
-    const el = sim.fishElapsed;
-    if (sim.fishPhase === 'none') return;
-    const portalPos = [NECK_ANCHOR[0] + 150, NECK_ANCHOR[1] - 135];
-    const mouthPos = [NECK_ANCHOR[0] + 4, NECK_ANCHOR[1] - 42];
-    const portX = px(portalPos[0]), portY = py(portalPos[1]);
-
-    // 1. Double rotating celestial portal rings + rune ticks + radial burst
-    if (el < 2.15) {
-      const portalIn = el < 0.45 ? easeOutCubic(el / 0.45) : el < 1.35 ? 1 : 1 - smoothStep((el - 1.35) / 0.8);
-      if (portalIn > 0.02) {
-        c.save();
-        c.translate(portX, portY);
-        const rad = 64 * sc * portalIn;
-        const rg = c.createRadialGradient(0, 0, 2, 0, 0, rad * 1.25);
-        rg.addColorStop(0, `rgba(255,253,240,${(0.9 * portalIn).toFixed(3)})`);
-        rg.addColorStop(0.45, `rgba(196,181,253,${(0.55 * portalIn).toFixed(3)})`);
-        rg.addColorStop(0.8, `rgba(99,102,241,${(0.22 * portalIn).toFixed(3)})`);
-        rg.addColorStop(1, 'rgba(99,102,241,0)');
-        c.fillStyle = rg;
-        c.beginPath(); c.arc(0, 0, rad * 1.25, 0, Math.PI * 2); c.fill();
-
-        c.save();
-        c.rotate(t * 1.4);
-        c.strokeStyle = `rgba(245,158,11,${(0.92 * portalIn).toFixed(3)})`;
-        c.lineWidth = Math.max(1.4, 2.2 * sc);
-        c.beginPath(); c.arc(0, 0, rad * 0.78, 0, Math.PI * 2); c.stroke();
-        for (let i = 0; i < 12; i++) {
-          const a = (i / 12) * Math.PI * 2;
-          c.beginPath();
-          c.moveTo(Math.cos(a) * rad * 0.68, Math.sin(a) * rad * 0.68);
-          c.lineTo(Math.cos(a) * rad * 0.88, Math.sin(a) * rad * 0.88);
-          c.stroke();
-        }
-        c.restore();
-
-        c.save();
-        c.rotate(-t * 2.2);
-        c.strokeStyle = `rgba(99,102,241,${(0.85 * portalIn).toFixed(3)})`;
-        c.lineWidth = Math.max(1.2, 1.8 * sc);
-        c.setLineDash([7 * sc, 5 * sc]);
-        c.beginPath(); c.arc(0, 0, rad * 0.54, 0, Math.PI * 2); c.stroke();
-        c.setLineDash([]);
-        c.restore();
-
-        for (let i = 0; i < 4; i++) {
-          const a = t * 1.6 + i * (Math.PI * 0.5);
-          drawCrystalStar(c, Math.cos(a) * rad * 0.92, Math.sin(a) * rad * 0.92, 8.5 * sc * portalIn, a, i % 3, 0.92 * portalIn);
-        }
-        c.restore();
-      }
-    }
-
-    // 2. Fish emergence -> glide -> munch with 3 progressive bite cutouts
-    if (el >= 0.35 && el < 4.0) {
-      let fx = portalPos[0], fy = portalPos[1], fScale = 1, fRot = -0.22, biteCount = 0;
-      if (el < 1.2) {
-        const u = smoothStep((el - 0.35) / 0.85);
-        fScale = lerp(0.18, 1.05, u);
-        fy += Math.sin(t * 4) * 5;
-        fRot = -0.24 + Math.sin(t * 3) * 0.06;
-      } else if (el < 2.2) {
-        const u = easeInOutCubic((el - 1.2) / 1.0);
-        fx = lerp(portalPos[0], mouthPos[0], u);
-        fy = lerp(portalPos[1], mouthPos[1], u) - Math.sin(u * Math.PI) * 58;
-        fScale = lerp(1.05, 1.12, u);
-        fRot = lerp(-0.24, -0.14, u);
-      } else {
-        const mEl = el - 2.2;
-        fx = mouthPos[0] + Math.sin(mEl * 10) * 4;
-        fy = mouthPos[1] - Math.abs(Math.sin(mEl * 11.5)) * 7;
-        fScale = 1.12 * (1 - clamp((el - 3.65) / 0.35, 0, 0.85));
-        fRot = -0.14 + Math.sin(mEl * 13) * 0.12;
-        biteCount = el < 2.55 ? 0 : el < 3.05 ? 1 : el < 3.55 ? 2 : 3;
-      }
-      if (starFishProp.isLoaded()) {
-        c.save();
-        c.translate(px(fx), py(fy));
-        c.rotate(fRot);
-        c.scale(fScale, fScale);
-        if (biteCount > 0) {
-          c.beginPath();
-          c.rect(-120 * sc, -90 * sc, 240 * sc, 180 * sc);
-          const bites = [[-32, -2, 23], [-10, 3, 24], [14, -2, 25]];
-          for (let b = 0; b < Math.min(3, biteCount); b++) {
-            const [bx0, by0, br0] = bites[b];
-            c.moveTo((bx0 + br0) * sc, by0 * sc);
-            c.arc(bx0 * sc, by0 * sc, br0 * sc, 0, Math.PI * 2);
-          }
-          c.clip('evenodd');
-        }
-        const img = starFishProp.img;
-        const w = 96 * sc, h = w * (img.naturalHeight / Math.max(1, img.naturalWidth));
-        c.drawImage(img, -w * 0.5, -h * 0.5, w, h);
-        c.restore();
-      } else {
-        drawStarlightFishBody(c, px(fx), py(fy), sc * fScale, fRot, biteCount, t);
-      }
-    }
-
-    // 3. Starburst golden-pink crumb particles
-    for (const cr of sim.fishCrumbs) {
-      const p = clamp(cr.age / Math.max(0.01, cr.dur), 0, 1);
-      const al = (1 - p) * (1 - p) * 0.92;
-      if (al <= 0.02) continue;
-      const cxp = px(cr.x + cr.vx * cr.age);
-      const cyp = py(cr.y + cr.vy * cr.age + 45 * cr.age * cr.age);
-      if (cr.kind === 'star') {
-        drawCrystalStar(c, cxp, cyp, cr.size * 1.45 * sc, cr.rot + cr.age * 4, cr.pal, al);
-      } else {
-        c.save();
-        c.globalAlpha *= al;
-        c.fillStyle = cr.pal === 0 ? '#fde047' : cr.pal === 1 ? '#f472b6' : '#f59e0b';
-        c.beginPath(); c.arc(cxp, cyp, cr.size * sc, 0, Math.PI * 2); c.fill();
-        c.restore();
-      }
-    }
-
-    // 4. Bloom finale celestial ring & crystal blossom
-    if (sim.fishPhase === 'bloom' && el >= 4.0) {
-      const bp = clamp((el - 4.0) / 1.4, 0, 1);
-      const bx = px(ANCHOR_HEAD[0]), by = py(ANCHOR_HEAD[1] + 95);
-      const br = (28 + easeOutCubic(bp) * 145) * sc;
-      const bal = (1 - bp) * 0.85;
-      if (bal > 0.02) {
-        c.save();
-        c.strokeStyle = `rgba(251,191,36,${bal.toFixed(3)})`;
-        c.lineWidth = Math.max(1.2, 2.5 * sc * (1 - bp * 0.5));
-        c.beginPath(); c.arc(bx, by, br, 0, Math.PI * 2); c.stroke();
-        for (let i = 0; i < 8; i++) {
-          const a = (i / 8) * Math.PI * 2 + bp * 0.8;
-          drawCrystalStar(c, bx + Math.cos(a) * br, by + Math.sin(a) * br * 0.85, (10 - bp * 4) * sc, a, i % 3, bal);
-        }
-        c.restore();
-      }
-    }
-  }
-
-  function drawSqueezedPeek(c, dims) {
-    const s = state.scale, t = sim.t;
-    if (!atlasLoaded || !activeLayers) return;
-    const cx = dims.w * 0.55, peekTop = 2 * s, ph = dims.h - peekTop;
-    const peekCx = PEEK_CENTER_X, peekTopY = PEEK_ORIGIN_Y, scale = ph / PEEK_SPAN;
-    const px = (kx) => cx + (kx - peekCx) * scale, py = (ky) => peekTop + (ky - peekTopY) * scale;
-    const drawPeekLayer = (name, rotDeg = 0, piv = null, tx = 0, ty = 0, alpha = 1) => {
-      const meta = activeLayers[name];
-      if (!meta || alpha <= 0.01) return;
-      c.save();
-      if (alpha < 0.999) c.globalAlpha *= clamp(alpha, 0, 1);
-      if (rotDeg && piv) { c.translate(px(piv[0]), py(piv[1])); c.rotate((rotDeg * Math.PI) / 180); c.translate(-px(piv[0]), -py(piv[1])); }
-      c.drawImage(atlasImg, ...meta.atlas, px(meta.orig[0] + tx), py(meta.orig[1] + ty), meta.orig[2] * scale, meta.orig[3] * scale);
-      c.restore();
-    };
-    const isV6 = isHybridV6Manifest(activeManifest);
-    const earWag = Math.sin(t * 4.5) * 4.2;
-    c.save(); c.beginPath(); c.rect(0, peekTop, dims.w, ph); c.clip();
-    drawPeekLayer('ear_left', -earWag, PIVOTS.ear_left || [412, 178]);
-    drawPeekLayer('ear_right', earWag, PIVOTS.ear_right || [612, 176]);
-    drawPeekLayer('head_base');
-    if (isV6) {
-      const peekExprs = selectActiveV6Expr(activeLayers, {
-        blinkMix: sim.blinkSmoothMix,
-        happyMix: sim.happyMix,
-        idleAction: 'peek_master',
-      });
-      for (const [eName, eAlpha] of peekExprs) {
-        drawPeekLayer(eName, 0, null, 0, 0, eAlpha);
-      }
-    } else if (activeLayers.sclera_L) {
-      drawPeekLayer('blush');
-      drawPeekLayer('sclera_L');
-      drawPeekLayer('sclera_R');
-      drawPeekLayer('eye_iris_L', 0, null, sim.lookX * IRIS_MAX.maxX * 0.7, sim.lookY * IRIS_MAX.maxY * 0.7);
-      drawPeekLayer('eye_iris_R', 0, null, sim.lookX * IRIS_MAX.maxX * 0.7, sim.lookY * IRIS_MAX.maxY * 0.7);
-      drawPeekLayer('eye_highlight_L', 0, null, sim.lookX * IRIS_MAX.maxX * 0.7, sim.lookY * IRIS_MAX.maxY * 0.7);
-      drawPeekLayer('eye_highlight_R', 0, null, sim.lookX * IRIS_MAX.maxX * 0.7, sim.lookY * IRIS_MAX.maxY * 0.7);
-      drawPeekLayer('eyelid_upper_L');
-      drawPeekLayer('eyelid_upper_R');
-      drawPeekLayer('eyelid_lower_L');
-      drawPeekLayer('eyelid_lower_R');
-      drawPeekLayer('brow_L');
-      drawPeekLayer('brow_R');
-      drawPeekLayer('mouth_closed');
-      drawPeekLayer('hair_bangs_front');
-    } else {
-      drawPeekLayer('eye_iris_L', 0, null, sim.lookX * IRIS_MAX.maxX * 0.7, sim.lookY * IRIS_MAX.maxY * 0.7);
-      drawPeekLayer('eye_iris_R', 0, null, sim.lookX * IRIS_MAX.maxX * 0.7, sim.lookY * IRIS_MAX.maxY * 0.7);
-      drawPeekLayer('eye_lids_mask');
-    }
-    drawPeekLayer('ahoge', Math.sin(t * 3.5) * 5, PIVOTS.ahoge || [510, 126]);
-    if (activeLayers.peek_hand_L) {
-      const mL = activeLayers.peek_hand_L;
-      const pvL = PIVOTS.peek_hand_L || [mL.orig[0] + mL.orig[2] * 0.5, mL.orig[1] + mL.orig[3] * 0.6];
-      drawPeekLayer('peek_hand_L', Math.sin(t * 3.8) * 2.5, pvL, Math.sin(t * 2.8) * 1.2, Math.sin(t * 4.2) * 3.0);
-    }
-    if (activeLayers.peek_hand_R) {
-      const mR = activeLayers.peek_hand_R;
-      const pvR = PIVOTS.peek_hand_R || [mR.orig[0] + mR.orig[2] * 0.5, mR.orig[1] + mR.orig[3] * 0.6];
-      drawPeekLayer('peek_hand_R', -Math.cos(t * 3.8) * 2.5, pvR, -Math.sin(t * 2.8) * 1.2, Math.cos(t * 4.2) * 3.0);
-    }
-    c.restore();
-  }
-
-  let activeMenuFolder = '';
-  let menuFolderItems = new Map();
-
-  function closeContextMenu() {
-    menuEl.classList.remove('is-open');
-    submenuEl.classList.remove('is-open');
-    subsubmenuEl.classList.remove('is-open');
-    activeMenuFolder = '';
-    for (const el of menuEl.querySelectorAll('.gcp-mi.is-active')) el.classList.remove('is-active');
-    for (const el of submenuEl.querySelectorAll('.gcp-mi.is-active')) el.classList.remove('is-active');
-  }
-
-  const isMenuVisible = (e) => !e.only || e.only === 'overlay';
-  function menuText(e, vars = {}) {
-    const raw = (getLocale() === 'en' ? e.en : e.zh) || e.zh || e.en || '';
-    return String(raw).replace(/\{(\w+)\}/g, (_, k) => (vars[k] != null ? String(vars[k]) : ''));
-  }
-
-  function fillMenuItem(d, text, checked, key) {
-    const sp = document.createElement('span');
-    sp.innerHTML = `<span class="gcp-chk">${checked ? '✓' : ''}</span> ` + escHtml(text);
-    d.appendChild(sp);
-    if (key) {
-      const k = document.createElement('span');
-      k.className = 'gcp-kbd';
-      k.textContent = key;
-      d.appendChild(k);
-    }
-  }
-
-  function appendMenuEntries(targetEl, entries, onAfterClick) {
-    targetEl.innerHTML = '';
-    for (const entry of entries) {
-      const kind = entry[0];
-      if (kind === 'folder') {
-        const [, text, subItems] = entry;
-        const d = document.createElement('div');
-        d.className = 'gcp-mi gcp-mfolder';
-        fillMenuItem(d, text, null, null);
-        const arr = document.createElement('span');
-        arr.className = 'gcp-marrow';
-        arr.innerHTML = '<svg viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M3 1.5L8 5L3 8.5Z" fill="currentColor"/></svg>';
-        d.appendChild(arr);
-        const openSubSub = () => {
-          for (const el of targetEl.querySelectorAll('.gcp-mi.is-active')) el.classList.remove('is-active');
-          d.classList.add('is-active');
-          appendMenuEntries(subsubmenuEl, specToEntries(subItems, getMenuHandlers()), onAfterClick);
-          subsubmenuEl.classList.add('is-open');
-          const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
-          const ar = d.getBoundingClientRect();
-          const pr = targetEl.getBoundingClientRect();
-          const w3 = subsubmenuEl.offsetWidth || 252, h3 = subsubmenuEl.offsetHeight || 220;
-          let left = pr.right + 4;
-          if (left + w3 > vw - 8) left = pr.left - w3 - 4;
-          subsubmenuEl.style.left = `${Math.round(clamp(left, 8, Math.max(8, vw - w3 - 8)))}px`;
-          subsubmenuEl.style.top = `${Math.round(clamp(ar.top - 4, 8, Math.max(8, vh - h3 - 8)))}px`;
-        };
-        d.addEventListener('mouseenter', openSubSub);
-        d.addEventListener('click', (e) => { e.stopPropagation(); openSubSub(); });
-        targetEl.appendChild(d);
-        continue;
-      }
-      if (kind === 'sep') {
-        const sep = document.createElement('div'); sep.className = 'gcp-msep'; targetEl.appendChild(sep);
-        continue;
-      }
-      if (kind === 'label') {
-        const lab = document.createElement('div'); lab.className = 'gcp-mlab'; lab.textContent = entry[1]; targetEl.appendChild(lab);
-        continue;
-      }
-      if (kind === 'idleActionGrid') {
-        const grid = document.createElement('div');
-        grid.className = 'gcp-idle-grid';
-        const loc = getLocale();
-        const perch = isCompactPerchActive();
-        for (const act of IDLE_MICRO_ACTIONS) {
-          if (perch && !act.perchOk) continue;
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.className = 'gcp-idle-chip' + (sim.idleAction === act.id ? ' is-on' : '');
-          b.textContent = loc === 'en' ? act.labelEn : act.labelZh;
-          b.addEventListener('click', (e) => {
-            e.stopPropagation();
-            if (onAfterClick) onAfterClick();
-            triggerIdleAction(act.id, { fromPreview: true });
-          });
-          grid.appendChild(b);
-        }
-        targetEl.appendChild(grid);
-        continue;
-      }
-      const [, text, fn, checked = null, key = null] = entry;
-      const d = document.createElement('div');
-      d.className = 'gcp-mi';
-      fillMenuItem(d, text, checked, key);
-      d.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (onAfterClick) onAfterClick();
-        fn();
-      });
-      targetEl.appendChild(d);
-    }
-  }
-
-  function getMenuHandlers() {
-    const toggleLock = () => {
-      const nextLock = !state.locked;
-      saveState({ locked: nextLock });
-      setWhisper(t(nextLock ? 'lockedWhisper' : 'unlockedWhisper'), 2.8, nextLock ? 'cozy' : 'happy');
-    };
-    const replayTodoOrTask = () => {
-      if (state.incompleteTasks.length > 0) {
-        todoBubbleOpen = true;
-        renderTodoBubble();
-      } else if (lastTaskEvent) {
-        announceTaskComplete(lastTaskEvent);
-      } else {
-        setWhisper(t('noTaskRecordWhisper'), 3.0);
-      }
-    };
-    return {
-      lock: { run: toggleLock, checked: state.locked },
-      toggleCapsule: {
-        run: () => {
-          const next = state.framing === 'capsule' ? 'full' : 'capsule';
-          saveState({ framing: next });
-          if (next !== 'capsule') setCameraPreset(next);
-          resizeCanvas();
-        },
-        checked: state.framing === 'capsule',
-      },
-      privacy: { run: () => showPrivacyNotice() },
-      ownerStyleStatusLabel: { vars: { status: getOwnerStyleStatusText() } },
-      ownerStyleOpen: { run: () => toggleOwnerMemCard(true) },
-      ownerStyleOpenMd: { run: () => { void openOwnerStyleMd(); } },
-      ownerStyleToggle: {
-        run: () => {
-          if (isOwnerStyleEnabled()) void updateOwnerStyleConfig({ enabled: false });
-          else requestEnableOwnerStyle();
-        },
-        checked: isOwnerStyleEnabled(),
-      },
-      ownerStyleDistill: {
-        run: () => {
-          if (!isOwnerStyleEnabled()) {
-            requestEnableOwnerStyle({ openCardAfter: true });
-            return;
-          }
-          toggleOwnerMemCard(true);
-          openAiDistillConfirmModal();
-        },
-      },
-      ownerStyleClear: { run: () => { void clearOwnerStyleTraces(); } },
-      taskBubble: { run: replayTodoOrTask },
-      stats: { run: () => toggleStatsPopover(true) },
-      framing: {
-        select: (id) => { saveState({ framing: id }); if (id !== 'capsule') setCameraPreset(id); resizeCanvas(); },
-        current: state.framing,
-      },
-      scalePreset: {
-        select: (id) => {
-          const next = SCALE_PRESETS[id] ?? DEFAULT_SCALE;
-          state.scale = clamp(next, MIN_SCALE, MAX_SCALE);
-          saveState({ scale: state.scale, scaleCompactMigrated: true, scaleHalfMigrated: true, scale125Migrated: true, scale09Migrated: true, scale110Migrated: true });
-          resizeCanvas();
-          renderFrame();
-          const pct = Math.round(state.scale * 100);
-          setWhisper(t('scaleWhisper', { pct }), 2.0, 'happy');
-        },
-        current: scalePresetFromValue(state.scale),
-      },
-      hud: {
-        select: (id) => { saveState({ keyHudMode: id }); resizeCanvas(); },
-        current: state.keyHudMode,
-      },
-      keyBubbles: { run: () => { saveState({ showKeyBubbles: !state.showKeyBubbles }); resizeCanvas(); }, checked: state.showKeyBubbles },
-      heatmap: { run: () => { saveState({ showKeyHeatmap: !state.showKeyHeatmap }); resizeCanvas(); }, checked: state.showKeyHeatmap },
-      expression: {
-        select: (id) => {
-          const modeMap = { exp1: 'auto', exp2: 'happy', exp3: 'blink', exp4: 'cozy' };
-          const mode = modeMap[id] || 'auto';
-          if (sim) sim.expressionOverride = mode;
-          saveState({ expressionOverride: mode });
-          const wMap = { auto: 'expAutoWhisper', happy: 'expHappyWhisper', blink: 'expBlinkWhisper', cozy: 'expCozyWhisper' };
-          if (wMap[mode]) setWhisper(t(wMap[mode]), 2.4, mode === 'cozy' ? 'cozy' : 'happy');
-        },
-        current: ({ auto: 'exp1', happy: 'exp2', blink: 'exp3', cozy: 'exp4' }[sim?.expressionOverride || state.expressionOverride] || 'exp1'),
-      },
-      mouseTrack: { run: () => { saveState({ mouseTracking: !state.mouseTracking }); resizeCanvas(); }, checked: state.mouseTracking },
-      squeeze: { run: () => setSqueezed(!state.squeezed, true), checked: state.squeezed },
-      autoSqueeze: { run: () => saveState({ autoSqueeze: !state.autoSqueeze }), checked: state.autoSqueeze },
-      headpat: { run: () => triggerHeadpat() },
-      bellyPet: { run: () => triggerBellyPet() },
-      tailPet: { run: () => triggerTailPet() },
-      cuteFists: { run: () => triggerCuteFistPose() },
-      randomIdle: { run: () => triggerIdleAction(null, { fromPreview: true, cyclePreview: true }) },
-      roamWord: { run: () => triggerComposerRoam(true) },
-      autoRoam: { run: () => saveState({ autoComposerRoam: !state.autoComposerRoam }), checked: state.autoComposerRoam },
-      goodnight: { run: () => startGoodnightRitual(sim.goodnightSummary) },
-      scene: { select: (sid) => saveState({ sceneOverride: sid }), current: state.sceneOverride },
-      pounce: { run: () => triggerCursorPounce('left') },
-      dizzy: { run: () => triggerCursorDizzy() },
-      bugSwat: { run: () => triggerBugSwat() },
-      fishFeast: { run: () => triggerStarlightFishFeast(Math.max(10, (Math.floor(state.lifetimeTokens / 10_000_000) || 1) * 10)) },
-      entrance: { run: () => startEntrance() },
-      idleActions: (entry) => [['label', menuText(entry)], ['idleActionGrid']],
-      language: {
-        select: (id) => { saveState({ language: id }); detectAntigravityLocale(true); applyLocaleToStaticDom(); scanAndApplyWelcomeGreetings(); },
-        current: state.language,
-      },
-      catgirlWelcome: {
-        run: () => { saveState({ catgirlWelcome: !state.catgirlWelcome }); installWelcomeGreetingObserver(); },
-        checked: state.catgirlWelcome !== false,
-      },
-      reset: { run: () => resetPosAndScale(true) },
-    };
-  }
-
-  function specToEntries(list, handlers) {
-    const out = [];
-    for (const e of list || []) {
-      if (!isMenuVisible(e)) continue;
-      const kind = e.type || 'item';
-      if (kind === 'sep') {
-        out.push(['sep']);
-      } else if (kind === 'folder') {
-        out.push(['folder', menuText(e), e.items || []]);
-      } else if (kind === 'label') {
-        const lh = handlers[e.id] || {};
-        out.push(['label', menuText(e, lh.vars)]);
-      } else if (kind === 'dynamic') {
-        const dyn = handlers[e.id];
-        if (typeof dyn === 'function') out.push(...dyn(e));
-      } else if (kind === 'group') {
-        const h = handlers[e.id] || {};
-        const hasCur = Object.prototype.hasOwnProperty.call(h, 'current');
-        for (const opt of e.options || []) {
-          if (!isMenuVisible(opt)) continue;
-          out.push([
-            'item',
-            menuText(opt, h.vars),
-            () => h.select && h.select(opt.id),
-            hasCur ? h.current === opt.id : null,
-            opt.key || null,
-          ]);
-        }
-      } else {
-        const h = handlers[e.id];
-        if (!h) continue;
-        const hasChk = Object.prototype.hasOwnProperty.call(h, 'checked');
-        out.push([
-          'item',
-          menuText(e, h.vars),
-          h.run,
-          hasChk ? Boolean(h.checked) : null,
-          e.key || null,
-        ]);
-      }
-    }
-    return out;
-  }
-
-  function findMenuFolderSpec(entries, folderId) {
-    for (const e of entries || []) {
-      if (e.type === 'folder' && isMenuVisible(e)) {
-        if (e.id === folderId) return e;
-        const hit = findMenuFolderSpec(e.items, folderId);
-        if (hit) return hit;
-      }
-    }
-    return null;
-  }
-  function openFolderSubmenu(folderId, anchorEl) {
-    const folder = findMenuFolderSpec((MENU_SPEC && MENU_SPEC.root) || [], folderId);
-    if (!folder || !anchorEl) return;
-    subsubmenuEl.classList.remove('is-open');
-    const list = specToEntries(folder.items, getMenuHandlers());
-    activeMenuFolder = folderId;
-    for (const el of menuEl.querySelectorAll('.gcp-mi.is-active')) el.classList.remove('is-active');
-    anchorEl.classList.add('is-active');
-
-    appendMenuEntries(submenuEl, list, closeContextMenu);
-    submenuEl.classList.add('is-open');
-
-    const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
-    const ar = anchorEl.getBoundingClientRect();
-    const mr = menuEl.getBoundingClientRect();
-    const subW = submenuEl.offsetWidth || 256;
-    const subH = submenuEl.offsetHeight || 260;
-
-    let left = mr.right + 4;
-    const opensLeft = left + subW > vw - 8;
-    if (opensLeft) left = mr.left - subW - 4;
-    left = clamp(left, 8, Math.max(8, vw - subW - 8));
-    for (const [fId, el] of menuFolderItems.entries()) {
-      const arrow = el.querySelector('.gcp-marrow');
-      if (arrow) arrow.classList.toggle('is-left', fId === folderId && opensLeft);
-    }
-    const top = clamp(ar.top - 4, 8, Math.max(8, vh - subH - 8));
-    submenuEl.style.left = `${Math.round(left)}px`;
-    submenuEl.style.top = `${Math.round(top)}px`;
-  }
-
-  function openMenuFolder(folderId) {
-    if (!menuEl.classList.contains('is-open')) {
-      buildContextMenu();
-      menuEl.classList.add('is-open');
-      const r = stageWrap.getBoundingClientRect();
-      const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
-      const mw = menuEl.offsetWidth || 236, mh = menuEl.offsetHeight || 240;
-      const anchorX = r.width > 0 ? r.left + 20 : vw - 260;
-      const anchorY = r.height > 0 ? Math.max(8, r.top - 8) : vh - 280;
-      menuEl.style.left = `${Math.round(clamp(anchorX, 8, Math.max(8, vw - mw - 8)))}px`;
-      menuEl.style.top = `${Math.round(clamp(anchorY, 8, Math.max(8, vh - mh - 8)))}px`;
-    }
-    const item = menuFolderItems.get(folderId);
-    if (item) { openFolderSubmenu(folderId, item); return; }
-    const advEl = menuFolderItems.get('advanced');
-    if (advEl) {
-      openFolderSubmenu('advanced', advEl);
-      const spec = findMenuFolderSpec((MENU_SPEC && MENU_SPEC.root) || [], folderId);
-      if (spec) {
-        appendMenuEntries(subsubmenuEl, specToEntries(spec.items, getMenuHandlers()), closeContextMenu);
-        subsubmenuEl.classList.add('is-open');
-        const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
-        const sr = submenuEl.getBoundingClientRect();
-        const w3 = subsubmenuEl.offsetWidth || 252, h3 = subsubmenuEl.offsetHeight || 220;
-        let left = sr.right + 4;
-        if (left + w3 > vw - 8) left = sr.left - w3 - 4;
-        subsubmenuEl.style.left = `${Math.round(clamp(left, 8, Math.max(8, vw - w3 - 8)))}px`;
-        subsubmenuEl.style.top = `${Math.round(clamp(sr.top, 8, Math.max(8, vh - h3 - 8)))}px`;
-      }
-    }
-  }
-
-  function buildContextMenu() {
-    menuEl.innerHTML = '';
-    submenuEl.classList.remove('is-open');
-    activeMenuFolder = '';
-    menuFolderItems = new Map();
-
-    const addRootItem = (text, fn, opts = {}) => {
-      const d = document.createElement('div');
-      d.className = 'gcp-mi' + (opts.folderId ? ' gcp-mfolder' : '');
-      if (opts.folderId) d.dataset.folder = opts.folderId;
-      fillMenuItem(d, text, opts.checked ?? null, opts.key || null);
-      if (opts.folderId) {
-        const arr = document.createElement('span');
-        arr.className = 'gcp-marrow';
-        arr.innerHTML = '<svg viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M3 1.5L8 5L3 8.5Z" fill="currentColor"/></svg>';
-        d.appendChild(arr);
-        menuFolderItems.set(opts.folderId, d);
-        d.addEventListener('mouseenter', () => openFolderSubmenu(opts.folderId, d));
-        d.addEventListener('click', (e) => { e.stopPropagation(); openFolderSubmenu(opts.folderId, d); });
-      } else {
-        d.addEventListener('mouseenter', () => {
-          submenuEl.classList.remove('is-open');
-          subsubmenuEl.classList.remove('is-open');
-          activeMenuFolder = '';
-          for (const el of menuEl.querySelectorAll('.gcp-mi.is-active')) el.classList.remove('is-active');
-          for (const el of menuEl.querySelectorAll('.gcp-marrow.is-left')) el.classList.remove('is-left');
-        });
-        d.addEventListener('click', (e) => { e.stopPropagation(); closeContextMenu(); fn(); });
-      }
-      menuEl.appendChild(d);
-    };
-
-    const handlers = getMenuHandlers();
-    for (const e of (MENU_SPEC && MENU_SPEC.root) || []) {
-      if (!isMenuVisible(e)) continue;
-      if (e.type === 'sep') {
-        const sep = document.createElement('div'); sep.className = 'gcp-msep'; menuEl.appendChild(sep);
-      } else if (e.type === 'folder') {
-        addRootItem(menuText(e), null, { folderId: e.id });
-      } else {
-        const h = handlers[e.id];
-        if (!h) continue;
-        const hasChk = Object.prototype.hasOwnProperty.call(h, 'checked');
-        addRootItem(menuText(e, h.vars), h.run, { checked: hasChk ? Boolean(h.checked) : null, key: e.key || null });
-      }
-    }
-  }
+  const _part_menu = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createMenuUi)(overlayUiCtx);
+  const { buildContextMenu, closeContextMenu, openMenuFolder } = _part_menu;
 
   let dragging = false, dragMoved = false, pressGlobal = [0, 0], pressOffset = [0, 0], pressLocal = [0, 0];
   const onCanvasDown = (e) => {
@@ -8331,7 +5397,14 @@
         e.preventDefault();
         const nextLock = !state.locked;
         saveState({ locked: nextLock });
-        setWhisper(t(nextLock ? 'lockedWhisper' : 'unlockedWhisper'), 2.8, nextLock ? 'cozy' : 'happy');
+        setWhisper(t(nextLock ? 'lockedWhisper' : 'unlockedWhisper'), 2.8, nextLock ? 'cozy' : 'happy', { force: true });
+        return;
+      }
+      if (k === 'D') {
+        e.preventDefault();
+        const nextFocus = !state.focusMode;
+        saveState({ focusMode: nextFocus });
+        setWhisper(t(nextFocus ? 'focusOnWhisper' : 'focusOffWhisper'), 2.6, nextFocus ? 'cozy' : 'happy', { force: true });
         return;
       }
       if (k === 'B') {
@@ -8379,6 +5452,10 @@
   let rafId = 0, lastNow = performance.now(), lastRenderAt = 0, lastDomPoll = 0, lastIncompletePoll = 0;
   function getTargetFpsCap() {
     if (sim.asleepInCorner || state.framing === 'capsule') return 4;
+    if (state.focusMode) {
+      const focusActive = dragging || sim.pressedExtended.size > 0 || sim.t - sim.lastTypingAt < 1.0;
+      return focusActive ? 60 : 12;
+    }
     const isBlending = (sim.leftArmMix > 0.02 && sim.leftArmMix < 0.98) ||
       (sim.rightArmMix > 0.02 && sim.rightArmMix < 0.98) ||
       (sim.typingPostureMix > 0.02 && sim.typingPostureMix < 0.98) ||
@@ -8886,7 +5963,7 @@
       else applyHostPosition(getCanvasDims());
       const hr = new Date().getHours();
       if (
-        state.autoComposerRoam && !state.locked && !state.squeezed && !sim.asleepInCorner && state.framing !== 'capsule' &&
+        !state.focusMode && state.autoComposerRoam && !state.locked && !state.squeezed && !sim.asleepInCorner && state.framing !== 'capsule' &&
         !sim.entranceActive && sim.roamPhase === 'none' && sim.bugPhase === 'none' && sim.goodnightPhase === 'none' &&
         sim.fishPhase === 'none' && sim.t >= sim.cuteFistsUntil && sim.t >= sim.dizzyUntil && sim.t >= sim.chaseUntil &&
         sim.t - sim.lastActivityAt >= 12 && sim.t - sim.roamLastAt >= 45
@@ -8894,7 +5971,7 @@
         triggerComposerRoam(false);
       }
       if (
-        sim.idleAction === 'none' && !state.squeezed && !sim.asleepInCorner && state.framing !== 'capsule' &&
+        !state.focusMode && sim.idleAction === 'none' && !state.squeezed && !sim.asleepInCorner && state.framing !== 'capsule' &&
         !sim.entranceActive && sim.roamPhase === 'none' && sim.bugPhase === 'none' && sim.goodnightPhase === 'none' &&
         sim.fishPhase === 'none' && sim.pressedExtended.size === 0 &&
         sim.t >= sim.cuteFistsUntil && sim.t >= sim.dizzyUntil && sim.t >= sim.chaseUntil &&
@@ -8966,7 +6043,7 @@
       if (statsOpen) renderStatsPopover();
     } else if (msg.type === 'incomplete-tasks') {
       const items = Array.isArray(msg.items) ? msg.items : [];
-      syncIncompleteTasks(items, { autoOpen: items.length > 0 });
+      syncIncompleteTasks(items, { autoOpen: !state.focusMode && items.length > 0 });
     } else if (msg.type === 'task-complete' && msg.event) {
       if (Array.isArray(msg.incompleteTasks) && !Array.isArray(msg.event.incompleteTasks)) {
         msg.event = { ...msg.event, incompleteTasks: msg.incompleteTasks };
@@ -8974,10 +6051,11 @@
       if (typeof msg.lifetimeTokens === 'number') {
         state.lifetimeTokens = msg.lifetimeTokens;
         sim.milestone = resolveMilestone(msg.lifetimeTokens, null);
+        checkCompanionRankUp(true);
         const nextFishTier = Math.floor(Math.max(0, msg.lifetimeTokens) / 10_000_000);
         if (nextFishTier > state.lastFishMilestoneTier) {
           saveState({ lastFishMilestoneTier: nextFishTier });
-          triggerStarlightFishFeast(nextFishTier * 10);
+          if (!state.focusMode) triggerStarlightFishFeast(nextFishTier * 10);
         }
       }
       if (msg.todaySummary) sim.goodnightSummary = msg.todaySummary;
@@ -9281,7 +6359,7 @@
     clearInterval(statsFlushTimer);
     if (welcomeTimer) clearTimeout(welcomeTimer);
     if (todoFeedbackTimer) { clearTimeout(todoFeedbackTimer); todoFeedbackTimer = null; }
-    if (ownerToastTimer) { clearTimeout(ownerToastTimer); ownerToastTimer = null; }
+    if (_part_ownerQuota.ownerToastTimer) { clearTimeout(_part_ownerQuota.ownerToastTimer); _part_ownerQuota.ownerToastTimer = null; }
     if (statusBootTimer) { clearTimeout(statusBootTimer); statusBootTimer = null; }
     if (welcomeObserver) { welcomeObserver.disconnect(); welcomeObserver = null; }
     restoreWelcomeGreetings();
@@ -9400,7 +6478,7 @@
     },
     openMenuFolder: (folderId) => {
       openMenuFolder(folderId || 'interact');
-      return activeMenuFolder;
+      return _part_menu.activeMenuFolder;
     },
     setAgeTier: (tierOrAge) => {
       let id = null;
@@ -9494,8 +6572,8 @@
       renderFrame();
       return true;
     },
-    openOwnerMemory: () => { toggleOwnerMemCard(true); renderFrame(); return ownerMemOpen; },
-    closeOwnerMemory: () => { toggleOwnerMemCard(false); renderFrame(); return ownerMemOpen; },
+    openOwnerMemory: () => { toggleOwnerMemCard(true); renderFrame(); return _part_ownerQuota.ownerMemOpen; },
+    closeOwnerMemory: () => { toggleOwnerMemCard(false); renderFrame(); return _part_ownerQuota.ownerMemOpen; },
     requestEnableOwnerStyle: (opts = {}) => { requestEnableOwnerStyle(opts); renderFrame(); return true; },
     openOwnerStyleMd: () => openOwnerStyleMd(),
     isOwnerStyleEnabled: () => isOwnerStyleEnabled(),
@@ -9506,7 +6584,7 @@
     setOwnerStyleMock: (payload) => {
       applyOwnerStylePayload(payload, { syncNotice: payload && typeof payload.noticeRequired === 'boolean', suppressNotice: payload && payload.suppressNotice === true });
       renderFrame();
-      return ownerStyleData;
+      return _part_ownerQuota.ownerStyleData;
     },
     setScene: (sceneId) => {
       const next = ['auto', 'casual', 'academic', 'turbo', 'night', 'comfort'].includes(sceneId) ? sceneId : 'auto';

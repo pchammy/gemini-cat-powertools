@@ -23,6 +23,7 @@ import {
 import {
   getDefaultQuotaSamplesPath,
   getDefaultWatcherStatePath,
+  getQuotaSourceStatus,
   parseQuotaPools,
   pollQuotaStateShared,
   readQuotaSamples,
@@ -398,7 +399,12 @@ export function startSidecarServer({
         lastPersonaSig = getPersonaMarkdownSignature(resolvedDataDir);
         broadcastSse('owner-style', res.payload);
       }
-      if (!autoDistillInFlight && res.payload?.config?.enabled && res.payload?.config?.aiDistillEnabled) {
+      if (
+        !autoDistillInFlight &&
+        res.payload?.config?.enabled &&
+        res.payload?.config?.aiDistillEnabled &&
+        res.payload?.config?.autoDistillEnabled
+      ) {
         autoDistillInFlight = true;
         void maybeAutoDistillOwnerStyle({
           dataDir: resolvedDataDir,
@@ -469,7 +475,7 @@ export function startSidecarServer({
     const durationMs = Math.max(100, Math.round(Number(raw.durationMs) || 1200));
     const usedPricing = raw.modelName
       ? matchPricingForModel(raw.modelName, DEFAULT_PRICING_PRESET)
-      : DEFAULT_PRICING_PRESET;
+      : { ...DEFAULT_PRICING_PRESET, isFallback: true };
     const costs = calculateCostUsd(inTok, outTok, usedPricing, cacheTok);
     const incompleteTasks = Array.isArray(raw.incompleteTasks)
       ? raw.incompleteTasks
@@ -480,6 +486,9 @@ export function startSidecarServer({
       modelName: String(raw.modelName || usedPricing.modelName),
       rawModelName: String(raw.rawModelName || raw.modelName || ''),
       pricingId: usedPricing.id,
+      pricingModelName: usedPricing.modelName,
+      pricingSource: usedPricing.isFallback ? 'fallback_default' : 'preset',
+      pricingEstimated: true,
       inputTokens: inTok,
       cacheReadTokens: cacheTok,
       outputTokens: outTok,
@@ -612,6 +621,7 @@ export function startSidecarServer({
           quota: {
             pools: latestQuotaPools,
             samplesPath: resolvedSamplesPath,
+            ...getQuotaSourceStatus(resolvedSamplesPath),
           },
           workflow: lastWorkflowSnapshot,
           overlay: overlayHost ? overlayHost.getStatus() : { attachedCount: 0, mounted: false },
@@ -718,6 +728,7 @@ export function startSidecarServer({
           apiKey: typeof body?.apiKey === 'string' ? body.apiKey : undefined,
           model: typeof body?.model === 'string' ? body.model : undefined,
           endpoint: typeof body?.endpoint === 'string' ? body.endpoint : undefined,
+          protocol: typeof body?.protocol === 'string' ? body.protocol : undefined,
         });
         if (!result.ok) {
           const status =
@@ -844,6 +855,7 @@ export function startSidecarServer({
       sendJson(res, 200, {
         pools: latestQuotaPools,
         samplesPath: resolvedSamplesPath,
+        ...getQuotaSourceStatus(resolvedSamplesPath),
         updatedAt: Date.now(),
         workflow: lastWorkflowSnapshot,
       }, req);
@@ -899,6 +911,10 @@ function watchOnDiskUpdate(mediaDir, instance) {
   const watched = [
     join(dirname(fileURLToPath(import.meta.url)), 'server.mjs'),
     join(dirname(fileURLToPath(import.meta.url)), 'telemetry.mjs'),
+    join(dirname(fileURLToPath(import.meta.url)), 'telemetryShared.mjs'),
+    join(dirname(fileURLToPath(import.meta.url)), 'telemetryState.mjs'),
+    join(dirname(fileURLToPath(import.meta.url)), 'telemetryIncomplete.mjs'),
+    join(dirname(fileURLToPath(import.meta.url)), 'telemetryIncompleteAnalysis.mjs'),
     join(dirname(fileURLToPath(import.meta.url)), 'nativeOverlayHost.mjs'),
     join(dirname(fileURLToPath(import.meta.url)), 'typingStats.mjs'),
     join(dirname(fileURLToPath(import.meta.url)), 'ownerStyle.mjs'),
@@ -906,10 +922,19 @@ function watchOnDiskUpdate(mediaDir, instance) {
     join(dirname(fileURLToPath(import.meta.url)), 'keyMonitor.mjs'),
     join(dirname(fileURLToPath(import.meta.url)), 'quotaWatcher.mjs'),
     join(mediaDir, 'panel.html'),
+    join(mediaDir, 'floatingOverlayOwnerQuotaUi.js'),
+    join(mediaDir, 'floatingOverlayTodoUi.js'),
+    join(mediaDir, 'floatingOverlayRoam.js'),
+    join(mediaDir, 'floatingOverlayHands.js'),
+    join(mediaDir, 'floatingOverlayProps.js'),
+    join(mediaDir, 'floatingOverlayMenuUi.js'),
     join(mediaDir, 'floatingOverlay.js'),
     join(mediaDir, 'menuSpec.json'),
     join(mediaDir, 'sharedRules.json'),
     join(mediaDir, 'i18n.json'),
+    join(mediaDir, 'live2dRigCore.js'),
+    join(mediaDir, 'live2dRigDeform.js'),
+    join(mediaDir, 'live2dRigBackends.js'),
     join(mediaDir, 'live2dRig.js'),
     join(mediaDir, 'catRigManifest.js'),
     join(mediaDir, 'gemini-cat-atlas.webp'),

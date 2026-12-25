@@ -2,7 +2,7 @@
   "name": "gemini-cat-powertools",
   "displayName": "Gemini Cat PowerTools",
   "description": "In-page Gemini Cat (Gemini 娘) companion inside Antigravity with fused gaming-desk keyboard, agent state indicator, quota ring, typing statistics, and light Gemini USD bubbles.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "publisher": "pchammy",
   "author": "pchammy",
   "license": "MIT",

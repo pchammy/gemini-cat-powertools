@@ -60,6 +60,7 @@ import {
   acquireDaemonLock,
   detectLocale,
   evaluateQuotaTransitions,
+  getQuotaSourceStatus,
   parseQuotaPools,
   pollQuotaStateShared,
   resolveLogoPath,
@@ -109,7 +110,7 @@ test('stripped BongoCat-only bundle, light SVG logo, avatar PNG, and v1.0.0 over
   }
 
   const pkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.0.0');
+  assert.equal(pkg.version, '1.0.1');
 
   const avatarPath = join(process.cwd(), 'media', 'gemini-cat-avatar.png');
   assert.equal(existsSync(avatarPath), true, 'media/gemini-cat-avatar.png must exist');
@@ -132,8 +133,16 @@ test('stripped BongoCat-only bundle, light SVG logo, avatar PNG, and v1.0.0 over
   assert.ok(deploySrc.includes('has_web_ui: false'));
   assert.ok(!deploySrc.includes('SIDECAR_UI_ENTRYPOINT_AUX_PANE'));
 
-  const overlaySrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlay.js'), 'utf8');
-  assert.ok(overlaySrc.includes("OVERLAY_VERSION = '1.0.0'"));
+  const overlaySrc = [
+    'floatingOverlayOwnerQuotaUi.js',
+    'floatingOverlayTodoUi.js',
+    'floatingOverlayRoam.js',
+    'floatingOverlayHands.js',
+    'floatingOverlayProps.js',
+    'floatingOverlayMenuUi.js',
+    'floatingOverlay.js',
+  ].map((f) => readFileSync(join(process.cwd(), 'media', f), 'utf8')).join('\n');
+  assert.ok(overlaySrc.includes("OVERLAY_VERSION = '1.0.1'"));
   assert.ok(overlaySrc.includes("OVERLAY_THEME = 'light-starry'"));
   assert.ok(!overlaySrc.includes('.gcp-bwrap'));
   assert.ok(!overlaySrc.includes('.gcp-bcard'));
@@ -843,6 +852,16 @@ test('nativeOverlayHost targets Antigravity Hub pages, loads hybrid-master-v6 as
     .update(readFileSync(join(process.cwd(), 'media', 'catRigManifest.js'), 'utf8'))
     .update(assets.live2dRigSrc)
     .update(readFileSync(join(process.cwd(), 'media', 'menuSpec.json'), 'utf8'));
+  for (const partFile of [
+    'floatingOverlayOwnerQuotaUi.js',
+    'floatingOverlayTodoUi.js',
+    'floatingOverlayRoam.js',
+    'floatingOverlayHands.js',
+    'floatingOverlayProps.js',
+    'floatingOverlayMenuUi.js',
+  ]) {
+    hashObj.update(readFileSync(join(process.cwd(), 'media', partFile), 'utf8'));
+  }
   for (const propName of [
     'prop-desk-table',
     'prop-desk-mouse',
@@ -1186,6 +1205,9 @@ test('quotaWatcher defaults to 1.5h, prioritizes avatar PNG, localizes EN/ZH, ha
     assert.equal(exOffline.alerts.length, 0);
 
     // Daemon immediate boot poll (offline reset) + fs.watch bonus detection
+    const missingQuotaSrc = getQuotaSourceStatus(join(tmp, 'missing-quota-samples.json'));
+    assert.equal(missingQuotaSrc.available, false);
+    assert.equal(missingQuotaSrc.source, 'agy-powertools');
     const samplesPath = join(tmp, 'quota-samples.json');
     const statePath = join(tmp, 'quota-watcher-state.json');
     const lockPath = join(tmp, 'quota-watcher.pid');
@@ -1575,7 +1597,12 @@ test('catRigManifest hybrid-master-v6 structural layers and Cubism export spec h
 });
 
 test('live2dRig runtime supports hybrid-master-v6 WebGL2 + Canvas2D, compactPerch, moc3 adapter, and inline legacy v4 fallback', () => {
-  const rigSrc = readFileSync(join(process.cwd(), 'media', 'live2dRig.js'), 'utf8');
+  const rigSrc = [
+    'live2dRigCore.js',
+    'live2dRigDeform.js',
+    'live2dRigBackends.js',
+    'live2dRig.js',
+  ].map((f) => readFileSync(join(process.cwd(), 'media', f), 'utf8')).join('\n');
   const manifestV6 = parseRigManifestSource(readFileSync(join(process.cwd(), 'media', 'catRigManifest.js'), 'utf8'));
   const manifestV4 = {
     version: 4,
@@ -2178,7 +2205,15 @@ test('menuSpec.json, floatingOverlay.js, and deploy-antigravity-plugin.mjs uphol
   assert.equal(menuRaw.includes('starry-academy'), false);
   assert.equal(menuRaw.includes('small-chibi'), false);
 
-  const overlaySrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlay.js'), 'utf8');
+  const overlaySrc = [
+    'floatingOverlayOwnerQuotaUi.js',
+    'floatingOverlayTodoUi.js',
+    'floatingOverlayRoam.js',
+    'floatingOverlayHands.js',
+    'floatingOverlayProps.js',
+    'floatingOverlayMenuUi.js',
+    'floatingOverlay.js',
+  ].map((f) => readFileSync(join(process.cwd(), 'media', f), 'utf8')).join('\n');
   assert.ok(overlaySrc.includes('function isHybridV6Manifest('));
   assert.ok(overlaySrc.includes('function drawGeminiStarRing('));
   assert.ok(overlaySrc.includes("ornament: 'star_ring'"));
@@ -2200,7 +2235,7 @@ test('menuSpec.json, floatingOverlay.js, and deploy-antigravity-plugin.mjs uphol
     assert.ok(fnIdx > 0, `${fnName} declaration must exist`);
     const bodyHead = overlaySrc.slice(fnIdx, fnIdx + 220);
     assert.ok(
-      bodyHead.includes('isHybridV6Manifest(activeManifest)'),
+      /(?:ctx\.)?isHybridV6Manifest\((?:ctx\.)?activeManifest\)/.test(bodyHead),
       `${fnName} must return early when isHybridV6Manifest(activeManifest) is true`,
     );
   }
@@ -2289,8 +2324,13 @@ test('atomicFs writes cleanly without tmp leaks, serializes with lock, and parse
 test('telemetry uses gemini-2.5-pro fallback pricing, prunes >6h turns, and handles parallel/run_checks failures', () => {
   assert.equal(DEFAULT_PRICING_PRESET.id, 'gemini-2.5-pro');
   assert.equal(matchPricingForModel('').id, 'gemini-2.5-pro');
+  assert.equal(matchPricingForModel('').isFallback, true);
   assert.equal(matchPricingForModel('auto').id, 'gemini-2.5-pro');
+  assert.equal(matchPricingForModel('auto').isFallback, true);
   assert.equal(matchPricingForModel('unknown-model-xyz').id, 'gemini-2.5-pro');
+  assert.equal(matchPricingForModel('unknown-model-xyz').isFallback, true);
+  assert.equal(matchPricingForModel('gemini-2.5-flash').isFallback, false);
+  assert.equal(matchPricingForModel('gemini-4-neon-xhigh').isFallback, false);
 
   const tmp = mkdtempSync(join(tmpdir(), 'gcp-tel-fixes-'));
   try {
@@ -2479,6 +2519,9 @@ test('quotaWatcher locks exclusively, prevents time-only false resets, and start
       'stale window >12h past resetTimeMs must not fire false offline alert',
     );
 
+    const missingQuotaSrc = getQuotaSourceStatus(join(tmp, 'missing-quota-samples.json'));
+    assert.equal(missingQuotaSrc.available, false);
+    assert.equal(missingQuotaSrc.source, 'agy-powertools');
     const samplesPath = join(tmp, 'quota-samples.json');
     const statePath = join(tmp, 'quota-state.json');
     writeFileSync(samplesPath, JSON.stringify([
@@ -2531,10 +2574,23 @@ test('keyMonitor enforces foreground process allowlist and server disables globa
 });
 
 test('live2dRig prioritizes squashAnchorY, floatingOverlay & extension uphold cleanup contracts', () => {
-  const rigSrc = readFileSync(join(process.cwd(), 'media', 'live2dRig.js'), 'utf8');
+  const rigSrc = [
+    'live2dRigCore.js',
+    'live2dRigDeform.js',
+    'live2dRigBackends.js',
+    'live2dRig.js',
+  ].map((f) => readFileSync(join(process.cwd(), 'media', f), 'utf8')).join('\n');
   assert.ok(rigSrc.includes('geom.squashAnchorY ?? geom.squashBottomY ?? geom.deskCutY ?? 920'));
 
-  const overlaySrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlay.js'), 'utf8');
+  const overlaySrc = [
+    'floatingOverlayOwnerQuotaUi.js',
+    'floatingOverlayTodoUi.js',
+    'floatingOverlayRoam.js',
+    'floatingOverlayHands.js',
+    'floatingOverlayProps.js',
+    'floatingOverlayMenuUi.js',
+    'floatingOverlay.js',
+  ].map((f) => readFileSync(join(process.cwd(), 'media', f), 'utf8')).join('\n');
   assert.ok(overlaySrc.includes('keyBubbles:'));
   assert.ok(overlaySrc.includes('expression:'));
   assert.ok(overlaySrc.includes('manualSqueeze: Boolean(INITIAL_STATE.squeezed)'));
@@ -2603,8 +2659,132 @@ test('deriveAgentState detects waiting_approval, running_tool, error, done, and 
       'done',
     );
     assert.equal(deriveAgentState(tmpEmpty, {}, { nowMs }).state, 'idle');
+
+    // Waiting approval and running tool must NOT decay to idle after 61s/120s.
+    writeFileSync(
+      transcriptPath,
+      JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: new Date(nowMs - 1_000).toISOString(), tool_calls: [{ name: 'ask_question', args: { question: 'Proceed?' } }] }) + '\n',
+      'utf8',
+    );
+    assert.equal(deriveAgentState(tmpBrain, {}, { nowMs }).state, 'waiting_approval');
+    assert.equal(deriveAgentState(tmpBrain, {}, { nowMs: nowMs + 60_000 }).state, 'waiting_approval');
+    assert.equal(deriveAgentState(tmpBrain, {}, { nowMs: nowMs + 61_000 }).state, 'waiting_approval');
+    assert.equal(deriveAgentState(tmpBrain, {}, { nowMs: nowMs + 120_000 }).state, 'waiting_approval');
+
+    writeFileSync(
+      transcriptPath,
+      JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: new Date(nowMs - 1_000).toISOString(), tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 120' } }] }) + '\n',
+      'utf8',
+    );
+    assert.equal(deriveAgentState(tmpBrain, {}, { nowMs: nowMs + 61_000 }).state, 'running_tool');
+    assert.equal(deriveAgentState(tmpBrain, {}, { nowMs: nowMs + 120_000 }).state, 'running_tool');
+
+    // Concurrent sessions A and B: session A must never display session B's completion info.
+    const cidA = 'conv-session-A';
+    const cidB = 'conv-session-B';
+    const logsA = join(tmpBrain, cidA, '.system_generated', 'logs');
+    const logsB = join(tmpBrain, cidB, '.system_generated', 'logs');
+    mkdirSync(logsA, { recursive: true });
+    mkdirSync(logsB, { recursive: true });
+    // Write B first so A deterministically has >= B mtimeMs across filesystems.
+    writeFileSync(
+      join(logsB, 'transcript.jsonl'),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: new Date(nowMs - 5_000).toISOString(), content: 'Done with B' }) + '\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(logsA, 'transcript.jsonl'),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: new Date(nowMs - 2_000).toISOString(), content: 'Working on A' }) + '\n',
+      'utf8',
+    );
+    const taskDataB = {
+      lastEvent: {
+        conversationId: cidB,
+        status: 'ok',
+        taskTitle: 'Task from Session B',
+        completedAtMs: nowMs - 1_000,
+      },
+      history: [],
+    };
+    const stateA = deriveAgentState(tmpBrain, taskDataB, { nowMs, conversationId: cidA });
+    assert.notEqual(stateA.state, 'done');
+    assert.equal(stateA.conversationId, cidA);
+    assert.notEqual(stateA.detail, 'Task from Session B');
+
+    // Without explicit conversationId, the latest active transcript (A) also must not adopt B's completion detail.
+    const stateDefault = deriveAgentState(tmpBrain, taskDataB, { nowMs });
+    assert.equal(stateDefault.conversationId, cidA);
+    assert.notEqual(stateDefault.state, 'done');
+    assert.notEqual(stateDefault.detail, 'Task from Session B');
   } finally {
     rmSync(tmpBrain, { recursive: true, force: true });
     rmSync(tmpEmpty, { recursive: true, force: true });
+  }
+});
+
+test('Focus Mode, Companion Ranks, fullscreen menu entry, and desktop pet autostart option work end-to-end', async () => {
+  // 1) menuSpec exposes focusMode (root) and autoHideFullscreen (desktop-only in advanced)
+  const menuSpec = JSON.parse(readFileSync(join(process.cwd(), 'media', 'menuSpec.json'), 'utf8'));
+  const focusItem = menuSpec.root.find((x) => x.id === 'focusMode');
+  assert.ok(focusItem, 'focusMode must be in menuSpec.root');
+  assert.equal(focusItem.key, 'Ctrl+Shift+D');
+  const advFolder = menuSpec.root.find((x) => x.id === 'advanced');
+  const fsItem = advFolder.items.find((x) => x.id === 'autoHideFullscreen');
+  assert.ok(fsItem, 'autoHideFullscreen must be in advanced folder');
+  assert.equal(fsItem.only, 'desktop');
+
+  // 2) sanitizeOverlayStatePatch preserves focusMode and companionRankSeen
+  const clean = sanitizeOverlayStatePatch({
+    focusMode: true,
+    companionRankSeen: 3,
+    locked: false,
+    unknownKey: 'dropped',
+  });
+  assert.equal(clean.focusMode, true);
+  assert.equal(clean.companionRankSeen, 3);
+  assert.equal(clean.locked, false);
+  assert.equal(Object.hasOwn(clean, 'unknownKey'), false);
+
+  // 3) floatingOverlay.js includes COMPANION_RANKS, resolveCompanionRank, and focusMode guards
+  const overlayJs = readFileSync(join(process.cwd(), 'media', 'floatingOverlay.js'), 'utf8');
+  assert.ok(overlayJs.includes('const COMPANION_RANKS = ['));
+  assert.ok(overlayJs.includes('function resolveCompanionRank('));
+  assert.ok(overlayJs.includes('if (state.focusMode && !(opts && opts.force)) return;'));
+  assert.ok(overlayJs.includes("if (k === 'D')"));
+
+  // 4) installStartup / uninstallStartup support optional desktop pet VBS without touching real Startup folder
+  const { installStartup, buildPetStartupVbsContent } = await import('../scripts/install-startup.mjs');
+  const { uninstallStartup } = await import('../scripts/uninstall-startup.mjs');
+  const tmpStartup = mkdtempSync(join(tmpdir(), 'gcp-startup-test-'));
+  try {
+    const watcherVbs = join(tmpStartup, 'GeminiCatQuotaWatcher.vbs');
+    const petVbs = join(tmpStartup, 'GeminiCatDesktopPet.vbs');
+    const fakePetScript = join(tmpStartup, 'gemini_cat_pet.py');
+    writeFileSync(fakePetScript, '# test stub\n', 'utf8');
+
+    const installed = installStartup({
+      vbsPath: watcherVbs,
+      watcherScriptPath: join(tmpStartup, 'quotaWatcher.mjs'),
+      includePet: true,
+      petVbsPath: petVbs,
+      petScriptPath: fakePetScript,
+    });
+    assert.equal(installed.watcherInstalled, true);
+    assert.equal(installed.petInstalled, true);
+    assert.equal(installed.petExists, true);
+    assert.equal(existsSync(watcherVbs), true);
+    assert.equal(existsSync(petVbs), true);
+    const petVbsText = readFileSync(petVbs, 'utf8');
+    assert.ok(petVbsText.includes('pythonw.exe'));
+    assert.ok(petVbsText.includes('gemini_cat_pet.py'));
+    assert.ok(buildPetStartupVbsContent(fakePetScript).includes('WshShell.Run'));
+
+    const removed = uninstallStartup(watcherVbs, { includePet: true, petVbsPath: petVbs });
+    assert.equal(removed.removed, true);
+    assert.equal(removed.petRemoved, true);
+    assert.equal(existsSync(watcherVbs), false);
+    assert.equal(existsSync(petVbs), false);
+  } finally {
+    rmSync(tmpStartup, { recursive: true, force: true });
   }
 });

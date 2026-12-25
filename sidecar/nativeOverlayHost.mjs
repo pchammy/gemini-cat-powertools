@@ -44,7 +44,7 @@ const PKG_VERSION = (() => {
   } catch (err) {
     logSwallowed('pkgVersion', err);
   }
-  return '1.0.0';
+  return '1.0.1';
 })();
 
 const DEFAULT_HUB_PATH_PATTERN = '^/(?:c/[a-zA-Z0-9_-]+|customizations|automations|powertools)(?:/|$)';
@@ -66,6 +66,8 @@ const WRITABLE_OVERLAY_STATE_KEYS = new Map([
   ['framing', 'string'],
   ['keyHudMode', 'string'],
   ['locked', 'boolean'],
+  ['focusMode', 'boolean'],
+  ['companionRankSeen', 'number'],
   ['autoSqueeze', 'boolean'],
   ['squeezed', 'boolean'],
   ['sceneOverride', 'string'],
@@ -198,10 +200,35 @@ export function normalizeSkinId(_skinId) {
   return 'grown-adult';
 }
 
+export const RIG_PART_FILES = [
+  'live2dRigCore.js',
+  'live2dRigDeform.js',
+  'live2dRigBackends.js',
+];
+
+export const OVERLAY_PART_FILES = [
+  'floatingOverlayOwnerQuotaUi.js',
+  'floatingOverlayTodoUi.js',
+  'floatingOverlayRoam.js',
+  'floatingOverlayHands.js',
+  'floatingOverlayProps.js',
+  'floatingOverlayMenuUi.js',
+];
+
 export function loadOverlayAssets(mediaDir) {
   const manifestSrc = readFileSync(join(mediaDir, 'catRigManifest.js'), 'utf8');
+  const rigPartSrcs = RIG_PART_FILES.map((file) => {
+    const p = join(mediaDir, file);
+    return existsSync(p) ? readFileSync(p, 'utf8') : '';
+  }).filter(Boolean);
   const live2dRigPath = join(mediaDir, 'live2dRig.js');
-  const live2dRigSrc = existsSync(live2dRigPath) ? readFileSync(live2dRigPath, 'utf8') : '';
+  const live2dRigMainSrc = existsSync(live2dRigPath) ? readFileSync(live2dRigPath, 'utf8') : '';
+  const live2dRigSrc = live2dRigMainSrc ? [...rigPartSrcs, live2dRigMainSrc].join('\n') : '';
+  const overlayParts = OVERLAY_PART_FILES.map((file) => {
+    const p = join(mediaDir, file);
+    return existsSync(p) ? readFileSync(p, 'utf8') : '';
+  });
+  const overlayPartsSrc = overlayParts.filter(Boolean).join('\n');
   const overlaySrc = readFileSync(join(mediaDir, 'floatingOverlay.js'), 'utf8');
   const menuSpecSrc = readFileSync(join(mediaDir, 'menuSpec.json'), 'utf8');
   const menuSpec = JSON.parse(menuSpecSrc);
@@ -221,6 +248,9 @@ export function loadOverlayAssets(mediaDir) {
     'grown-adult': { manifest, atlasDataUrl },
   };
   const hash = createHash('sha1').update(overlaySrc).update(manifestSrc).update(live2dRigSrc).update(menuSpecSrc);
+  for (const partSrc of overlayParts) {
+    if (partSrc) hash.update(partSrc);
+  }
 
   const loadOptionalPropUrl = (baseName) => {
     for (const [ext, mime] of [['.webp', 'image/webp'], ['.png', 'image/png']]) {
@@ -256,10 +286,10 @@ export function loadOverlayAssets(mediaDir) {
 
   const bundleHash = hash.digest('hex').slice(0, 12);
   return {
-    manifest, live2dRigSrc, overlaySrc, menuSpec, sharedRules, i18n, atlasDataUrl, skins, props, bundleHash,
+    manifest, live2dRigSrc, overlayPartsSrc, overlaySrc, menuSpec, sharedRules, i18n, atlasDataUrl, skins, props, bundleHash,
     atlasBytes: rawAtlas.length,
     live2dRigBytes: Buffer.byteLength(live2dRigSrc, 'utf8'),
-    overlayBytes: Buffer.byteLength(overlaySrc, 'utf8'),
+    overlayBytes: Buffer.byteLength(overlayPartsSrc, 'utf8') + Buffer.byteLength(overlaySrc, 'utf8'),
   };
 }
 
@@ -288,7 +318,7 @@ export function buildOverlayBootstrapSource(assets, bootPayload) {
     i18n: assets.i18n || null,
     bundleHash: assets.bundleHash,
   });
-  return `(()=>{const p=String(globalThis.location?.pathname||'/');const isRoot=p==='/'||p==='/index.html';if(!new RegExp(${JSON.stringify(hubPattern)}).test(p)&&!isRoot)return;globalThis.__GEMINI_CAT_BOOTSTRAP__=${bootstrapJson};\n${assets.live2dRigSrc ? `${assets.live2dRigSrc}\n` : ''}${assets.overlaySrc}\n})();`;
+  return `(()=>{const p=String(globalThis.location?.pathname||'/');const isRoot=p==='/'||p==='/index.html';if(!new RegExp(${JSON.stringify(hubPattern)}).test(p)&&!isRoot)return;globalThis.__GEMINI_CAT_BOOTSTRAP__=${bootstrapJson};\n${assets.live2dRigSrc ? `${assets.live2dRigSrc}\n` : ''}${assets.overlayPartsSrc ? `${assets.overlayPartsSrc}\n` : ''}${assets.overlaySrc}\n})();`;
 }
 
 function connectCdpSocket(wsUrl) {

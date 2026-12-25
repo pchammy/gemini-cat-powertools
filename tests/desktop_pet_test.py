@@ -517,9 +517,9 @@ class DesktopPetCoreTests(unittest.TestCase):
             sim.step(0.02)
 
         f = sim.step(0.016)
-        self.assertEqual(f["recent_typed_text"], "HELLO 3/")
+        self.assertEqual(f["recent_typed_text"], "")
 
-        # Cap at 18 chars & trigger streak cheer at 16+ rapid presses
+        # Privacy: even after 20+ presses, plaintext characters are never retained while streak still works.
         for i in range(20):
             code = f"Key{chr(ord('A') + (i % 26))}"
             sim.apply_extended_pressed_codes({code})
@@ -528,9 +528,19 @@ class DesktopPetCoreTests(unittest.TestCase):
             sim.step(0.02)
 
         f_cap = sim.step(0.016)
-        self.assertEqual(len(f_cap["recent_typed_text"]), 18)
+        self.assertEqual(f_cap["recent_typed_text"], "")
         self.assertIn("喵", f_cap["whisper_text"])
         self.assertGreaterEqual(sim.get_keys_per_5s(), 16)
+
+        # Foreground allowlist blocks non-IDE processes and checks electron window title.
+        from pet_core import is_allowed_key_poll_foreground
+        self.assertTrue(is_allowed_key_poll_foreground(1, "Workspace", 100, own_pid=999, proc_name="Antigravity.exe"))
+        self.assertTrue(is_allowed_key_poll_foreground(1, "main.py", 101, own_pid=999, proc_name="Code"))
+        self.assertTrue(is_allowed_key_poll_foreground(1, "Antigravity - Editor", 102, own_pid=999, proc_name="electron"))
+        self.assertFalse(is_allowed_key_poll_foreground(1, "Slack", 103, own_pid=999, proc_name="electron"))
+        self.assertFalse(is_allowed_key_poll_foreground(1, "1Password - Antigravity", 104, own_pid=999, proc_name="chrome"))
+        self.assertFalse(is_allowed_key_poll_foreground(1, "Notepad", 105, own_pid=999, proc_name="notepad"))
+        self.assertTrue(is_allowed_key_poll_foreground(0, "", 999, own_pid=999, proc_name=""))
 
     def test_v31_cursor_chase_and_dizzy_swirl(self) -> None:
         manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
@@ -1522,6 +1532,124 @@ class DesktopPetCoreTests(unittest.TestCase):
         self.assertTrue(any("已开启 · 本地学习（3 条）" in t for t in sub_texts), f"Unexpected sub_texts: {sub_texts}")
         self.assertTrue(any(".md" in t for t in sub_texts))
         _ = app
+
+    def test_v11_focus_steal_fullscreen_multiscreen_polling_focus_mode_and_companion_ranks(self) -> None:
+        from unittest.mock import patch
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QApplication
+        import gemini_cat_pet
+        import pet_menu
+        import pet_overlays_hud
+        import pet_platform
+        from pet_core import (
+            COMPANION_RANKS,
+            clamp_position_screens,
+            compute_desktop_target_fps,
+            compute_input_poll_interval_ms,
+            is_fullscreen_app_active,
+            resolve_companion_rank,
+        )
+
+        # 1) Non-focus-stealing window flags & attributes on GeminiCatPetWindow
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = PetConfigStore(Path(tmp) / "pet-state.json")
+            win = gemini_cat_pet.GeminiCatPetWindow(
+                config_store=cfg,
+                task_events_path=Path(tmp) / "task-events.json",
+                enable_global_hooks=False,
+                skip_entrance=True,
+            )
+            try:
+                self.assertTrue(bool(win.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus))
+                self.assertTrue(win.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating))
+                self.assertTrue(win.auto_hide_fullscreen)
+                self.assertFalse(win.focus_mode)
+
+                win.set_focus_mode(True)
+                self.assertTrue(win.focus_mode)
+                self.assertTrue(cfg.state["focus_mode"])
+                win.set_auto_hide_fullscreen(False)
+                self.assertFalse(win.auto_hide_fullscreen)
+                self.assertFalse(cfg.state["auto_hide_fullscreen"])
+
+                # Context menu exposes focusMode & autoHideFullscreen
+                menu = win._build_context_menu()
+                root_texts = [a.text() for a in menu.actions()]
+                self.assertTrue(any("专注模式" in t or "Focus Mode" in t for t in root_texts), root_texts)
+            finally:
+                win.close()
+
+        # 2) Fullscreen detection (QUNS states + borderless monitor coverage + ignoring shell/own window)
+        with patch.object(pet_platform, "query_user_notification_state", return_value=3):
+            self.assertTrue(is_fullscreen_app_active(999, (0, 0, 1920, 1080), own_hwnd=111, own_pid=10, fg_pid=20))
+        with patch.object(pet_platform, "query_user_notification_state", return_value=5):
+            # Own window or own PID is never treated as fullscreen
+            self.assertFalse(is_fullscreen_app_active(111, (0, 0, 1920, 1080), own_hwnd=111, own_pid=10, fg_pid=20))
+            self.assertFalse(is_fullscreen_app_active(999, (0, 0, 1920, 1080), own_hwnd=111, own_pid=10, fg_pid=10))
+            # Borderless app covering entire monitor -> True
+            with (
+                patch.object(pet_platform, "get_window_class_name", return_value="UnrealWindow"),
+                patch.object(pet_platform, "get_monitor_rect_for_window", return_value=(0, 0, 1920, 1080)),
+            ):
+                self.assertTrue(is_fullscreen_app_active(999, (0, 0, 1920, 1080), own_hwnd=111, own_pid=10, fg_pid=20))
+            # Desktop shell windows (Progman / WorkerW) covering full monitor -> False
+            with (
+                patch.object(pet_platform, "get_window_class_name", return_value="WorkerW"),
+                patch.object(pet_platform, "get_monitor_rect_for_window", return_value=(0, 0, 1920, 1080)),
+            ):
+                self.assertFalse(is_fullscreen_app_active(999, (0, 0, 1920, 1080), own_hwnd=111, own_pid=10, fg_pid=20))
+
+        # 3) Multi-monitor drag clamping preserves secondary monitor coordinates
+        screens = [(-1920, 0, 1920, 1040), (0, 0, 1920, 1040)]
+        self.assertEqual(clamp_position_screens(-1400, 300, 220, 260, screens), (-1400, 300))
+        self.assertEqual(clamp_position_screens(-2500, 300, 220, 260, screens), (-1920, 300))
+        self.assertEqual(clamp_position_screens(2500, 300, 220, 260, screens), (1700, 300))
+
+        # 4) Low-power adaptive input polling & Focus Mode FPS + whisper suppression
+        manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
+        sim = RigSimulation(manifest)
+        sim.skip_entrance()
+        sim.t = 20.0
+        sim.last_activity_at = 0.0
+        sim.last_typing_at = -10.0
+
+        self.assertEqual(compute_input_poll_interval_ms(sim, visible=False, hidden_by_fullscreen=True), 300)
+        self.assertEqual(compute_input_poll_interval_ms(sim, visible=True, focus_mode=True), 120)
+        self.assertEqual(compute_input_poll_interval_ms(sim, visible=True, dragging=True), 20)
+        self.assertEqual(compute_input_poll_interval_ms(sim, visible=True, focus_mode=False), 60)
+
+        self.assertLessEqual(compute_desktop_target_fps(sim, visible=True, focus_mode=True), 8)
+        self.assertEqual(compute_desktop_target_fps(sim, visible=True, focus_mode=True, dragging=True), 60)
+
+        sim.set_focus_mode(True)
+        sim.set_whisper("Ambient whisper should be suppressed", 3.0)
+        self.assertEqual(sim.whisper_text, "")
+        sim.set_whisper("Forced confirmation toast", 3.0, force=True)
+        self.assertEqual(sim.whisper_text, "Forced confirmation toast")
+
+        # 5) Zero-penalty positive companion ranks & TypingStatsPopup rendering
+        self.assertEqual(len(COMPANION_RANKS), 5)
+        r1 = resolve_companion_rank(0, 0)
+        self.assertEqual(r1["rank"], 1)
+        self.assertEqual(r1["progress"], 0.0)
+        r2 = resolve_companion_rank(100_000, 1250)  # 100k + 1250*40 = 150k -> Lv.2
+        self.assertEqual(r2["rank"], 2)
+        r5 = resolve_companion_rank(9_000_000, 5000)
+        self.assertEqual(r5["rank"], 5)
+        self.assertTrue(r5["is_max"])
+        self.assertEqual(r5["progress"], 1.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tracker = TypingStatsTracker(Path(tmp) / "typing.json")
+            popup = pet_overlays_hud.TypingStatsPopup(tracker, language="zh")
+            try:
+                popup.refresh_stats("zh", lifetime_tokens=700_000)
+                self.assertIn("Lv.3", popup._summary_lbl.text())
+                self.assertIn("零衰减", popup._summary_lbl.text())
+            finally:
+                popup.close()
+        _ = (app, pet_menu)
 
 
 if __name__ == "__main__":
