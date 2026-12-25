@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to publish (e.g. v1.0.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = String(process.env.RELEASE_TAG || "").trim();
+            const ver = tag.replace(/^v/i, "");
+            const repo = String(process.env.GITHUB_REPO || "").trim();
+            const raw = fs.existsSync("CHANGELOG.md") ? fs.readFileSync("CHANGELOG.md", "utf8") : "";
+            const lines = raw.split(/\r?\n/);
+            const startIdx = lines.findIndex((l) => l.startsWith(`## [${ver}]`));
+            let body = "";
+            if (startIdx >= 0) {
+              const collected = [];
+              for (let i = startIdx + 1; i < lines.length; i += 1) {
+                if (lines[i].startsWith("## [")) break;
+                collected.push(lines[i]);
+              }
+              body = collected.join("\n").trim();
+            }
+            if (body) {
+              body = `Release **${tag}** of **Gemini Cat PowerTools**.\n\n${body}\n\nSee [CHANGELOG.md](https://github.com/${repo}/blob/${tag}/CHANGELOG.md) for full details.\n`;
+              fs.writeFileSync("/tmp/release-notes.md", body, "utf8");
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_notes=true\n");
+            } else {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_notes=false\n");
+            }
+          '
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
+        run: |
+          TITLE="Gemini Cat PowerTools ${RELEASE_TAG}"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            if [ "${HAS_NOTES}" = "true" ]; then
+              gh release edit "${RELEASE_TAG}" --title "${TITLE}" --notes-file /tmp/release-notes.md --latest
+            else
+              gh release edit "${RELEASE_TAG}" --title "${TITLE}" --latest
+            fi
+          else
+            if [ "${HAS_NOTES}" = "true" ]; then
+              gh release create "${RELEASE_TAG}" --title "${TITLE}" --notes-file /tmp/release-notes.md --latest
+            else
+              gh release create "${RELEASE_TAG}" --title "${TITLE}" --generate-notes --latest
+            fi
+          fi
