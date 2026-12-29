@@ -2,27 +2,34 @@
   "version": 2,
   "root": [
     {
+      "type": "folder", "id": "wardrobe", "zh": "形象衣橱", "en": "Wardrobe",
+      "items": [
+        { "type": "dynamic", "id": "wardrobeGallery", "zh": "点击立绘切换形象", "en": "Click a portrait to switch outfit" }
+      ]
+    },
+    {
       "type": "folder", "id": "scalePreset", "zh": "大小", "en": "Size",
       "items": [
         {
           "type": "group", "id": "scalePreset",
           "options": [
             { "id": "mini", "zh": "迷你尺寸 (75%)", "en": "Mini Size (75%)" },
-            { "id": "standard", "zh": "标准紧凑 (90%)", "en": "Compact Size (90%)" },
-            { "id": "large", "zh": "宽敞大号 (110% · 默认)", "en": "Large Default (110%)" }
+            { "id": "standard", "zh": "标准紧凑 (90% · 默认)", "en": "Compact Size (90% · Default)" },
+            { "id": "large", "zh": "宽敞大号 (110%)", "en": "Large Size (110%)" }
           ]
         }
       ]
     },
-    { "id": "lock", "zh": "锁定位置（鼠标穿透）", "en": "Lock (click-through)", "key": "Ctrl+Shift+T" },
-    { "id": "focusMode", "zh": "专注模式（勿扰）", "en": "Focus Mode (DND)", "key": "Ctrl+Shift+D" },
+    { "id": "lock", "zh": "锁定位置（鼠标穿透）", "en": "Lock (click-through)", "key": "Ctrl+Alt+Shift+T" },
+    { "id": "focusMode", "zh": "专注模式（勿扰）", "en": "Focus Mode (DND)", "key": "Ctrl+Alt+Shift+D" },
     { "id": "visible", "zh": "显示桌宠", "en": "Show pet", "only": "desktop" },
     { "id": "toggleCapsule", "zh": "切换胶囊模式", "en": "Toggle capsule", "only": "overlay" },
+    { "id": "roadmap", "zh": "项目功能清单{count}", "en": "Project Roadmap{count}" },
     { "type": "sep" },
     {
       "type": "folder", "id": "advanced", "zh": "高级设置", "en": "Advanced",
       "items": [
-        { "id": "taskBubble", "zh": "任务气泡", "en": "Task bubble", "key": "Ctrl+Shift+B" },
+        { "id": "taskBubble", "zh": "任务气泡", "en": "Task bubble", "key": "Ctrl+Alt+Shift+B" },
         { "id": "stats", "zh": "打字统计", "en": "Typing stats" },
         { "type": "sep" },
         {
@@ -54,7 +61,7 @@
             { "id": "heatmap", "zh": "按键热力图 (HUD 面板)", "en": "Key Heatmap (HUD Panel)" },
             { "id": "mouseTrack", "zh": "鼠标跟随", "en": "Mouse tracking" },
             { "type": "sep" },
-            { "id": "squeeze", "zh": "挤到底边", "en": "Squeeze to edge", "key": "Ctrl+Shift+S" },
+            { "id": "squeeze", "zh": "挤到底边", "en": "Squeeze to edge", "key": "Ctrl+Alt+Shift+S" },
             { "id": "autoSqueeze", "zh": "窄窗口自动挤边", "en": "Auto squeeze" }
           ]
         },
@@ -66,11 +73,13 @@
             { "id": "tailPet", "zh": "摸尾巴", "en": "Tail pet" },
             { "id": "cuteFists", "zh": "双拳卖萌", "en": "Cute fists" },
             { "id": "randomIdle", "zh": "随机待机动作", "en": "Random idle" },
+            { "id": "roamIdle", "zh": "离座去别处逛逛", "en": "Stroll away from desk" },
+            { "id": "autoIdleRoam", "zh": "空闲时自动离座散步", "en": "Auto stroll when idle" },
             { "type": "sep", "only": "overlay" },
             { "id": "roamWord", "zh": "去输入框玩", "en": "Visit composer", "only": "overlay" },
             { "id": "autoRoam", "zh": "空闲时去输入框", "en": "Visit when idle", "only": "overlay" },
             { "type": "sep" },
-            { "id": "goodnight", "zh": "晚安", "en": "Goodnight", "key": "Ctrl+Shift+G" }
+            { "id": "goodnight", "zh": "晚安", "en": "Goodnight", "key": "Ctrl+Alt+Shift+G" }
           ]
         },
         {
@@ -126,8 +135,33 @@
           ]
         },
         { "type": "sep" },
+        {
+          "type": "folder", "id": "audio", "zh": "声音与动效", "en": "Audio & Motion",
+          "items": [
+            { "id": "sfxMute", "zh": "静音所有音效", "en": "Mute all sound" },
+            { "type": "sep" },
+            { "type": "label", "zh": "音效音量", "en": "SFX volume" },
+            {
+              "type": "group", "id": "sfxVolume",
+              "options": [
+                { "id": "v25", "zh": "25%", "en": "25%" },
+                { "id": "v50", "zh": "50%", "en": "50%" },
+                { "id": "v75", "zh": "75%", "en": "75%" },
+                { "id": "v100", "zh": "100%", "en": "100%" }
+              ]
+            },
+            { "type": "sep" },
+            { "id": "sfxTyping", "zh": "轻柔打字声", "en": "Typing sounds" },
+            { "id": "sfxPurr", "zh": "抚摸呼噜声", "en": "Headpat purr" },
+            { "id": "sfxChime", "zh": "提示音", "en": "Notification chime" },
+            { "type": "sep" },
+            { "id": "reducedMotion", "zh": "减少动态效果", "en": "Reduce motion" }
+          ]
+        },
+        { "id": "onboarding", "zh": "快速引导", "en": "Quick guide" },
         { "id": "followAntigravity", "zh": "仅在 Antigravity 前台显示", "en": "Only with Antigravity", "only": "desktop" },
         { "id": "autoHideFullscreen", "zh": "全屏应用自动避让", "en": "Auto-hide on fullscreen", "only": "desktop" },
+        { "id": "debugInspector", "zh": "动作调试台 (本机)", "en": "Action Debug Inspector", "ownerOnly": true },
         { "id": "reset", "zh": "重置位置", "en": "Reset position" }
       ]
     },
@@ -146,5 +180,12 @@
     },
     { "id": "privacy", "zh": "关于与隐私说明", "en": "About & Privacy" },
     { "id": "quit", "zh": "退出", "en": "Quit", "only": "desktop" }
+  ],
+  "prismSections": [
+    { "id": "scene", "zh": "SCENE", "en": "SCENE" },
+    { "id": "hud", "zh": "HUD", "en": "HUD" },
+    { "id": "actions", "zh": "动作与换装", "en": "Actions & Outfits" },
+    { "id": "keyboard", "zh": "键盘与统计", "en": "Keyboard & Stats" },
+    { "id": "settings", "zh": "设置与高级", "en": "Settings & Advanced" }
   ]
 }

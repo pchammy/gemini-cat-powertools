@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,8 +12,6 @@ from PyQt6.QtGui import (
     QColor,
     QConicalGradient,
     QFont,
-    QIcon,
-    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -22,43 +19,25 @@ from PyQt6.QtGui import (
     QPixmap,
     QPolygonF,
     QRadialGradient,
-    QTransform,
-)
-from PyQt6.QtWidgets import (
-    QCheckBox,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMessageBox,
-    QPushButton,
-    QSpinBox,
-    QVBoxLayout,
-    QWidget,
 )
 
 from pet_core import (
     CENTER_HIGHLIGHT_CODES,
-    DESK_KEY_BY_CODE,
+    DESK_KEYS_104,
     EXTENDED_KEYS,
-    I18N_BUNDLE,
-    KEY_ROWS,
-    SHARED_RULES,
-    compute_event_total_tokens,
     compute_mouse_arm_transform,
-    format_combo_label,
     format_compact_tokens,
-    format_duration_ms,
     format_usd,
+    hit_test_desk_key,
     is_hybrid_v6_manifest,
-    pick_cost_mood,
-    resolve_language,
+    resolve_desk_keys,
 )
 
 DEFAULT_DESK_KB_QUAD: tuple[tuple[float, float], ...] = (
-    (292.0, 796.0),
-    (732.0, 796.0),
-    (758.0, 894.0),
-    (266.0, 894.0),
+    (318.0, 780.0),
+    (654.0, 780.0),
+    (667.0, 864.0),
+    (305.0, 864.0),
 )
 _DESK_KEY_BY_LABEL: dict[str, dict[str, Any]] = {}
 for _k in EXTENDED_KEYS:
@@ -83,6 +62,7 @@ LS_COZY_BORDER = QColor(255, 255, 255, 206)
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _OPTIONAL_PROP_CACHE: dict[str, QPixmap | None] = {}
+_MOUSE_MIP_CACHE: dict[tuple[int, int], QPixmap] = {}
 _FINGER_MAX_LEN = (34.0, 40.0, 42.0, 40.0, 35.0)
 _FINGER_BASE_R = (5.1, 4.5, 4.6, 4.3, 3.9)
 _FINGER_TIP_R = (4.1, 3.7, 3.8, 3.5, 3.2)
@@ -153,6 +133,38 @@ def _load_optional_prop_pixmap(stem: str) -> QPixmap | None:
     return None
 
 
+def _draw_fx_sprite(
+    painter: QPainter,
+    stem: str,
+    cx: float,
+    cy: float,
+    size: float,
+    *,
+    rot_deg: float = 0.0,
+    alpha: float = 1.0,
+    flip_x: bool = False,
+) -> bool:
+    """Draw a generated raster FX sprite (fx-pounce-paw, fx-heart, fx-sparkle) centered at (cx, cy)."""
+    if size < 1.0 or alpha <= 0.02:
+        return False
+    pix = _load_optional_prop_pixmap(stem)
+    if pix is None or pix.isNull():
+        return False
+    aspect = float(pix.height()) / max(1.0, float(pix.width()))
+    w = size
+    h = size * aspect
+    painter.save()
+    painter.setOpacity(painter.opacity() * max(0.0, min(1.0, alpha)))
+    painter.translate(cx, cy)
+    if abs(rot_deg) > 0.05:
+        painter.rotate(rot_deg)
+    if flip_x:
+        painter.scale(-1.0, 1.0)
+    painter.drawPixmap(QRectF(-w * 0.5, -h * 0.5, w, h), pix, QRectF(0, 0, pix.width(), pix.height()))
+    painter.restore()
+    return True
+
+
 def _bilerp_quad(quad: tuple[tuple[float, float], ...], u: float, v: float) -> tuple[float, float]:
     tl, tr, br, bl = quad
     top_x = tl[0] + (tr[0] - tl[0]) * u
@@ -183,8 +195,10 @@ def draw_crystal_star(
     palette_idx: int,
     alpha: float,
 ) -> None:
-    """Draw a crisp faceted 4-point crystal star."""
+    """Draw generated fx-sparkle sprite (zero crude polygon when asset exists), with crisp fallback."""
     if r < 1.2 or alpha <= 0.02:
+        return
+    if _draw_fx_sprite(painter, "fx-sparkle", cx, cy, r * 2.55, rot_deg=math.degrees(rot_rad), alpha=alpha):
         return
     inner_r = r * 0.28
     cos_r = math.cos(rot_rad)
@@ -313,6 +327,7 @@ class _StageProj:
     neck_anchor: tuple[float, float]
     head_pv: tuple[float, float]
     desk_kb_quad: tuple[tuple[float, float], ...]
+    desk_keys: tuple[dict[str, Any], ...] = DESK_KEYS_104
     squash_anchor_y: float = 756.0
     stage_top: float = 0.0
     depths: dict[str, float] = field(default_factory=dict)
@@ -353,6 +368,7 @@ class _StageProj:
             neck_anchor=_pt_tuple(geom.get("neckAnchor"), (512.0, 418.0)),
             head_pv=_pt_tuple(pivots.get("head_base"), (512.0, 408.0)),
             desk_kb_quad=_poly_tuples(geom.get("deskKbQuad"), DEFAULT_DESK_KB_QUAD),
+            desk_keys=resolve_desk_keys(manifest),
             squash_anchor_y=float(geom.get("squashAnchorY", geom.get("deskCutY", 756.0))),
             stage_top=float(stage_rect.top()),
             depths={str(k): float(v) for k, v in (manifest.get("layerDepths") or {}).items()},
@@ -539,11 +555,30 @@ class _StageProj:
         painter.restore()
 
 
+def _is_dark_theme(frame: dict[str, Any] | None = None) -> bool:
+    f = frame or {}
+    if "dark_theme" in f:
+        return bool(f.get("dark_theme"))
+    theme = str(f.get("theme") or "").strip().lower()
+    if theme in ("dark", "night"):
+        return True
+    if theme == "light":
+        return False
+    return False
+
+
 def _draw_clean_empty_keyboard(
     painter: QPainter,
     proj: _StageProj,
 ) -> None:
-    """Draw desk & keyboard clipped cleanly without seated fingertip stubs."""
+    """Draw grounded desk tabletop (theme-aware dark variant), mouse, and keyboard without seated fingertip stubs."""
+    desk_pix = _load_optional_prop_pixmap("prop-desk-table-dark") if _is_dark_theme(proj.frame) else None
+    if desk_pix is None or desk_pix.isNull():
+        desk_pix = _load_optional_prop_pixmap("prop-desk-table")
+    if desk_pix is not None and not desk_pix.isNull():
+        p0 = proj.pt(42.0, 718.0)
+        painter.drawPixmap(QRectF(p0.x(), p0.y(), 940.0 * proj.px_scale_x, 255.0 * proj.px_scale_y), desk_pix, QRectF(desk_pix.rect()))
+    _draw_desk_mouse_prop(painter, proj, 0.0)
     fallback_clip = (
         (14.0, 754.0),
         (1010.0, 754.0),
@@ -571,13 +606,19 @@ def _draw_empty_gaming_chair(
         t_poly = _poly_tuples(empty_cfg.get("trimPoly"), ((345.0, 706.0), (679.0, 706.0), (692.0, 726.0), (332.0, 726.0)))
         a_poly = _poly_tuples(empty_cfg.get("armrestPoly"), ((355.0, 736.0), (669.0, 736.0), (669.0, 748.0), (355.0, 748.0)))
 
-        grad = QLinearGradient(proj.pt(540.0 + cx_off, 460.0 + cy_off), proj.pt(820.0 + cx_off, 760.0 + cy_off))
-        grad.setColorAt(0.0, QColor(54, 59, 100))
-        grad.setColorAt(1.0, QColor(29, 34, 65))
+        grad = QLinearGradient(proj.pt(540.0 + cx_off, 410.0 + cy_off), proj.pt(540.0 + cx_off, 735.0 + cy_off))
+        grad.setColorAt(0.0, QColor(42, 47, 82))
+        grad.setColorAt(0.45, QColor(33, 37, 68))
+        grad.setColorAt(1.0, QColor(24, 27, 54))
         painter.setBrush(grad)
         painter.setPen(QPen(QColor(28, 24, 54), max(1.1, 2.0 * sc)))
         for pts in (b_poly, s_poly):
             painter.drawPath(proj.poly_path(pts, cx_off, cy_off))
+        # Subtle stitched diamond-cushion seam lines matching chair wings
+        seam_pen = QPen(QColor(139, 149, 204, 42), max(0.7, 1.0 * sc))
+        painter.setPen(seam_pen)
+        for sx in (420.0, 500.0, 580.0):
+            painter.drawLine(proj.pt(sx + cx_off, 424.0 + cy_off), proj.pt(sx + cx_off, 650.0 + cy_off))
 
         painter.setBrush(QColor(221, 214, 254))
         painter.setPen(QPen(QColor(46, 48, 96, 150), max(0.7, 1.1 * sc)))
@@ -815,9 +856,26 @@ def _draw_desk_mouse_prop(painter: QPainter, proj: _StageProj, kb_drop: float) -
     mtilt = float(proj.frame.get("mouse_tilt_deg", 0.0)) if track_on else 0.0
     mclick = max(0.0, min(1.0, float(proj.frame.get("mouse_click_flash", 0.0)))) if track_on else 0.0
 
-    # Synced swept mouse-pad glow & click star sparks (center matches pivoted pose_left_tap mouse)
-    _rot_m, _dy_m, glow_bx, glow_by_base = compute_mouse_arm_transform(msw_x, msw_y, mclick)
-    glow_by = glow_by_base + kb_drop
+    # Check whether active pose_left_tap actually contains an enabled painted white mouse
+    mf = getattr(proj.sim, "manifest", None) or {}
+    mat_prof = mf.get("materialProfile") or {}
+    pose_meta = (mf.get("layers") or {}).get("pose_left_tap") or {}
+    pose_orig = pose_meta.get("orig") or (0, 0, 0, 0)
+    pose_covers_mouse = (
+        mat_prof.get("paintedMouse") is not False
+        and isinstance(pose_orig, (list, tuple))
+        and len(pose_orig) >= 4
+        and (float(pose_orig[0]) + float(pose_orig[2])) >= 800.0
+    )
+    mx0, my0 = _pt_tuple(proj.geom.get("deskMouse"), (788.0, 804.0))
+    if grab_mix >= 0.5 and pose_covers_mouse:
+        _rot_m, _dy_m, glow_bx, glow_by_base = compute_mouse_arm_transform(msw_x, msw_y, mclick)
+        glow_by = glow_by_base + kb_drop
+    else:
+        # Center standalone mouse in viewer-left-biased right mat zone (clear of compact74 keyboard x<=686 & gold bevel x=900)
+        stand_mx0 = min(mx0, 788.0)
+        glow_bx = max(752.0, min(824.0, stand_mx0 + msw_x))
+        glow_by = max(770.0, min(842.0, my0 + msw_y + kb_drop + mclick * 3.0))
     if grab_mix > 0.02 or mclick > 0.02:
         gpx, gpy = proj.to_px_x(glow_bx), proj.to_px_y(glow_by)
         painter.save()
@@ -841,23 +899,45 @@ def _draw_desk_mouse_prop(painter: QPainter, proj: _StageProj, kb_drop: float) -
     pix = _load_optional_prop_pixmap("prop-desk-mouse")
     if pix is None or pix.isNull():
         return
-    # Hand off cleanly to pose_left_tap's painted white mouse when grabbing so there is zero double-mouse ghosting
-    m_alpha = max(0.0, 1.0 - grab_mix)
-    if m_alpha <= 0.02:
+    # Only suppress standalone mouse prop when the active pose_left_tap sprite actually covers the mouse region
+    if grab_mix >= 0.5 and pose_covers_mouse:
         return
-    mx0, my0 = _pt_tuple(proj.geom.get("deskMouse"), (796.0, 814.0))
-    cx = proj.to_px_x(mx0 + msw_x * 0.93)
-    cy = proj.to_px_y(my0 + msw_y * 0.93 + kb_drop + mclick * 3.0)
+    cx = proj.to_px_x(glow_bx)
+    cy = proj.to_px_y(glow_by)
     w = 56.0 * sc
     h = w * (pix.height() / max(1.0, float(pix.width()))) * 0.92
+    # Step-down mipmap so shrinking 195x288 prop-desk-mouse.webp to ~16-28px keeps crisp outlines & scroll wheel
+    dpr = 1.0
+    try:
+        dev = painter.device()
+        if dev is not None and hasattr(dev, "devicePixelRatioF"):
+            dpr = max(1.0, float(dev.devicePixelRatioF()))
+    except Exception:
+        dpr = 1.0
+    target_px_w = max(12.0, w * dpr)
+    draw_pix = pix
+    if float(pix.width()) > target_px_w * 2.0:
+        mip_w = pix.width()
+        while mip_w > target_px_w * 2.0 and mip_w > 16:
+            mip_w = max(16, mip_w // 2)
+        mip_key = (int(pix.cacheKey()), mip_w)
+        cached_mip = _MOUSE_MIP_CACHE.get(mip_key)
+        if cached_mip is None or cached_mip.isNull():
+            img = pix.toImage()
+            while img.width() > target_px_w * 2.0 and img.width() > 16:
+                nw = max(16, img.width() // 2)
+                nh = max(16, round(img.height() * (nw / float(img.width()))))
+                img = img.scaled(nw, nh, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            cached_mip = QPixmap.fromImage(img)
+            _MOUSE_MIP_CACHE[mip_key] = cached_mip
+        draw_pix = cached_mip
     painter.save()
-    painter.setOpacity(painter.opacity() * m_alpha)
     painter.translate(cx, cy)
     painter.rotate(2.2 + mtilt * 0.85)
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor(49, 46, 129, 50))
     painter.drawEllipse(QPointF(2.0 * sc, 4.0 * sc), w * 0.44, h * 0.42)
-    painter.drawPixmap(QRectF(-w * 0.5, -h * 0.5, w, h), pix, QRectF(0, 0, pix.width(), pix.height()))
+    painter.drawPixmap(QRectF(-w * 0.5, -h * 0.5, w, h), draw_pix, QRectF(0, 0, draw_pix.width(), draw_pix.height()))
     painter.restore()
 
 
@@ -967,8 +1047,18 @@ def _draw_night_sleep_cap(painter: QPainter, proj: _StageProj, t: float) -> None
 
 
 def _catch_star_stage_pos(ia_p: float) -> tuple[float, float]:
+    """Trajectory of a stray star dropping from top sky into pose_catch_star.webp palm midpoint (502.5, 163.2)."""
     p = max(0.0, min(1.0, float(ia_p)))
-    return (344.0 + math.cos(p * math.pi * 1.35) * 64.0, 232.0 - math.sin(p * math.pi) * 56.0)
+    if p <= 0.56:
+        u = p / 0.56
+        ease = 1.0 - (1.0 - u) * (1.0 - u)
+        arc_x = 728.0 + (502.5 - 728.0) * ease - math.sin(u * math.pi) * 44.0
+        arc_y = 28.0 + (163.2 - 28.0) * (u * u * 0.72 + u * 0.28) - math.sin(u * math.pi) * 18.0
+        return (arc_x, arc_y)
+    # Caught! Gentle happy hover centered between her raised open palms
+    u = (p - 0.56) / 0.44
+    bounce = math.sin(u * math.pi) * 16.0
+    return (502.5 + math.sin(u * math.pi * 2.0) * 6.0, 163.2 - bounce)
 
 
 def _draw_comfort_milk_tea(
@@ -1057,31 +1147,213 @@ def _draw_comfort_milk_tea(
 
 
 def _draw_catch_star_prop(painter: QPainter, proj: _StageProj, t: float) -> None:
-    """Wandering sparkling crystal star orbiting around upper-left stage matching left arm catch arc."""
+    """Stray glowing star jumping/falling from top of stage with sparkle trail, tracked and caught."""
     p = max(0.0, min(1.0, float(proj.frame.get("idle_action_progress", 0.5))))
     env = math.sin(p * math.pi)
     if env <= 0.02:
         return
+    fade = min(1.0, p / 0.08) * min(1.0, (1.0 - p) / 0.14)
     arc_x, arc_y = _catch_star_stage_pos(p)
-    catch_pulse = math.sin(((p - 0.42) / 0.30) * math.pi) if 0.42 < p < 0.72 else 0.0
+    caught = p >= 0.54
+    catch_pulse = math.sin(((p - 0.52) / 0.28) * math.pi) if 0.52 < p < 0.80 else 0.0
     cx, cy = proj.to_px_x(arc_x), proj.to_px_y(arc_y)
     sc = proj.sc
 
     painter.save()
-    rad = (24.0 + catch_pulse * 14.0) * sc
+    rad = (28.0 + catch_pulse * 22.0) * sc
     rg = QRadialGradient(QPointF(cx, cy), rad)
-    rg.setColorAt(0.0, QColor(253, 224, 71, round(155 * env)))
-    rg.setColorAt(0.55, QColor(192, 132, 252, round(70 * env)))
+    rg.setColorAt(0.0, QColor(253, 224, 71, round(185 * fade)))
+    rg.setColorAt(0.50, QColor(192, 132, 252, round(92 * fade)))
     rg.setColorAt(1.0, QColor(56, 189, 248, 0))
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(rg)
     painter.drawEllipse(QPointF(cx, cy), rad, rad)
 
-    for trail_i in range(1, 4):
-        tx_s, ty_s = _catch_star_stage_pos(max(0.0, p - trail_i * 0.045))
-        draw_crystal_star(painter, proj.to_px_x(tx_s), proj.to_px_y(ty_s), (9.0 - trail_i * 1.7) * sc, t * 2.4 + trail_i, trail_i % 3, env * (0.72 - trail_i * 0.16))
+    # Sparkle trail behind the descending star
+    trail_steps = 5 if not caught else 3
+    for trail_i in range(1, trail_steps + 1):
+        tp = max(0.0, p - trail_i * 0.042)
+        tx_s, ty_s = _catch_star_stage_pos(tp)
+        draw_crystal_star(
+            painter,
+            proj.to_px_x(tx_s),
+            proj.to_px_y(ty_s),
+            max(3.0, (10.5 - trail_i * 1.6)) * sc,
+            t * 2.8 + trail_i * 0.7,
+            trail_i % 3,
+            fade * max(0.0, 0.85 - trail_i * 0.16),
+        )
 
-    draw_crystal_star(painter, cx, cy, (14.0 + catch_pulse * 5.0) * sc, t * 3.5, 2, env * 0.98)
+    # Catch burst ring when she grabs it
+    if catch_pulse > 0.05:
+        bp = max(0.0, min(1.0, (p - 0.52) / 0.28))
+        b_rad = (18.0 + bp * 42.0) * sc
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(253, 224, 71, round(220 * catch_pulse)), max(1.2, 2.4 * sc)))
+        painter.drawEllipse(QPointF(cx, cy), b_rad, b_rad)
+        for bi in range(6):
+            ang = bi * (math.pi / 3.0) + bp * 0.6
+            bx_p = cx + math.cos(ang) * (b_rad * 0.92)
+            by_p = cy + math.sin(ang) * (b_rad * 0.92)
+            draw_crystal_star(painter, bx_p, by_p, (7.0 + catch_pulse * 4.0) * sc, t * 4.0 + bi, bi % 3, catch_pulse * 0.95)
+
+    stray_pix = _load_optional_prop_pixmap("prop-stray-star")
+    if stray_pix is not None and not stray_pix.isNull():
+        w = (54.0 + catch_pulse * 12.0) * sc
+        h = w * (stray_pix.height() / max(1.0, float(stray_pix.width())))
+        painter.save()
+        painter.setOpacity(painter.opacity() * fade)
+        painter.translate(cx, cy)
+        painter.rotate(math.sin(t * 3.8) * 14.0 + (0.0 if caught else -18.0 * (1.0 - p / 0.56)))
+        painter.drawPixmap(QRectF(-w * 0.5, -h * 0.5, w, h), stray_pix, QRectF(stray_pix.rect()))
+        painter.restore()
+    else:
+        draw_crystal_star(painter, cx, cy, (18.0 + catch_pulse * 6.0) * sc, t * 3.5, 2, fade * 0.98)
+    painter.restore()
+
+
+def paint_idle_action_fx_over_pose(
+    painter: QPainter,
+    stage_rect: QRectF,
+    frame: dict[str, Any],
+    *,
+    sim: Any,
+    manifest: dict[str, Any],
+    layer_pixmaps: dict[str, tuple[QPixmap, tuple[int, int, int, int]]],
+    scale_factor: float,
+    compact_perch: bool = False,
+) -> None:
+    """Render floating wink~~~ particles and pose-overlaid action props/FX that must stay visible in hybrid-v6."""
+    particles = frame.get("transition_particles") or []
+    wink_particles = [tp for tp in particles if isinstance(tp, dict) and tp.get("kind") == "wink_text"]
+    ia = str(frame.get("idle_action") or "none")
+    pose_mix = float(frame.get("action_pose_mix", 0.0))
+    if not wink_particles and (ia == "none" or pose_mix < 0.35):
+        return
+
+    proj = _StageProj.from_stage(stage_rect, sim, manifest, layer_pixmaps, frame, scale_factor)
+    t = float(frame.get("t", 0.0))
+    p = max(0.0, min(1.0, float(frame.get("idle_action_progress", 0.5))))
+    env = math.sin(p * math.pi)
+    sc = proj.sc
+    nx, ny = proj.neck_anchor
+
+    painter.save()
+    painter.translate(stage_rect.left(), stage_rect.top())
+
+    # Always draw floating wink~~~ text particles (even when pose_mix is 0 or 1)
+    for tp in wink_particles:
+        age = float(tp.get("age", 0.0))
+        dur = max(0.2, float(tp.get("dur", 1.65)))
+        u = max(0.0, min(1.0, age / dur))
+        fade = min(1.0, u / 0.14) * max(0.0, 1.0 - max(0.0, (u - 0.52) / 0.48))
+        if fade <= 0.02:
+            continue
+        px = proj.to_px_x(float(tp.get("x", nx + 88.0)))
+        py = proj.to_px_y(float(tp.get("y", ny - 108.0)) + math.sin(age * 6.5) * 6.0)
+        txt = str(tp.get("text") or "wink~~~")
+        painter.save()
+        painter.translate(px, py)
+        painter.rotate(-6.0 + math.sin(age * 4.2) * 3.0)
+        f = QFont("Segoe Print", max(9, round((13.0 + u * 2.5) * sc)), QFont.Weight.Bold)
+        f.setItalic(True)
+        painter.setFont(f)
+        # Soft luminous outline + vivid pink-indigo ink for high contrast on both light & dark themes
+        painter.setPen(QColor(255, 255, 255, round(240 * fade)))
+        for ox, oy in ((-1.3, 0.0), (1.3, 0.0), (0.0, -1.3), (0.0, 1.3)):
+            painter.drawText(QPointF(ox, oy), txt)
+        painter.setPen(QColor(236, 72, 153, round(252 * fade)))
+        painter.drawText(QPointF(0.0, 0.0), txt)
+        painter.restore()
+
+    # Overlay props/FX when pose_*.webp is active (pose_mix >= 0.35), avoiding double-draw when pose_mix < 0.35
+    if pose_mix >= 0.35 and not compact_perch and bool(frame.get("cat_visible", True)):
+        if ia == "catch_star":
+            _draw_catch_star_prop(painter, proj, t)
+        elif ia == "ear_radar":
+            ear_tips = proj.geom.get("earTips")
+            tips = (
+                (_pt_tuple(ear_tips[0], (348.0, 66.0)), _pt_tuple(ear_tips[1], (672.0, 66.0)))
+                if isinstance(ear_tips, (list, tuple)) and len(ear_tips) >= 2
+                else ((348.0, 66.0), (672.0, 66.0))
+            )
+            act_i = 0 if math.sin(t * 9.5) >= 0.0 else 1
+            tip = tips[act_i]
+            tx0, ty0 = proj.to_px_x(tip[0]), proj.to_px_y(tip[1] - 12.0)
+            draw_crystal_star(painter, tx0, ty0 - 4.0 * sc, 11.0 * sc * (0.7 + 0.3 * env), t * 3.5, 2, 0.94 * env)
+            painter.save()
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for ri in range(2):
+                pa = (t * 1.8 + ri * 0.5) % 1.0
+                rad_a = (14.0 + pa * 28.0) * sc
+                al_a = round(math.sin(pa * math.pi) * 225 * env)
+                painter.setPen(QPen(QColor(56, 189, 248, al_a) if ri == 0 else QColor(251, 191, 36, al_a), max(1.2, 2.2 * sc), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawArc(QRectF(tx0 - rad_a, ty0 - rad_a, rad_a * 2.0, rad_a * 2.0), 125 * 16 if act_i == 0 else -15 * 16, 70 * 16)
+            painter.restore()
+        elif ia == "play_tail":
+            tail_cx = float(getattr(sim, "anchor_tail", (825.0, 600.0))[0])
+            tail_cy = float(getattr(sim, "anchor_tail", (825.0, 600.0))[1])
+            if p < 0.42:
+                # Phase 1: gentle petting heart sprite pulse
+                hp = math.sin((p / 0.42) * math.pi)
+                hx, hy = proj.to_px_x(tail_cx + 12.0), proj.to_px_y(tail_cy - 54.0 - hp * 16.0)
+                if not _draw_fx_sprite(painter, "fx-heart", hx, hy, (20.0 + 6.0 * hp) * sc, rot_deg=math.sin(t * 4.5) * 8.0, alpha=0.95 * hp):
+                    draw_crystal_star(painter, hx, hy, 9.5 * sc * hp, t * 2.5, 1, 0.92 * hp)
+            else:
+                # Phase 2: tail springs free! energetic sparkle burst (no crude vector arcs)
+                wp = (p - 0.42) / 0.58
+                w_env = math.sin(wp * math.pi)
+                draw_crystal_star(painter, proj.to_px_x(tail_cx - 18.0 + math.sin(t * 14.0) * 10.0), proj.to_px_y(tail_cy - 22.0), 9.5 * sc * w_env, -t * 4.0, 0, 0.92 * w_env)
+                draw_crystal_star(painter, proj.to_px_x(tail_cx + 38.0 + math.sin(t * 11.0) * 12.0), proj.to_px_y(tail_cy - 68.0), 11.5 * sc * w_env, t * 5.0, 1, 0.96 * w_env)
+        elif ia == "peek_master" and p >= 0.42:
+            hp = math.sin(min(1.0, (p - 0.42) / 0.44) * math.pi)
+            hx = proj.to_px_x(getattr(sim, "anchor_head", (512.0, 260.0))[0] + 106.0)
+            hy = proj.to_px_y(getattr(sim, "anchor_head", (512.0, 260.0))[1] - 26.0 - hp * 16.0)
+            if not _draw_fx_sprite(painter, "fx-heart", hx, hy, (22.0 + 6.0 * hp) * sc, rot_deg=math.sin(t * 4.0) * 7.0, alpha=0.96 * hp):
+                draw_crystal_star(painter, hx, hy, 10.0 * sc * hp, t * 2.6, 1, 0.94 * hp)
+        elif ia == "chin_rest":
+            draw_crystal_star(painter, proj.to_px_x(nx + 108.0 + math.sin(t * 2.8) * 6.0), proj.to_px_y(ny - 92.0 + math.cos(t * 2.2) * 5.0), 10.0 * sc * env, t * 2.1, 2, 0.92 * env)
+        elif ia == "count_stars":
+            for bx, by, th, pal in ((nx + 134.0, ny - 214.0, 0.12, 0), (nx + 192.0, ny - 250.0, 0.38, 1), (nx + 246.0, ny - 222.0, 0.62, 2)):
+                if p >= th:
+                    pop = max(0.0, min(1.0, (p - th) / 0.16)) * env
+                    draw_crystal_star(painter, proj.to_px_x(bx), proj.to_px_y(by + math.sin(t * 2.5 + pal) * 4.0), 19.0 * sc * pop, t * 1.4 + pal, pal, 0.96 * pop)
+        elif ia == "warm_paws":
+            for bi in range(3):
+                bp = (t * 0.85 + bi * 0.33 + 0.12) % 1.0
+                ba = round(math.sin(bp * math.pi) * 212 * env)
+                painter.setBrush(QColor(255, 240, 248, ba))
+                painter.setPen(QPen(QColor(167, 139, 250, round(ba * 0.9)), max(1.0, 1.3 * sc)))
+                painter.drawEllipse(proj.pt(nx + math.sin(t * 3.0 + bi * 2.1) * 11.0, ny - 6.0 - bp * 44.0), (10.0 + bp * 6.0) * sc, (6.5 + bp * 4.2) * sc)
+        elif ia == "sip_milk_tea":
+            for si in range(2):
+                sp = (t * 0.65 + si * 0.5) % 1.0
+                sa = round(math.sin(sp * math.pi) * 195 * env)
+                painter.setBrush(QColor(255, 251, 235, sa))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(proj.pt(nx + 42.0 + math.sin(t * 3.2 + si * 2.2) * 8.0, ny - 16.0 - sp * 36.0), (6.0 + sp * 4.5) * sc, (4.5 + sp * 3.0) * sc)
+        elif ia == "double_blink_daze":
+            cy_db = _pt_tuple(proj.geom.get("starRingCenter"), (nx, 108.0))[1] + 28.0
+            for ni in range(3):
+                ang_d = t * 1.8 + (ni * math.pi * 2.0) / 3.0
+                draw_crystal_star(painter, proj.to_px_x(nx + math.cos(ang_d) * 150.0), proj.to_px_y(cy_db + math.sin(ang_d) * 26.0), (11.5 + ni * 1.6) * sc, t * 2.0 + ni, ni % 3, 0.95 * env)
+        elif ia == "look_around":
+            if 0.08 <= p <= 0.42:
+                le = math.sin(((p - 0.08) / 0.34) * math.pi)
+                draw_crystal_star(painter, proj.to_px_x(nx - 148.0), proj.to_px_y(ny - 92.0), 11.5 * sc * le, t * 3.0, 0, 0.9 * le)
+            elif 0.55 <= p <= 0.88:
+                re = math.sin(((p - 0.55) / 0.33) * math.pi)
+                draw_crystal_star(painter, proj.to_px_x(nx + 148.0), proj.to_px_y(ny - 92.0), 11.5 * sc * re, -t * 3.0, 1, 0.9 * re)
+        elif ia == "shift_posture" and 0.25 <= p <= 0.90:
+            se = math.sin(((p - 0.25) / 0.65) * math.pi)
+            draw_crystal_star(painter, proj.to_px_x(nx - 122.0), proj.to_px_y(ny - 62.0 - se * 28.0), 10.5 * sc * se, t * 2.6, 2, 0.92 * se)
+            draw_crystal_star(painter, proj.to_px_x(nx + 122.0), proj.to_px_y(ny - 62.0 - se * 28.0), 10.5 * sc * se, -t * 2.6, 0, 0.92 * se)
+        elif ia == "stretch_yawn":
+            draw_crystal_star(painter, proj.to_px_x(nx - 134.0), proj.to_px_y(ny - 140.0 - env * 14.0), 12.0 * sc * env, t * 2.4, 2, 0.92 * env)
+            draw_crystal_star(painter, proj.to_px_x(nx + 134.0), proj.to_px_y(ny - 140.0 - env * 14.0), 12.0 * sc * env, -t * 2.4, 1, 0.92 * env)
+        elif ia == "groom_paw":
+            draw_crystal_star(painter, proj.to_px_x(nx + 94.0 + math.sin(t * 7.0) * 6.0), proj.to_px_y(ny - 58.0 + math.cos(t * 7.0) * 4.0), 9.5 * sc * env, t * 3.0, 1, 0.90 * env)
+
     painter.restore()
 
 
@@ -1094,43 +1366,75 @@ def _draw_dizzy_spiral_eyes(painter: QPainter, proj: _StageProj, t: float) -> No
     rr = _pt_tuple(proj.geom.get("eyeRadiiR"), (24.0, 21.5))
     painter.save()
     for (ex, ey), (erx, ery) in ((el, rl), (er, rr)):
-        cx, cy = proj.project_head_point(ex, ey, layer_name="head_base")
-        rx, ry = erx * hsx, ery * hsy
+        cx, cy = proj.project_head_point(ex, ey + 1.5, layer_name="head_base")
+        rx, ry = max(2.2, erx * hsx * 0.78), max(2.0, ery * hsy * 0.74)
         painter.save()
         painter.translate(cx, cy)
         painter.rotate(head_rot)
-        painter.setBrush(QColor(255, 250, 255, 248))
-        painter.setPen(QPen(QColor(30, 27, 75, 235), max(1.0, 1.3 * sc)))
+        clip = QPainterPath()
+        clip.addEllipse(QPointF(0.0, 0.0), rx, ry)
+        painter.setClipPath(clip)
+
+        veil = QRadialGradient(QPointF(0.0, 0.0), max(rx, ry))
+        veil.setColorAt(0.0, QColor(250, 248, 255, 252))
+        veil.setColorAt(0.74, QColor(232, 236, 255, 242))
+        veil.setColorAt(1.0, QColor(210, 218, 254, 198))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(veil)
         painter.drawEllipse(QPointF(0.0, 0.0), rx, ry)
 
         spiral = QPainterPath()
-        steps, turns, rot0 = 30, 1.65, t * 11.5
+        steps, turns, rot0 = 34, 1.85, t * 10.5
         for i in range(steps + 1):
             u = i / steps
             ang = rot0 + u * turns * 2.0 * math.pi
-            px = math.cos(ang) * (rx * 0.80 * u)
-            py = math.sin(ang) * (ry * 0.80 * u)
+            px = math.cos(ang) * (rx * 0.86 * u)
+            py = math.sin(ang) * (ry * 0.86 * u)
             if i == 0:
                 spiral.moveTo(QPointF(px, py))
             else:
                 spiral.lineTo(QPointF(px, py))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(67, 56, 202, 245), max(1.05, 1.45 * sc), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.setPen(QPen(QColor(167, 139, 250, 200), max(1.6, 2.35 * sc), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawPath(spiral)
+        painter.setPen(QPen(QColor(79, 70, 229, 236), max(0.95, 1.45 * sc), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawPath(spiral)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 220))
+        painter.drawEllipse(QPointF(-rx * 0.24, -ry * 0.26), max(1.1, rx * 0.14), max(1.0, ry * 0.14))
         painter.restore()
 
-    star_anchor = _pt_tuple(proj.geom.get("starRingCenter"), (proj.neck_anchor[0], 80.0))
-    hx, hy = proj.project_head_point(star_anchor[0], max(36.0, star_anchor[1] - 32.0), z=0.35)
+    hb = proj.sim.manifest.get("headBounds") or [332.0, 112.0, 668.0, 415.0]
+    head_top_y = float(hb[1]) if len(hb) >= 2 else 112.0
+    chair_entry = proj.layer_pixmaps.get("chair_back")
+    chair_top_y = float(chair_entry[1][1]) if chair_entry and len(chair_entry) >= 2 else 92.0
+    halo_y = max(28.0, min(head_top_y, chair_top_y) - 24.0)
+    hx, hy = proj.project_head_point(proj.neck_anchor[0], halo_y, z=0.32)
+    orbit_rx = max(26.0, 68.0 * proj.sc)
+    orbit_ry = max(7.0, 16.0 * proj.sc)
+    star_base = max(4.2, 10.5 * proj.sc)
+
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(QColor(165, 180, 252, 92), max(0.9, 1.2 * proj.sc), Qt.PenStyle.DashLine))
+    painter.drawEllipse(QPointF(hx, hy), orbit_rx, orbit_ry)
+
+    stars = []
     for i in range(3):
-        ang = t * 4.5 + i * (2.0 * math.pi / 3.0)
+        ang = t * 4.2 + i * (2.0 * math.pi / 3.0)
+        depth = math.sin(ang)
+        stars.append((depth, ang, i))
+    stars.sort(key=lambda item: item[0])
+    for depth, ang, idx in stars:
+        s_mul = 0.78 + 0.30 * ((depth + 1.0) * 0.5)
+        alpha = 0.62 + 0.36 * ((depth + 1.0) * 0.5)
         draw_crystal_star(
             painter,
-            hx + math.cos(ang) * 20.0 * proj.ui_s,
-            hy + math.sin(ang) * 5.5 * proj.ui_s,
-            6.8 * proj.ui_s,
-            ang,
-            i % 3,
-            0.94,
+            hx + math.cos(ang) * orbit_rx,
+            hy + math.sin(ang) * orbit_ry,
+            star_base * s_mul,
+            ang * 0.85,
+            idx % 3,
+            alpha,
         )
     painter.restore()
 
@@ -1138,48 +1442,37 @@ def _draw_dizzy_spiral_eyes(painter: QPainter, proj: _StageProj, t: float) -> No
 def _draw_claw_swipe_arc(
     painter: QPainter, proj: _StageProj, arm_joints: dict[str, Any] | None = None
 ) -> None:
+    _ = arm_joints
     p = float(proj.frame.get("claw_slash_progress", -1.0))
     if p < 0.0 or p > 1.0:
         return
-    ui_s = proj.ui_s
+    ui_s = proj.sc
     side = str(proj.frame.get("claw_slash_side") or "left")
-    side_key = "R" if side == "right" else "L"
-    wr = (arm_joints or {}).get(side_key, {}).get("wrist") if isinstance(arm_joints, dict) else None
-    if wr is not None and (is_hybrid_v6_manifest(proj.sim.manifest) or float(proj.frame.get("reach_mix", 0.0)) > 0.05):
-        raw_cx = float(proj.frame.get("cursor_target_bx", wr[0]))
-        raw_cy = float(proj.frame.get("cursor_target_by", wr[1]))
-        dx, dy = raw_cx - float(wr[0]), raw_cy - float(wr[1])
-        dn = max(1.0, math.hypot(dx, dy))
-        bx = float(wr[0]) + (dx / dn) * 24.0
-        by = float(wr[1]) + (dy / dn) * 24.0
-    else:
-        claws = proj.geom.get("claws")
-        if isinstance(claws, (list, tuple)) and len(claws) >= 2:
-            bx, by = _pt_tuple(claws[1] if side == "right" else claws[0], (375.0, 810.0))
-        else:
-            bx, by = (650.0, 810.0) if side == "right" else (375.0, 810.0)
-    cx, cy = proj.to_px_x(bx), proj.to_px_y(by)
+    is_right = side == "right"
+    # Place fx-pounce-paw cleanly in open flanking sky beside shoulder/head (never cluttering keyboard fingers)
+    bx = max(120.0, min(904.0, (838.0 + p * 26.0) if is_right else (186.0 - p * 26.0)))
+    by = max(140.0, min(420.0, 326.0 - p * 34.0))
+    px_fx, py_fx = proj.to_px_x(bx), proj.to_px_y(by)
     alpha = max(0.0, min(1.0, 1.0 - p * p))
-
-    painter.save()
-    for k, (dy_off, r_off, c_rgb) in enumerate(
-        ((-7.0, 14.0, (56, 189, 248)), (0.0, 18.0, (255, 255, 255)), (7.0, 14.0, (244, 114, 182)))
-    ):
-        arc_r = (r_off + p * 12.0) * ui_s
-        path = QPainterPath()
-        path.moveTo(QPointF(cx - arc_r * 0.9, cy + dy_off * ui_s - arc_r * 0.45))
-        path.quadTo(QPointF(cx + (6.0 * p) * ui_s, cy + dy_off * ui_s - arc_r * 0.08), QPointF(cx + arc_r * 0.9, cy + dy_off * ui_s + arc_r * 0.55))
-        painter.setPen(QPen(QColor(c_rgb[0], c_rgb[1], c_rgb[2], round(240 * alpha)), max(1.8, (3.0 - k * 0.25) * ui_s), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(path)
-    painter.restore()
+    if alpha <= 0.02:
+        return
+    # fx-pounce-paw.webp points top-right unflipped (#11); flip horizontally for left-side swipe
+    flip_x = not is_right
+    rot_deg = (12.0 - p * 24.0) * (-1.0 if flip_x else 1.0)
+    paw_sz = (176.0 + p * 32.0) * ui_s
+    # Use generated fx-pounce-paw + trailing fx-sparkle (zero crude 3-line vector arcs)
+    if _draw_fx_sprite(painter, "fx-pounce-paw", px_fx, py_fx, paw_sz, rot_deg=rot_deg, alpha=alpha, flip_x=flip_x):
+        _draw_fx_sprite(painter, "fx-sparkle", px_fx + (54.0 if flip_x else -54.0) * ui_s, py_fx - 38.0 * ui_s, (24.0 + p * 6.0) * ui_s, rot_deg=p * 65.0, alpha=alpha * 0.92)
+        _draw_fx_sprite(painter, "fx-sparkle", px_fx + (-42.0 if flip_x else 42.0) * ui_s, py_fx + 30.0 * ui_s, (18.0 + p * 5.0) * ui_s, rot_deg=-p * 55.0, alpha=alpha * 0.88)
+    else:
+        draw_crystal_star(painter, px_fx, py_fx, (14.0 + p * 8.0) * ui_s, p * 1.4, 1, alpha)
 
 
 def _draw_bug_swat_fx(painter: QPainter, proj: _StageProj, kb_drop: float) -> None:
     phase = str(proj.frame.get("bug_phase") or "none")
     if phase == "none":
         return
-    ui_s = proj.ui_s
+    ui_s = proj.sc
     t = float(proj.frame["t"])
     bug_home = _pt_tuple(proj.geom.get("bugHome"), (650.0, 825.0))
     raw_bx = float(proj.frame.get("bug_x", bug_home[0]))
@@ -1252,7 +1545,7 @@ def _draw_goodnight_ritual(painter: QPainter, proj: _StageProj) -> None:
     phase = str(proj.frame.get("goodnight_phase") or "none")
     if phase not in ("recap", "lantern_wave", "fade_out"):
         return
-    ui_s = proj.ui_s
+    ui_s = proj.sc
     t = float(proj.frame["t"])
     summary = proj.frame.get("goodnight_summary") or {}
     n_tasks = int(summary.get("task_count", 0))
@@ -1283,26 +1576,75 @@ def _draw_goodnight_ritual(painter: QPainter, proj: _StageProj) -> None:
         painter.setBrush(QColor(254, 240, 138, round(230 * math.sin(fp * math.pi))))
         painter.drawEllipse(QPointF(lx + math.sin(t * 3.0 + fi * 1.7) * 14.0 * ui_s, ly - 12.0 * ui_s - fp * 32.0 * ui_s), 2.1 * ui_s, 2.1 * ui_s)
 
-    rc_x, rc_y = _pt_tuple(proj.geom.get("recapCard"), (512.0, 840.0))
-    card_cx, card_cy = proj.to_px_x(rc_x), proj.to_px_y(rc_y)
-    cw = min(proj.sw - 12.0, 174.0 * ui_s)
-    ch = 39.0 * ui_s
-    card_cx = max(cw * 0.5 + 6.0, min(proj.sw - cw * 0.5 - 6.0, card_cx))
-    card_cy = min(proj.sh - ch * 0.5 - 4.0, card_cy)
-    card_r = QRectF(card_cx - cw * 0.5, card_cy - ch * 0.5, cw, ch)
+    # Position recap card cleanly in upper sky above crown so it never crushes over the keyboard spacebar or lantern (VIS-03)
     is_en = str(proj.frame.get("language") or "zh") == "en"
-    _draw_starry_card(painter, card_r, 9 * ui_s, kind="cozy", border_width=1.3)
-    painter.setFont(QFont("Microsoft YaHei UI", max(7, round(8.0 * ui_s)), QFont.Weight.Bold))
+    title_font = QFont("Microsoft YaHei UI", max(8, round(8.5 * max(0.95, ui_s * 3.6))), QFont.Weight.Bold)
+    body_font = QFont("Consolas", max(7, round(8.0 * max(0.95, ui_s * 3.6))), QFont.Weight.Bold)
+    title_txt = "🌙 Daily Recap · Goodnight nya" if is_en else "🌙 今日战绩 · 晚安喵"
+    recap_line = f"{n_tasks} tasks · {tot_tok} tok · {usd_str}" if is_en else f"{n_tasks} 任务 · {tot_tok} tok · {usd_str}"
+    highlights: list[str] = []
+    focus_ms = int(summary.get("longest_focus_ms") or summary.get("max_duration_ms") or 0)
+    if focus_ms >= 60_000:
+        mins = max(1, round(focus_ms / 60_000))
+        highlights.append(f"Focus {mins}m" if is_en else f"专注 {mins}分")
+    peak_cpm = int(summary.get("peak_cpm") or 0)
+    if peak_cpm > 0:
+        unit = "cpm" if str(proj.frame.get("speed_unit") or summary.get("speed_unit") or "wpm").strip().lower() == "cpm" else "wpm"
+        if unit == "cpm":
+            highlights.append(f"Peak {peak_cpm} CPM" if is_en else f"峰值 {peak_cpm} CPM")
+        else:
+            peak_wpm = int(summary.get("peak_wpm") or round(peak_cpm / 5.0))
+            highlights.append(f"Peak {peak_wpm} WPM" if is_en else f"峰值 {peak_wpm} WPM")
+    errs_fixed = int(summary.get("errors_fixed") or 0)
+    if errs_fixed > 0:
+        highlights.append(f"{errs_fixed} fixed" if is_en else f"修 {errs_fixed} 错")
+    hi_line = " · ".join(highlights[:2])
+
+    painter.setFont(title_font)
+    title_fm = painter.fontMetrics()
+    painter.setFont(body_font)
+    body_fm = painter.fontMetrics()
+    pad_x = 12.0
+    need_w = max(title_fm.horizontalAdvance(title_txt), body_fm.horizontalAdvance(recap_line), body_fm.horizontalAdvance(hi_line) if hi_line else 0) + pad_x * 2.0
+    cw = min(max(120.0, proj.sw - 12.0), max(168.0, need_w))
+    row_h = max(12.0, title_fm.height())
+    body_h = max(11.0, body_fm.height())
+    ch = row_h + body_h + (body_h if hi_line else 0.0) + 7.0
+    card_cx = proj.sw * 0.5
+    # Place card cleanly between Row 1 status pills (~28px) and cat ears (stage_top + ~18px) with breathing gaps (VIS-03)
+    if proj.stage_top >= ch + 18.0:
+        band_top = -proj.stage_top + 31.0
+        band_bot = 14.0
+        card_cy = (band_top + band_bot) * 0.5
+        if card_cy - ch * 0.5 < band_top:
+            card_cy = band_top + ch * 0.5
+    elif proj.stage_top >= ch + 6.0:
+        card_cy = -ch * 0.5 - 3.0
+    else:
+        card_cy = ch * 0.5 + 2.0
+    card_r = QRectF(card_cx - cw * 0.5, card_cy - ch * 0.5, cw, ch)
+    _draw_starry_card(painter, card_r, 9.0, kind="cozy", border_width=1.3)
+    painter.setFont(title_font)
     painter.setPen(LS_GOLD_INK)
     painter.drawText(
-        QRectF(card_r.left() + 6, card_r.top() + 3 * ui_s, card_r.width() - 12, 16 * ui_s),
+        QRectF(card_r.left() + 6, card_r.top() + 3.0, card_r.width() - 12, row_h),
         Qt.AlignmentFlag.AlignCenter,
-        "🌙 Daily Recap · Goodnight nya" if is_en else "🌙 今日战绩 · 晚安喵",
+        title_txt,
     )
-    painter.setFont(QFont("Consolas", max(7, round(8.0 * ui_s)), QFont.Weight.Bold))
+    painter.setFont(body_font)
     painter.setPen(LS_INK)
-    recap_line = f"{n_tasks} tasks  {tot_tok} tok  {usd_str}" if is_en else f"{n_tasks} 任务  {tot_tok} tok  {usd_str}"
-    painter.drawText(QRectF(card_r.left() + 6, card_r.top() + 19 * ui_s, card_r.width() - 12, 16 * ui_s), Qt.AlignmentFlag.AlignCenter, recap_line)
+    painter.drawText(
+        QRectF(card_r.left() + 6, card_r.top() + 3.0 + row_h, card_r.width() - 12, body_h),
+        Qt.AlignmentFlag.AlignCenter,
+        recap_line,
+    )
+    if hi_line:
+        painter.setPen(LS_INDIGO)
+        painter.drawText(
+            QRectF(card_r.left() + 6, card_r.top() + 3.0 + row_h + body_h, card_r.width() - 12, body_h),
+            Qt.AlignmentFlag.AlignCenter,
+            hi_line,
+        )
 
     if phase in ("lantern_wave", "fade_out"):
         pw_x, pw_y = _pt_tuple(proj.geom.get("pawWave"), (680.0, 560.0))
@@ -1329,8 +1671,9 @@ def _draw_starlight_fish_feast(painter: QPainter, proj: _StageProj, t: float) ->
     sc = proj.sc
     p = max(0.0, min(1.0, float(proj.frame.get("fish_progress", 0.0))))
     bites = max(0, int(proj.frame.get("fish_bites", 0)))
-    portal_x, portal_y = 742.0, 308.0
-    eat_x, eat_y = 544.0, 410.0
+    nx, ny = float(proj.neck_anchor[0]), float(proj.neck_anchor[1])
+    portal_x, portal_y = _pt_tuple(proj.geom.get("fishPortal"), (nx + 242.0, ny - 83.0))
+    eat_x, eat_y = _pt_tuple(proj.geom.get("fishEat"), (nx + 44.0, ny + 19.0))
 
     painter.save()
     portal_env = 1.0 if phase == "portal" else (1.0 - p * 0.45 if phase == "glide" else max(0.0, 0.35 - p * 0.35))
@@ -1407,6 +1750,8 @@ def _draw_starlight_fish_feast(painter: QPainter, proj: _StageProj, t: float) ->
 
 
 def _draw_scene_ambiance(painter: QPainter, proj: _StageProj, scene_mode: str, t: float) -> None:
+    if proj.frame.get("reduced_motion"):
+        return
     sc = proj.sc
     ent_x = float(proj.frame.get("entrance_offset_x", 0.0))
     ent_y = float(proj.frame.get("entrance_hop_y", 0.0))
@@ -1443,6 +1788,9 @@ def _draw_scene_ambiance(painter: QPainter, proj: _StageProj, scene_mode: str, t
     painter.restore()
 
 
+_HEATMAP_CACHE: dict[str, tuple[tuple[Any, ...], QPixmap]] = {}
+
+
 def _paint_desk_keyboard_overlay(
     painter: QPainter,
     proj: _StageProj,
@@ -1451,17 +1799,67 @@ def _paint_desk_keyboard_overlay(
     show_key_heatmap: bool = False,
     key_counts: dict[str, int] | None = None,
 ) -> None:
-    _ = (show_key_heatmap, key_counts)
+    """Render 2x-crisp full-size 104-key recessed cel-shaded keycaps with flush glow strictly BEHIND hands."""
     sc = proj.sc
     anim_map = proj.frame.get("key_press_anim") or {}
     quad = proj.desk_kb_quad
+    desk_keys = proj.desk_keys
     painter.save()
     quad_pts = [QPointF(proj.to_px_x(bx), proj.to_px_y(by + kb_drop)) for bx, by in quad]
     clip_path = QPainterPath()
     clip_path.addPolygon(QPolygonF(quad_pts))
     painter.setClipPath(clip_path)
 
-    for k in EXTENDED_KEYS:
+    # keyboard_fg already renders crisp 2x-supersampled 104-key keycaps & legends;
+    # cache the static resting heatmap layer so unchanged counts aren't repainted polygon-by-polygon every frame.
+    hm_counts: dict[str, int] = {}
+    hm_max = 0
+    if show_key_heatmap:
+        sim_hits = getattr(proj.sim, "hit_counts", {}) or {}
+        for k in desk_keys:
+            code = k["code"]
+            c = max(int((key_counts or {}).get(code, 0)), int(sim_hits.get(code, 0)))
+            if c > 0:
+                hm_counts[code] = c
+                if c > hm_max:
+                    hm_max = c
+        if hm_max > 0:
+            br_q = QPolygonF(quad_pts).boundingRect()
+            x0, y0 = math.floor(br_q.left()), math.floor(br_q.top())
+            cw, ch = max(2, math.ceil(br_q.right()) - x0 + 2), max(2, math.ceil(br_q.bottom()) - y0 + 2)
+            hm_key = (
+                x0, y0, cw, ch,
+                round(sc, 3),
+                round(kb_drop, 2),
+                tuple((round(p.x(), 1), round(p.y(), 1)) for p in quad_pts),
+                hm_max,
+                tuple(sorted(hm_counts.items())),
+            )
+            cached = _HEATMAP_CACHE.get("heatmap")
+            if cached is None or cached[0] != hm_key:
+                pm = QPixmap(cw, ch)
+                pm.fill(Qt.GlobalColor.transparent)
+                hp = QPainter(pm)
+                hp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                hp.translate(-x0, -y0)
+                for k in desk_keys:
+                    cnt = hm_counts.get(k["code"], 0)
+                    if cnt <= 0:
+                        continue
+                    u0, v0 = float(k["u"]), float(k["v"])
+                    u1, v1 = u0 + float(k["uw"]), v0 + float(k["vh"])
+                    pts = (_bilerp_quad(quad, u0, v0), _bilerp_quad(quad, u1, v0), _bilerp_quad(quad, u1, v1), _bilerp_quad(quad, u0, v1))
+                    poly_hm = QPolygonF([QPointF(proj.to_px_x(p[0]), proj.to_px_y(p[1] + kb_drop)) for p in pts])
+                    hc = _heatmap_color(cnt, hm_max)
+                    hc.setAlpha(round(135 + 75 * min(1.0, math.log1p(cnt) / max(1e-6, math.log1p(hm_max)))))
+                    hp.setBrush(hc)
+                    hp.setPen(QPen(QColor(255, 255, 255, 115), max(0.55, 0.75 * sc)))
+                    hp.drawPolygon(poly_hm)
+                hp.end()
+                _HEATMAP_CACHE["heatmap"] = (hm_key, pm)
+            painter.drawPixmap(x0, y0, _HEATMAP_CACHE["heatmap"][1])
+
+    for k in desk_keys:
         code = k["code"]
         dep = max(0.0, min(1.0, float(anim_map.get(code, 0.0))))
         if dep <= 0.02:
@@ -1471,87 +1869,70 @@ def _paint_desk_keyboard_overlay(
         u1, v1 = u0 + float(k["uw"]), v0 + float(k["vh"])
         pts = (_bilerp_quad(quad, u0, v0), _bilerp_quad(quad, u1, v0), _bilerp_quad(quad, u1, v1), _bilerp_quad(quad, u0, v1))
         rest_poly = QPolygonF([QPointF(proj.to_px_x(p[0]), proj.to_px_y(p[1] + kb_drop)) for p in pts])
-        press_shift = (4.6 if is_center else 3.8) * dep
+        press_shift = (2.4 if is_center else 2.0) * dep
         poly = QPolygonF([QPointF(proj.to_px_x(p[0]), proj.to_px_y(p[1] + kb_drop + press_shift)) for p in pts])
         glow_w = dep
-        if is_center:
-            # Extra high-contrast golden-amber / magenta-cyan spotlight for center keys (G/H/T/Y/B/N/F/J/V/M/5/6)
-            c_fill = QColor(251, 191, 36, round(242 * glow_w)) if k["side"] != "right" else QColor(244, 63, 148, round(242 * glow_w))
-            c_glow = QColor(255, 255, 255, round(235 * glow_w))
-            c_ring = QColor(56, 189, 248, round(235 * glow_w)) if k["side"] != "right" else QColor(253, 224, 71, round(235 * glow_w))
-        elif k["side"] == "right":
-            c_fill, c_glow, c_ring = QColor(244, 114, 182, round(226 * glow_w)), QColor(244, 114, 182, round(195 * glow_w)), QColor(255, 255, 255, round(195 * glow_w))
+        if k["side"] == "right":
+            c_fill = QColor(244, 114, 182, round(212 * glow_w))
+            c_rim = QColor(251, 207, 232, round(225 * glow_w))
         elif k["side"] == "space":
-            c_fill, c_glow, c_ring = QColor(99, 102, 241, round(232 * glow_w)), QColor(56, 189, 248, round(195 * glow_w)), QColor(255, 255, 255, round(205 * glow_w))
+            c_fill = QColor(99, 102, 241, round(216 * glow_w))
+            c_rim = QColor(199, 210, 254, round(228 * glow_w))
+        elif is_center:
+            c_fill = QColor(129, 140, 248, round(216 * glow_w))
+            c_rim = QColor(224, 231, 255, round(230 * glow_w))
         else:
-            c_fill, c_glow, c_ring = QColor(56, 189, 248, round(228 * glow_w)), QColor(129, 140, 248, round(195 * glow_w)), QColor(255, 255, 255, round(195 * glow_w))
-        # Dark recessed cavity shadow behind depressed keycap
-        painter.setBrush(QColor(15, 23, 42, round(185 * glow_w)))
+            c_fill = QColor(56, 189, 248, round(212 * glow_w))
+            c_rim = QColor(186, 230, 253, round(226 * glow_w))
+        # Dark recessed switch well shadow flush inside rest polygon
+        painter.setBrush(QColor(30, 27, 75, round(138 * glow_w)))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawPolygon(rest_poly)
-        # Expanding outer star-lit press ripple
+        # Soft flush keycap-plane glow (stays strictly inside keycap plane, zero floating stars/halos)
         cx_p = sum(p.x() for p in poly) / 4.0
         cy_p = sum(p.y() for p in poly) / 4.0
-        r_rip = (19.0 + (12.0 if is_center else 6.0) * dep) * sc
-        rip_grad = QRadialGradient(cx_p, cy_p, r_rip)
-        rip_c = QColor(c_ring)
-        rip_c.setAlpha(round((225 if is_center else 135) * glow_w))
-        rip_grad.setColorAt(0.0, rip_c)
-        rip_grad.setColorAt(0.55, QColor(c_fill.red(), c_fill.green(), c_fill.blue(), round((145 if is_center else 70) * glow_w)))
-        rip_grad.setColorAt(1.0, QColor(rip_c.red(), rip_c.green(), rip_c.blue(), 0))
-        painter.setBrush(rip_grad)
-        painter.drawEllipse(QPointF(cx_p, cy_p), r_rip, r_rip * 0.72)
-        # Outer luminous rim & crisp depressed keycap face
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(c_glow, max(2.6, (6.2 if is_center else 5.0) * sc)))
-        painter.drawPolygon(poly)
+        br_p = poly.boundingRect()
+        r_flush = max(br_p.width(), br_p.height()) * (0.92 + 0.25 * glow_w)
+        flush_grad = QRadialGradient(cx_p, cy_p, max(2.0, r_flush))
+        flush_grad.setColorAt(0.0, QColor(c_fill.red(), c_fill.green(), c_fill.blue(), round(115 * glow_w)))
+        flush_grad.setColorAt(0.6, QColor(c_fill.red(), c_fill.green(), c_fill.blue(), round(42 * glow_w)))
+        flush_grad.setColorAt(1.0, QColor(c_fill.red(), c_fill.green(), c_fill.blue(), 0))
+        painter.setBrush(flush_grad)
+        painter.drawEllipse(QPointF(cx_p, cy_p), r_flush, r_flush * 0.65)
+        # Depressed luminous keycap face with crisp cel rim
         painter.setBrush(c_fill)
-        painter.setPen(QPen(QColor(255, 255, 255, round(250 * glow_w)), max(1.0, (1.5 if is_center else 1.2) * sc)))
+        painter.setPen(QPen(c_rim, max(0.85, 1.2 * sc)))
         painter.drawPolygon(poly)
-        # Subtle fingertip contact spark dot + legible key label on pressed center/active caps
-        if dep > 0.30 and len(str(k.get("label") or "")) <= 2:
-            painter.setFont(QFont("Consolas", max(6, round((7.2 if is_center else 6.4) * sc)), QFont.Weight.Bold))
-            painter.setPen(QColor(15, 23, 42, round(245 * glow_w)) if is_center and k["side"] != "right" else QColor(255, 255, 255, round(248 * glow_w)))
-            painter.drawText(poly.boundingRect(), Qt.AlignmentFlag.AlignCenter, str(k["label"]))
+        # Legible crisp keycap legend when pressed
+        lbl = str(k.get("label") or "")
+        if dep > 0.25 and lbl and len(lbl) <= 3:
+            painter.setFont(QFont("Consolas", max(5, round(5.2 * sc)), QFont.Weight.Bold))
+            painter.setPen(QColor(255, 255, 255, round(242 * glow_w)))
+            painter.drawText(br_p, Qt.AlignmentFlag.AlignCenter, lbl)
     painter.restore()
 
 
 def _paint_center_key_glow_above_hands(painter: QPainter, proj: _StageProj, kb_drop: float) -> None:
-    """Paint soft unclipped spotlight halo & star spark around pressed center keys so fingertips never hide G/H."""
-    anim_map = proj.frame.get("key_press_anim") or {}
-    if not anim_map:
-        return
-    sc = proj.sc
-    quad = proj.desk_kb_quad
-    painter.save()
-    for k in EXTENDED_KEYS:
-        code = k["code"]
-        if code not in CENTER_HIGHLIGHT_CODES:
-            continue
-        dep = max(0.0, min(1.0, float(anim_map.get(code, 0.0))))
-        if dep <= 0.10:
-            continue
-        u_mid = float(k["u"]) + float(k["uw"]) * 0.5
-        v_mid = float(k["v"]) + float(k["vh"]) * 0.5
-        bx, by = _bilerp_quad(quad, u_mid, v_mid)
-        px, py = proj.to_px_x(bx), proj.to_px_y(by + kb_drop + 4.2 * dep)
-        is_right = k["side"] == "right"
-        halo_c = QColor(244, 63, 148) if is_right else QColor(251, 191, 36)
-        ring_c = QColor(253, 224, 71) if is_right else QColor(56, 189, 248)
-        r_halo = (20.0 + 7.0 * dep) * sc
-        hg = QRadialGradient(px, py, r_halo)
-        hg.setColorAt(0.0, QColor(halo_c.red(), halo_c.green(), halo_c.blue(), round(155 * dep)))
-        hg.setColorAt(0.52, QColor(ring_c.red(), ring_c.green(), ring_c.blue(), round(78 * dep)))
-        hg.setColorAt(1.0, QColor(ring_c.red(), ring_c.green(), ring_c.blue(), 0))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(hg)
-        painter.drawEllipse(QPointF(px, py), r_halo, r_halo * 0.68)
-        rr = (13.0 + 5.5 * (1.0 - dep)) * sc
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(halo_c.red(), halo_c.green(), halo_c.blue(), round(225 * dep)), max(1.4, 2.2 * sc)))
-        painter.drawEllipse(QPointF(px, py), rr, rr * 0.64)
-        draw_crystal_star(painter, px, py - 9.0 * sc, (5.2 + 2.2 * dep) * sc, dep * 0.85, 2 if not is_right else 0, min(1.0, dep * 1.05))
-    painter.restore()
+    """No-op: Q3 locks keycap glow flush on the keyplate plane strictly BEHIND hands/fingers."""
+    _ = (painter, proj, kb_drop)
+    return
+
+
+def hit_test_stage_desk_key(
+    stage_rect: QRectF,
+    wx: float,
+    wy: float,
+    *,
+    sim: Any,
+    manifest: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Hit-test widget point (wx, wy) against the 104-key desk keyboard quad."""
+    sw, sh = max(1.0, float(stage_rect.width())), max(1.0, float(stage_rect.height()))
+    bnx, bny = sim.widget_to_base_norm(wx - stage_rect.left(), wy - stage_rect.top(), sw, sh)
+    bx, by = bnx * float(sim.base_w), bny * float(sim.base_h)
+    geom = (manifest or {}).get("geometry") or {}
+    quad = _poly_tuples(geom.get("deskKbQuad"), DEFAULT_DESK_KB_QUAD)
+    return hit_test_desk_key(quad, bx, by, resolve_desk_keys(manifest))
 
 
 def paint_desk_keyboard_overlay(

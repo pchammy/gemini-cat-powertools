@@ -749,9 +749,22 @@ def _split_adult_hair_from_arm(
         | ((rgb_i[:, :, 2] - rgb_i[:, :, 0] >= 18) & (sat >= 40) & (val >= 118))
         | ((rgb_i[:, :, 0] - rgb_i[:, :, 1] >= 18) & (rgb_i[:, :, 2] - rgb_i[:, :, 1] >= 18) & (val >= 118))
     )
-    # Exclude grey/white chair bolster slivers below y=575 from BOTH hair and arm
-    is_chair_sliver = (yy >= 575) & (~is_hair_hue) & ((sat < 48) | (val < 110))
-    outer_hair_color = fg & (~in_arm_poly) & (yy <= 680) & is_hair_hue & (~is_skin) & (~is_gold)
+    # Exclude grey/white chair bolster slivers (both lower armrest below y=575 and upper-outer wing triangles y=398..574)
+    is_chair_sliver = (
+        ((yy >= 575) & (~is_hair_hue) & ((sat < 48) | (val < 110)))
+        | (
+            (yy >= 398)
+            & (yy < 575)
+            & (lx < 332.0)
+            & (~is_skin)
+            & (~is_gold)
+            & (
+                ((sat < 46) & (val > 128))
+                | ((hue >= 92) & (hue <= 126) & (sat < 64) & (val < 142))
+            )
+        )
+    )
+    outer_hair_color = fg & (~in_arm_poly) & (yy <= 680) & is_hair_hue & (~is_skin) & (~is_gold) & (~is_chair_sliver)
     hair_dil5 = cv2.dilate(outer_hair_color.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     arm_dil3 = cv2.dilate((fg & in_arm_poly).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     outer_hair_ink = fg & (~in_arm_poly) & (yy <= 680) & hair_dil5 & (~arm_dil3) & (val < 128) & (~is_chair_sliver)
@@ -800,7 +813,7 @@ def _split_adult_hair_from_arm(
     n_h, lbl_h, st_h, _ = cv2.connectedComponentsWithStats(hair_mask.astype(np.uint8), 8)
     hm_clean = np.zeros((H, W), dtype=bool)
     for i in range(1, n_h):
-        if int(st_h[i, cv2.CC_STAT_AREA]) >= 40:
+        if int(st_h[i, cv2.CC_STAT_AREA]) >= 160:
             hm_clean |= (lbl_h == i)
     hm_clean = _fill_local_holes(hm_clean) & fg & ((~in_arm_poly) | border_hair) & (~is_chair_sliver)
 
@@ -1235,20 +1248,28 @@ def extract_v6_layers(
             span = max(1.0, float(y_end - y_start))
             for by in range(y_start, y_end + 1):
                 bt = float(np.clip((by - y_start) / span, 0.0, 1.0))
-                bx0 = int(round(u_xl + (l_xl - u_xl) * bt))
-                bx1 = int(round(u_xr + (l_xr - u_xr) * bt))
+                bt_s = bt * bt * (3.0 - 2.0 * bt)
+                # Slightly round inward near bridge extremes so tail hides smoothly without hard angled notches
+                taper = 4.0 * bt * (1.0 - bt)
+                bx0 = int(round(u_xl + (l_xl - u_xl) * bt_s + 2.0 * taper))
+                bx1 = int(round(u_xr + (l_xr - u_xr) * bt_s - 2.0 * taper))
                 if bx1 > bx0:
                     fill_cols = np.arange(max(0, bx0), min(W, bx1 + 1))
-                    # Only paint synthetic bridge where hidden behind armrest or already inside lower tail gap
                     hidden = is_right_armrest[by, fill_cols]
                     if np.any(hidden):
                         b_cols = fill_cols[hidden]
-                        col_now = np.clip(np.round(u_col * (1.0 - bt) + l_col * bt), 0, 255).astype(np.uint8)
+                        col_now = np.clip(np.round(u_col * (1.0 - bt_s) + l_col * bt_s), 0, 255).astype(np.uint8)
                         tail_rgb[by, b_cols] = col_now
-                        tail_alpha[by, b_cols] = 255.0
+                        # Soft vertical fade toward the very bottom edge to avoid hard polygonal cutoff
+                        edge_a = 255.0 * min(1.0, max(0.0, (y_end - by + 1.0) / 14.0))
+                        tail_alpha[by, b_cols] = np.maximum(tail_alpha[by, b_cols], edge_a)
                         bridge_mask[by, b_cols] = True
-            # Tuck root slightly inward behind the right chair bolster/dress so swaying never exposes a cut end
-            tail_mask = tail_mask | bridge_mask
+            # Tuck root smoothly behind the right chair bolster/dress (blur outer bridge alpha slightly)
+            if np.any(bridge_mask):
+                bm_soft = _blur_mask(bridge_mask.astype(np.float32), 1.4)
+                b_edge = (bm_soft > 0.02) & (~tail_mask) & is_right_armrest
+                tail_alpha[b_edge] = np.maximum(tail_alpha[b_edge], bm_soft[b_edge] * 255.0)
+                tail_mask = tail_mask | bridge_mask
     elif len(ys_tu) > 40:
         # Chibi or fallback: gently extend bottom fur contour strictly down-left behind armrest (zero horizontal slab!)
         u_y1 = int(ys_tu.max())
@@ -1647,7 +1668,7 @@ def extract_v6_layers(
         & (~hands_cut_clean)
         & (~trapped_bg_lower)
         & (~armrest_exclude)
-        & (yy >= head_cut_y - 12)
+        & (yy >= head_cut_y - 26)
     )
     n_tm, lbl_tm, st_tm, _ = cv2.connectedComponentsWithStats(torso_mask_raw.astype(np.uint8), connectivity=8)
     torso_mask = np.zeros((H, W), dtype=bool)
@@ -1656,7 +1677,7 @@ def extract_v6_layers(
         torso_mask = lbl_tm == best_tm
     torso_discarded = torso_mask_raw & (~torso_mask) & fg & (yy <= desk_cut_y + 10) & (~tail_mask) & (~kb_mask)
 
-    torso_fade = np.clip((yy - (head_cut_y - 12.0)) / 10.0, 0.0, 1.0)
+    torso_fade = np.clip((yy - (head_cut_y - 26.0)) / 10.0, 0.0, 1.0)
     torso_rgb = rgb.copy()
     torso_alpha = alpha * _blur_mask(torso_mask.astype(np.float32), 0.7) * torso_fade
 
@@ -1682,11 +1703,29 @@ def extract_v6_layers(
             hand_dil_tight = cv2.dilate(hands_cut_raw.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
             strip_hand_mask = hands_cut_raw | (hand_dil_tight & (~cuff_white_protect) & (~sleeve_protect) & (~cuff_keep_rim))
 
-        # Feather torso_body smoothly under shoulder sockets (16 px ramp) and map idle_hand_L=LEFT, idle_hand_R=RIGHT
+        # Feather torso_body smoothly along the real curved armhole/sleeve seam (no straight vertical knife cut or top flesh spike).
         arm_split_x = 104.0 if not is_chibi else 99.0
-        arm_top_w = np.clip((yy.astype(np.float32) - (head_cut_y - 4.0)) / 14.0, 0.0, 1.0)
-        arm_w_l_char = arm_top_w * np.clip(((mid_x - arm_split_x + 8.0) - xx.astype(np.float32)) / 16.0, 0.0, 1.0)
-        arm_w_r_char = arm_top_w * np.clip((xx.astype(np.float32) - (mid_x + arm_split_x - 8.0)) / 16.0, 0.0, 1.0)
+        if not is_chibi:
+            # Adult bodice hourglass contour relative to mid_x: keeps full opaque bare shoulders / JK collar (zero dark chair bleed-through!).
+            seam_half_w = np.interp(
+                yy.astype(np.float32),
+                [400.0, 425.0, 444.0, 464.0, 495.0, 530.0, 580.0, 640.0, 700.0, 748.0],
+                [92.0,  118.0, 128.0, 128.0, 114.0, 96.0,  90.0,  94.0,  104.0, 116.0],
+            )
+            # Rounded shoulder caps overlapping cleanly on top of 100% opaque torso_body (zero double-fade holes!)
+            cap_dx_l = (xx.astype(np.float32) - 386.0) / 36.0
+            cap_dx_r = (xx.astype(np.float32) - 606.0) / 36.0
+            cap_y_l = 446.0 + np.clip(cap_dx_l * cap_dx_l, 0.0, 2.2) * 10.0
+            cap_y_r = 446.0 + np.clip(cap_dx_r * cap_dx_r, 0.0, 2.2) * 10.0
+            arm_top_l = np.clip((yy.astype(np.float32) - cap_y_l) / 11.0, 0.0, 1.0)
+            arm_top_r = np.clip((yy.astype(np.float32) - cap_y_r) / 11.0, 0.0, 1.0)
+            # Contoured tuck overlap following bodice curve (no ruler-straight vertical seam)
+            arm_w_l_char = arm_top_l * np.clip(((mid_x - seam_half_w + 4.0) - xx.astype(np.float32)) / 10.0, 0.0, 1.0)
+            arm_w_r_char = arm_top_r * np.clip((xx.astype(np.float32) - (mid_x + seam_half_w - 4.0)) / 10.0, 0.0, 1.0)
+        else:
+            arm_top_w = np.clip((yy.astype(np.float32) - (head_cut_y - 4.0)) / 14.0, 0.0, 1.0)
+            arm_w_l_char = arm_top_w * np.clip(((mid_x - arm_split_x + 8.0) - xx.astype(np.float32)) / 16.0, 0.0, 1.0)
+            arm_w_r_char = arm_top_w * np.clip((xx.astype(np.float32) - (mid_x + arm_split_x - 8.0)) / 16.0, 0.0, 1.0)
         hand_ext_l = np.zeros((H, W), dtype=bool)
         hand_ext_r = np.zeros((H, W), dtype=bool)
         if keep_hands:
@@ -1732,8 +1771,18 @@ def extract_v6_layers(
             clean_arm_alpha = np.where((yy >= desk_cut_y - 6) & (np.abs(xx - mid_x) > 195), 0.0, clean_arm_alpha)
         hand_l_alpha = clean_arm_alpha * arm_w_l_char
         hand_r_alpha = clean_arm_alpha * arm_w_r_char
-        torso_cut_l = np.clip(((mid_x - arm_split_x - 8.0) - xx.astype(np.float32)) / 16.0, 0.0, 1.0)
-        torso_cut_r = np.clip((xx.astype(np.float32) - (mid_x + arm_split_x + 8.0)) / 16.0, 0.0, 1.0)
+        if not is_chibi:
+            # Trim outer chair wings cleanly using smooth hourglass curve (ZERO horizontal wing bars at y=392..422!).
+            seam_half_w_trim = np.interp(
+                yy.astype(np.float32),
+                [350.0, 385.0, 410.0, 428.0, 448.0, 468.0, 495.0, 530.0, 580.0, 640.0, 700.0, 748.0],
+                [56.0,  70.0,  96.0,  118.0, 128.0, 128.0, 114.0, 96.0,  90.0,  94.0,  104.0, 116.0],
+            )
+            torso_cut_l = np.clip(((mid_x - seam_half_w_trim - 12.0) - xx.astype(np.float32)) / 8.0, 0.0, 1.0)
+            torso_cut_r = np.clip((xx.astype(np.float32) - (mid_x + seam_half_w_trim + 12.0)) / 8.0, 0.0, 1.0)
+        else:
+            torso_cut_l = np.clip(((mid_x - arm_split_x - 8.0) - xx.astype(np.float32)) / 16.0, 0.0, 1.0)
+            torso_cut_r = np.clip((xx.astype(np.float32) - (mid_x + arm_split_x + 8.0)) / 16.0, 0.0, 1.0)
         if keep_hands:
             torso_cut_l = np.maximum(torso_cut_l, _blur_mask(hand_ext_l.astype(np.float32), 0.7))
             torso_cut_r = np.maximum(torso_cut_r, _blur_mask(hand_ext_r.astype(np.float32), 0.7))
@@ -1754,13 +1803,14 @@ def extract_v6_layers(
             idle_hand_R_rgba = _clean_arm_overlay_artifacts(
                 idle_hand_R_rgba, lm, protect_mask=(hand_ext_r | cuff_white_protect | is_gold_star)
             )
-        # Drop tiny disconnected seam/dust specks AFTER artifact cleanup on both arm layers (adult & chibi)
-        def _drop_tiny_arm_specks(rgba_arr: np.ndarray, min_area: int = 220) -> np.ndarray:
+        # Drop detached tail/chair scraps & tiny dust specks AFTER artifact cleanup on both arm layers (adult & chibi)
+        def _drop_tiny_arm_specks(rgba_arr: np.ndarray, min_area: int = 1500) -> np.ndarray:
             a_arr = rgba_arr[:, :, 3]
             n_ha, lbl_ha, st_ha, _ = cv2.connectedComponentsWithStats((a_arr > 8).astype(np.uint8), connectivity=8)
             if n_ha <= 2:
                 return rgba_arr
-            keep_ha = np.zeros_like(a_arr, dtype=bool)
+            best_hi = 1 + int(np.argmax([st_ha[i, cv2.CC_STAT_AREA] for i in range(1, n_ha)]))
+            keep_ha = lbl_ha == best_hi
             for hi in range(1, n_ha):
                 if int(st_ha[hi, cv2.CC_STAT_AREA]) >= min_area:
                     keep_ha |= (lbl_ha == hi)
@@ -1771,15 +1821,26 @@ def extract_v6_layers(
         idle_hand_R_rgba = _drop_tiny_arm_specks(idle_hand_R_rgba)
         hair_back_rgba = np.zeros((H, W, 4), dtype=np.uint8)
         if not is_chibi:
+            # Fold stripped upper-side hair (y=400..470) into hair_back via the hair splitter so zero hair locks vanish and zero chair wings leak.
+            up_l_a = np.where(yy <= 470, torso_alpha * torso_cut_l, 0.0)
+            up_r_a = np.where(yy <= 470, torso_alpha * torso_cut_r, 0.0)
+            hl_up, _ = _split_adult_hair_from_arm(np.dstack([rgb, np.clip(np.round(up_l_a), 0, 255).astype(np.uint8)]), "L")
+            hr_up, _ = _split_adult_hair_from_arm(np.dstack([rgb, np.clip(np.round(up_r_a), 0, 255).astype(np.uint8)]), "R")
             hl_rgba, idle_hand_L_rgba = _split_adult_hair_from_arm(idle_hand_L_rgba, "L")
             hr_rgba, idle_hand_R_rgba = _split_adult_hair_from_arm(idle_hand_R_rgba, "R")
-            sa_r = hr_rgba[:, :, 3:4].astype(np.float32) / 255.0
-            da_l = hl_rgba[:, :, 3:4].astype(np.float32) / 255.0
-            oa_hb = sa_r + da_l * (1.0 - sa_r)
-            rgb_hb = (hr_rgba[:, :, :3].astype(np.float32) * sa_r + hl_rgba[:, :, :3].astype(np.float32) * da_l * (1.0 - sa_r)) / np.maximum(oa_hb, 1e-6)
-            hair_back_rgba = np.dstack([np.clip(np.round(rgb_hb), 0, 255), np.clip(np.round(oa_hb * 255.0), 0, 255)]).astype(np.uint8)
+            acc_rgb = np.zeros((H, W, 3), dtype=np.float32)
+            acc_a = np.zeros((H, W, 1), dtype=np.float32)
+            for layer_hb in (hl_up, hr_up, hl_rgba, hr_rgba):
+                sa_hb = layer_hb[:, :, 3:4].astype(np.float32) / 255.0
+                out_a_hb = sa_hb + acc_a * (1.0 - sa_hb)
+                acc_rgb = (layer_hb[:, :, :3].astype(np.float32) * sa_hb + acc_rgb * acc_a * (1.0 - sa_hb)) / np.maximum(out_a_hb, 1e-6)
+                acc_a = out_a_hb
+            hair_back_rgba = np.dstack([np.clip(np.round(acc_rgb), 0, 255), np.clip(np.round(acc_a * 255.0), 0, 255)]).astype(np.uint8)
             idle_hand_L_rgba = _shorten_adult_draped_sleeves(idle_hand_L_rgba)
             idle_hand_R_rgba = _shorten_adult_draped_sleeves(idle_hand_R_rgba)
+            # Re-run speck/island cleanup AFTER hair splitting so detached tail-root fragments are removed cleanly
+            idle_hand_L_rgba = _drop_tiny_arm_specks(idle_hand_L_rgba)
+            idle_hand_R_rgba = _drop_tiny_arm_specks(idle_hand_R_rgba)
     else:
         torso_body_rgba = np.dstack([torso_rgb, np.clip(np.round(torso_alpha), 0, 255).astype(np.uint8)])
         idle_hand_L_rgba = np.zeros((H, W, 4), dtype=np.uint8)
@@ -1853,7 +1914,7 @@ def extract_v6_layers(
         for idx_y, y in enumerate(all_ys):
             if y < armrest_top_y:
                 mirror_rx = 2.0 * chair_mid_x - float(smooth_lx[idx_y])
-                if not is_chibi and y >= 445:
+                if not is_chibi and y >= 395:
                     raw_rx[idx_y] = mirror_rx
                 elif y >= t_y0 - 12 or np.any(tail_dil_9[y, int(chair_mid_x + 170):]):
                     raw_rx[idx_y] = max(float(raw_rx[idx_y]), mirror_rx)
@@ -1991,22 +2052,22 @@ def extract_v6_layers(
         inner_bright_specks = (
             chair_full_mask
             & chair_visible
-            & (yy >= 415)
-            & (yy <= desk_cut_y - 10)
-            & (np.abs(xx - chair_mid_x) < 155)
-            & (rgb.min(axis=2) > 155)
+            & (yy >= 390)
+            & (yy <= desk_cut_y - 4)
+            & (np.abs(xx - chair_mid_x) < 175)
+            & (rgb.min(axis=2) > 125)
         )
         if np.any(inner_bright_specks):
             chair_rgb[inner_bright_specks] = grad_rgb[inner_bright_specks]
 
-        # Soft 6 px seam blending ONLY from visible chair pixels (never bleeding white hair/lace!)
+        # Soft 10 px seam blending ONLY from visible chair pixels (never bleeding white hair/lace!)
         dist_vis = cv2.distanceTransform(occluded.astype(np.uint8), cv2.DIST_L2, 3)
-        blend = np.clip((6.0 - dist_vis) / 6.0, 0.0, 1.0)
-        edge_band = occluded & (dist_vis <= 6.0)
+        blend = np.clip((10.0 - dist_vis) / 10.0, 0.0, 1.0)
+        edge_band = occluded & (dist_vis <= 10.0)
         if np.any(edge_band):
             vis_f = chair_visible.astype(np.float32)
-            vis_sum = cv2.GaussianBlur(rgb.astype(np.float32) * vis_f[:, :, None], (9, 9), 2.4)
-            vis_w = np.maximum(1e-4, cv2.GaussianBlur(vis_f, (9, 9), 2.4))
+            vis_sum = cv2.GaussianBlur(rgb.astype(np.float32) * vis_f[:, :, None], (13, 13), 3.2)
+            vis_w = np.maximum(1e-4, cv2.GaussianBlur(vis_f, (13, 13), 3.2))
             blurred_chair = vis_sum / vis_w[:, :, None]
             b_w = blend[edge_band, None] * np.clip(vis_w[edge_band, None], 0.0, 1.0)
             chair_rgb[edge_band] = blurred_chair[edge_band] * b_w + chair_rgb[edge_band] * (1.0 - b_w)
@@ -2056,14 +2117,26 @@ def align_raw_to_master(raw_bgr: np.ndarray, master_bgr: np.ndarray) -> np.ndarr
 
 
 def _fill_kb_bbox_solid(rgba: np.ndarray, bgr: np.ndarray, kb_bbox: List[int]) -> None:
-    """Restore white keycaps inside kb_bbox that edge flood-fill leaked into."""
+    """Restore white keycaps inside kb_bbox without resurrecting exterior white corners outside the trapezoid desk mat."""
     kx0, ky0, kx1, ky1 = [int(v) for v in kb_bbox]
     kx0, ky0 = max(0, kx0), max(0, ky0)
     kx1, ky1 = min(W - 1, kx1), min(H - 1, ky1)
     if kx1 < kx0 or ky1 < ky0:
         return
     sub_a = rgba[ky0:ky1 + 1, kx0:kx1 + 1, 3]
-    fill = sub_a < 255
+    bh, bw = sub_a.shape[:2]
+    holes = (sub_a < 255).astype(np.uint8)
+    if not np.any(holes):
+        return
+    # Only fill enclosed holes (white keycaps) that do NOT touch the left/right edges of the trapezoid crop
+    num, labels = cv2.connectedComponents(holes, connectivity=4)
+    ext_ids = set(np.unique(labels[:, 0]).tolist()) | set(np.unique(labels[:, bw - 1]).tolist())
+    ext_ids.discard(0)
+    if ext_ids:
+        is_ext = np.isin(labels, list(ext_ids))
+        fill = (holes > 0) & (~is_ext)
+    else:
+        fill = holes > 0
     if np.any(fill):
         sub_rgb = cv2.cvtColor(bgr[ky0:ky1 + 1, kx0:kx1 + 1], cv2.COLOR_BGR2RGB)
         rgba[ky0:ky1 + 1, kx0:kx1 + 1, :3][fill] = sub_rgb[fill]
@@ -2374,9 +2447,9 @@ def _clean_posed_torso_cutout(
     o_hsv = cv2.cvtColor(out[:, :, :3], cv2.COLOR_RGB2HSV)
     o_a = out[:, :, 3] > 20
     is_char_prot = is_hair | is_skin | is_gold | is_purple_wall | restored_ruffle
-    # White shoulder puffs & bodice chest remain protected
+    # White shoulder puffs & bodice chest remain protected (tightened so top-right chair wing is not masked)
     is_shoulder_puff = o_a & (o_hsv[:, :, 1] < 54) & (o_hsv[:, :, 2] > 175) & (
-        ((yy >= 445) & (yy <= 525) & (np.abs(xx - mid_x) >= 92) & (np.abs(xx - mid_x) <= 176))
+        ((yy >= 455) & (yy <= 525) & (np.abs(xx - mid_x) >= 92) & (np.abs(xx - mid_x) <= 156))
         | ((np.abs(xx - mid_x) < 110) & (yy >= 415) & (yy <= 560))
     )
     char_wall = is_char_prot | is_shoulder_puff
@@ -2408,18 +2481,33 @@ def _clean_posed_torso_cutout(
     o_a2 = out[:, :, 3] > 20
     wing_bg_cand = (
         o_a2
-        & (yy >= 402)
-        & (yy <= 708)
-        & (np.abs(xx - mid_x) >= 145)
-        & (~char_wall)
+        & (yy >= 400)
+        & (yy <= 748)
+        & (np.abs(xx - mid_x) >= 138)
         & (
-            ((o_hsv[:, :, 1] < 54) & (o_hsv[:, :, 2] > 125))
-            | ((o_hsv[:, :, 0] >= 96) & (o_hsv[:, :, 0] <= 126) & (o_hsv[:, :, 2] < 138))
-            | (o_hsv[:, :, 2] < 80)
+            (
+                (~char_wall)
+                & (
+                    ((o_hsv[:, :, 1] < 62) & (o_hsv[:, :, 2] > 120))
+                    | ((o_hsv[:, :, 0] >= 96) & (o_hsv[:, :, 0] <= 126) & (o_hsv[:, :, 2] < 142))
+                    | (o_hsv[:, :, 2] < 82)
+                )
+            )
+            | (
+                is_cute_fists
+                & (yy <= 454)
+                & (xx >= 650)
+                & (~is_skin)
+                & (~is_gold)
+                & (
+                    (o_hsv[:, :, 1] < 60)
+                    | ((o_hsv[:, :, 0] >= 92) & (o_hsv[:, :, 0] <= 126) & (o_hsv[:, :, 2] < 148))
+                )
+            )
         )
     )
     # Flood from transparent pixels / outer border through wing_bg_cand so inner white dress/lace stays untouched
-    seed_outside = (~o_a2) | (yy == 402) | (yy == 403)
+    seed_outside = (~o_a2) | (yy <= 406)
     n_wb, lbl_wb, _, _ = cv2.connectedComponentsWithStats((wing_bg_cand).astype(np.uint8), 8)
     seed_dil = cv2.dilate(seed_outside.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     drop_wing = np.zeros((H, W), dtype=bool)
@@ -2427,27 +2515,35 @@ def _clean_posed_torso_cutout(
         comp_w = lbl_wb == wi
         if np.any(comp_w & seed_dil):
             drop_wing |= comp_w
-    # Strip dangling pale gray wing rim directly left/right of outer hair curls (y=410..705, |x-mid_x|>=180)
+    # Strip dangling pale gray wing rim directly left/right of outer hair curls (down to bottom sleeve cut)
     wing_outer_strip = (
         o_a2
-        & (yy >= 402)
-        & (yy <= 705)
-        & (np.abs(xx - mid_x) >= 180)
+        & (yy >= 400)
+        & (yy <= 748)
+        & (np.abs(xx - mid_x) >= 158)
         & (~char_wall)
-        & (o_hsv[:, :, 1] < 48)
-        & (o_hsv[:, :, 2] > 130)
+        & (o_hsv[:, :, 1] < 62)
+        & (o_hsv[:, :, 2] > 125)
     )
-    out[drop_wing | wing_outer_strip, 3] = 0
+    desk_bottom_edge = (
+        o_a2
+        & (yy >= 734)
+        & (o_hsv[:, :, 1] < 66)
+        & (o_hsv[:, :, 2] > 92)
+        & (~is_gold)
+        & (~is_skin)
+    )
+    out[drop_wing | wing_outer_strip | desk_bottom_edge, 3] = 0
 
-    # 4. Drop tiny detached dark/gray chair specks (preserve hanging gold sleeve pendants below y=540)
+    # 4. Drop tiny detached dark/gray chair specks and bottom desk-rim wisps (preserve hanging gold sleeve pendants below y=540)
     rem = (out[:, :, 3] > 10).astype(np.uint8)
     n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(rem, 8)
     if n_c > 2:
         for ci in range(1, n_c):
             area = int(st_c[ci, cv2.CC_STAT_AREA])
-            if area < 240:
-                comp = lbl_c == ci
-                if not np.any(comp & is_gold & (yy >= 540)):
+            comp = lbl_c == ci
+            if area < 240 or (area < 420 and np.all(yy[comp] >= 732)) or (area < 1200 and np.all(np.abs(xx[comp] - mid_x) > 180) and np.all(yy[comp] > 600)):
+                if not np.any(comp & (is_gold | is_skin) & (yy >= 540)):
                     out[comp, 3] = 0
     # Soften residual faint gray desk border strip below kb_y0-28 on non-cute poses
     if not is_cute_fists:
@@ -2527,15 +2623,22 @@ def extract_raw_overlays(
         "pose_knead_kb": yy >= pose_y0,
     }
 
+    mouse_grab_right_path = raw_dir / "pose_mouse_grab_right.png"
     mouse_grab_path = raw_dir / "pose_mouse_grab_master.png"
     use_mouse_grab = (not is_chibi) and mouse_grab_path.exists()
     if use_mouse_grab:
         mg_left_tap, mg_right_tap, mg_mouse_center = _extract_mouse_grab_poses(
             load_1024_bgr(mouse_grab_path), master_bgr
         )
+        if mouse_grab_right_path.exists():
+            mg_left_tap, mg_mouse_center = _extract_mouse_grab_right_arm(
+                load_1024_bgr(mouse_grab_right_path), master_bgr, DESK_MOUSE_POS
+            )
+            print(f"Using pose_mouse_grab_right.png for adult pose_left_tap (shifted mouse_center={mg_mouse_center})")
+        else:
+            print(f"Using pose_mouse_grab_master.png for adult pose_left_tap/pose_right_tap (mouse_center={mg_mouse_center})")
         out["pose_left_tap"] = mg_left_tap
         out["pose_right_tap"] = mg_right_tap
-        print(f"Using pose_mouse_grab_master.png for adult pose_left_tap/pose_right_tap (mouse_center={mg_mouse_center})")
 
     for name in RAW_EXPR_NAMES + RAW_POSE_NAMES:
         p = raw_dir / f"{name}.png"
@@ -2577,6 +2680,43 @@ def extract_raw_overlays(
                     255,
                 ).astype(np.uint8)
                 if not is_chibi:
+                    # Rescue raised cat-paw knuckles & ink outlines clipped above curved head_cut_y
+                    fist_zone = (
+                        (yy >= max(0, int(chin_y_f - 12)))
+                        & (yy <= max(0, int(chin_y_f + 78)))
+                        & (np.abs(xx - mid_x) >= 74)
+                        & (np.abs(xx - mid_x) <= 228)
+                    )
+                    fist_skin = (
+                        fist_zone
+                        & (aligned_rgba[:, :, 3] > 120)
+                        & (al_rgb_i[:, :, 0] > 215)
+                        & (al_rgb_i[:, :, 1] > 168)
+                        & (al_rgb_i[:, :, 2] > 142)
+                        & (al_rgb_i[:, :, 0] > al_rgb_i[:, :, 2] + 12)
+                        & (al_hsv[:, :, 1] < 110)
+                    )
+                    fist_ink = (
+                        (cv2.dilate(fist_skin.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
+                        & fist_zone
+                        & (aligned_rgba[:, :, 3] > 120)
+                        & (al_hsv[:, :, 2] < 120)
+                    )
+                    fist_keep = fist_skin | fist_ink
+                    if np.any(fist_keep):
+                        posed_torso[fist_keep, :3] = aligned_rgba[fist_keep, :3]
+                        posed_torso[fist_keep, 3] = 255
+                    # Also strip narrow detached chair gold-trim arcs flanking fists above y=456
+                    gold_arc_mask = (
+                        (yy >= max(0, int(chin_y_f - 18)))
+                        & (yy <= max(0, int(chin_y_f + 92)))
+                        & (np.abs(xx - mid_x) >= 184)
+                        & (al_rgb_i[:, :, 0] < 215)
+                        & (al_rgb_i[:, :, 0] - al_rgb_i[:, :, 2] >= 6)
+                        & (al_hsv[:, :, 1] < 95)
+                        & (~fist_keep)
+                    )
+                    posed_torso[gold_arc_mask, 3] = 0
                     posed_torso = _clean_posed_torso_cutout(posed_torso, aligned_rgba, lm, is_cute_fists=True)
                 out[name] = posed_torso
             else:
@@ -2692,6 +2832,16 @@ def extract_raw_overlays(
                         posed_torso, lm, protect_mask=(kb_hand_fg | is_hand_skin | al_gold | al_white_cuff)
                     )
                     posed_torso = _shorten_adult_draped_sleeves(posed_torso)
+                    # Drop detached tail-root/chair islands on pose overlays (keep main torso/arm CC + >=2000px regions)
+                    pt_a_cc = posed_torso[:, :, 3]
+                    n_pt, lbl_pt, st_pt, _ = cv2.connectedComponentsWithStats((pt_a_cc > 8).astype(np.uint8), connectivity=8)
+                    if n_pt > 2:
+                        best_pt = 1 + int(np.argmax([st_pt[i, cv2.CC_STAT_AREA] for i in range(1, n_pt)]))
+                        keep_pt = lbl_pt == best_pt
+                        for pti in range(1, n_pt):
+                            if int(st_pt[pti, cv2.CC_STAT_AREA]) >= 2000:
+                                keep_pt |= (lbl_pt == pti)
+                        posed_torso[~keep_pt, 3] = 0
                 else:
                     # Drop detached outer dark armrest stubs (y=760..812, |x-mid_x|>235) & tiny cuff/keycap scraps
                     ch_a = posed_torso[:, :, 3].copy()
@@ -2785,28 +2935,30 @@ def build_v6_manifest_meta(lm: Dict[str, Any], form: str = "adult") -> Dict[str,
     else:
         arm_kinematics = {
             "L": {
-                "shoulder": [396.0, 468.0],
-                "elbow": [308.0, 616.0],
-                "wrist": [356.0, 718.0],
-                "upperArmLength": 172.2,
-                "forearmLength": 112.7,
-                "upperArmReach": 182.5,
-                "forearmReach": 152.0,
+                "shoulder": [386.0, 454.0],
+                "elbow": [356.0, 585.0],
+                "wrist": [348.0, 715.0],
+                "upperArmLength": 134.4,
+                "forearmLength": 130.2,
+                "upperArmReach": 152.0,
+                "forearmReach": 168.0,
                 "handLength": 48.0,
-                "idleTarget": [366.0, 755.0],
+                "idleTarget": [366.0, 789.0],
                 "keyboardHome": [392.0, 796.0],
+                "tipRest": [366.0, 789.0],
             },
             "R": {
-                "shoulder": [604.0, 468.0],
-                "elbow": [692.0, 616.0],
-                "wrist": [644.0, 718.0],
-                "upperArmLength": 172.2,
-                "forearmLength": 112.7,
-                "upperArmReach": 182.5,
-                "forearmReach": 152.0,
+                "shoulder": [606.0, 454.0],
+                "elbow": [636.0, 585.0],
+                "wrist": [640.0, 715.0],
+                "upperArmLength": 134.4,
+                "forearmLength": 130.1,
+                "upperArmReach": 152.0,
+                "forearmReach": 168.0,
                 "handLength": 48.0,
-                "idleTarget": [634.0, 755.0],
+                "idleTarget": [620.0, 788.0],
                 "keyboardHome": [608.0, 796.0],
+                "tipRest": [620.0, 788.0],
             },
         }
         hand_style = {
@@ -3045,6 +3197,7 @@ def pack_v6_atlas(
     out_manifest_js: Path,
     meta: Dict[str, Any],
     manifest_var: str = "GeminiCatRigManifest",
+    force_atlas_h: Optional[int] = None,
 ) -> Dict[str, Any]:
     base_crops: Dict[str, Tuple[np.ndarray, Tuple[int, int, int, int]]] = {}
     for name, rgba in layers.items():
@@ -3068,6 +3221,10 @@ def pack_v6_atlas(
             trial_crops[name] = (_scale_crop(c, layer_scale, bleed_px), rect)
         max_y, placements = _pack_rectangles(trial_crops, pad=pad)
         atlas_h = int(np.ceil((max_y + pad) / 16.0) * 16)
+        if force_atlas_h is not None:
+            if atlas_h > force_atlas_h:
+                continue
+            atlas_h = int(force_atlas_h)
         if atlas_h > MAX_ATLAS_H:
             continue
 
@@ -3161,6 +3318,1201 @@ def validate_strict_form(form_dir: Path, is_chibi: bool) -> None:
                 raise ValueError(f"Raw frame too small (<512): {rp} ({im.size})")
 
 
+# ---------------------------------------------------------------------------
+# V7 Lossless Raster Repair + 2x Supersampled Desk / 104-Key KB / Clean Chair
+# ---------------------------------------------------------------------------
+DESK_DRAW_X, DESK_DRAW_Y, DESK_DRAW_W, DESK_DRAW_H = 42.0, 718.0, 940.0, 255.0
+DESK_W, DESK_H = 1024, 278
+DESK_TOP_TL = (100.0, 723.0)
+DESK_TOP_TR = (924.0, 723.0)
+DESK_TOP_BR = (968.0, 916.0)
+DESK_TOP_BL = (56.0, 916.0)
+DESK_PAD_QUAD = [[152.0, 748.0], [900.0, 748.0], [922.0, 882.0], [130.0, 882.0]]
+DESK_KB_QUAD = [[242.0, 748.0], [742.0, 748.0], [762.0, 832.0], [222.0, 832.0]]
+DESK_MOUSE_POS = [878.0, 804.0]
+TOTAL_U_W = 23.0
+TOTAL_U_H = 6.45
+
+
+def build_keys_104() -> List[List[Any]]:
+    """Canonical ANSI 104-key full-size layout: [u, v, uw, vh, code, label, side, group]."""
+    keys: List[List[Any]] = []
+    gap_x, gap_y = 0.04, 0.05
+
+    def add(x_u: float, y_u: float, w_u: float, h_u: float, code: str, label: str, side: str, group: str) -> None:
+        keys.append([
+            round((x_u + gap_x * 0.5) / TOTAL_U_W, 5),
+            round((y_u + gap_y * 0.5) / TOTAL_U_H, 5),
+            round((w_u - gap_x) / TOTAL_U_W, 5),
+            round((h_u - gap_y) / TOTAL_U_H, 5),
+            code, label, side, group,
+        ])
+
+    add(0.0, 0.0, 1.0, 1.0, "Escape", "ESC", "L", "accent")
+    for i, x in enumerate((2.0, 3.0, 4.0, 5.0), 1):
+        add(x, 0.0, 1.0, 1.0, f"F{i}", f"F{i}", "L", "mod")
+    for i, x in enumerate((6.5, 7.5, 8.5, 9.5), 5):
+        add(x, 0.0, 1.0, 1.0, f"F{i}", f"F{i}", "L" if i <= 6 else "R", "fn")
+    for i, x in enumerate((11.0, 12.0, 13.0, 14.0), 9):
+        add(x, 0.0, 1.0, 1.0, f"F{i}", f"F{i}", "R", "mod")
+    add(15.5, 0.0, 1.0, 1.0, "PrintScreen", "PS", "R", "mod")
+    add(16.5, 0.0, 1.0, 1.0, "ScrollLock", "SL", "R", "mod")
+    add(17.5, 0.0, 1.0, 1.0, "Pause", "PB", "R", "mod")
+
+    y1 = 1.45
+    cx = 0.0
+    for code, lbl, w, s, g in (
+        ("Backquote", "`", 1.0, "L", "mod"), ("Digit1", "1", 1.0, "L", "alpha"),
+        ("Digit2", "2", 1.0, "L", "alpha"), ("Digit3", "3", 1.0, "L", "alpha"),
+        ("Digit4", "4", 1.0, "L", "alpha"), ("Digit5", "5", 1.0, "L", "alpha"),
+        ("Digit6", "6", 1.0, "R", "alpha"), ("Digit7", "7", 1.0, "R", "alpha"),
+        ("Digit8", "8", 1.0, "R", "alpha"), ("Digit9", "9", 1.0, "R", "alpha"),
+        ("Digit0", "0", 1.0, "R", "alpha"), ("Minus", "-", 1.0, "R", "alpha"),
+        ("Equal", "=", 1.0, "R", "alpha"), ("Backspace", "BK", 2.0, "R", "mod"),
+    ):
+        add(cx, y1, w, 1.0, code, lbl, s, g)
+        cx += w
+    add(15.5, y1, 1.0, 1.0, "Insert", "INS", "R", "nav")
+    add(16.5, y1, 1.0, 1.0, "Home", "HM", "R", "nav")
+    add(17.5, y1, 1.0, 1.0, "PageUp", "PU", "R", "nav")
+    add(19.0, y1, 1.0, 1.0, "NumLock", "NL", "R", "mod")
+    add(20.0, y1, 1.0, 1.0, "NumpadDivide", "/", "R", "mod")
+    add(21.0, y1, 1.0, 1.0, "NumpadMultiply", "*", "R", "mod")
+    add(22.0, y1, 1.0, 1.0, "NumpadSubtract", "-", "R", "mod")
+
+    y2 = 2.45
+    cx = 0.0
+    for code, lbl, w, s, g in (
+        ("Tab", "TAB", 1.5, "L", "mod"), ("KeyQ", "Q", 1.0, "L", "alpha"),
+        ("KeyW", "W", 1.0, "L", "alpha"), ("KeyE", "E", 1.0, "L", "alpha"),
+        ("KeyR", "R", 1.0, "L", "alpha"), ("KeyT", "T", 1.0, "L", "alpha"),
+        ("KeyY", "Y", 1.0, "R", "alpha"), ("KeyU", "U", 1.0, "R", "alpha"),
+        ("KeyI", "I", 1.0, "R", "alpha"), ("KeyO", "O", 1.0, "R", "alpha"),
+        ("KeyP", "P", 1.0, "R", "alpha"), ("BracketLeft", "[", 1.0, "R", "alpha"),
+        ("BracketRight", "]", 1.0, "R", "alpha"), ("Backslash", "\\", 1.5, "R", "mod"),
+    ):
+        add(cx, y2, w, 1.0, code, lbl, s, g)
+        cx += w
+    add(15.5, y2, 1.0, 1.0, "Delete", "DEL", "R", "nav")
+    add(16.5, y2, 1.0, 1.0, "End", "END", "R", "nav")
+    add(17.5, y2, 1.0, 1.0, "PageDown", "PD", "R", "nav")
+    add(19.0, y2, 1.0, 1.0, "Numpad7", "7", "R", "num")
+    add(20.0, y2, 1.0, 1.0, "Numpad8", "8", "R", "num")
+    add(21.0, y2, 1.0, 1.0, "Numpad9", "9", "R", "num")
+    add(22.0, y2, 1.0, 2.0, "NumpadAdd", "+", "R", "mod")
+
+    y3 = 3.45
+    cx = 0.0
+    for code, lbl, w, s, g in (
+        ("CapsLock", "CAP", 1.75, "L", "mod"), ("KeyA", "A", 1.0, "L", "alpha"),
+        ("KeyS", "S", 1.0, "L", "alpha"), ("KeyD", "D", 1.0, "L", "alpha"),
+        ("KeyF", "F", 1.0, "L", "alpha"), ("KeyG", "G", 1.0, "L", "alpha"),
+        ("KeyH", "H", 1.0, "R", "alpha"), ("KeyJ", "J", 1.0, "R", "alpha"),
+        ("KeyK", "K", 1.0, "R", "alpha"), ("KeyL", "L", 1.0, "R", "alpha"),
+        ("Semicolon", ";", 1.0, "R", "alpha"), ("Quote", "'", 1.0, "R", "alpha"),
+        ("Enter", "ENT", 2.25, "R", "mod"),
+    ):
+        add(cx, y3, w, 1.0, code, lbl, s, g)
+        cx += w
+    add(19.0, y3, 1.0, 1.0, "Numpad4", "4", "R", "num")
+    add(20.0, y3, 1.0, 1.0, "Numpad5", "5", "R", "num")
+    add(21.0, y3, 1.0, 1.0, "Numpad6", "6", "R", "num")
+
+    y4 = 4.45
+    cx = 0.0
+    for code, lbl, w, s, g in (
+        ("ShiftLeft", "SHF", 2.25, "L", "mod"), ("KeyZ", "Z", 1.0, "L", "alpha"),
+        ("KeyX", "X", 1.0, "L", "alpha"), ("KeyC", "C", 1.0, "L", "alpha"),
+        ("KeyV", "V", 1.0, "L", "alpha"), ("KeyB", "B", 1.0, "L", "alpha"),
+        ("KeyN", "N", 1.0, "R", "alpha"), ("KeyM", "M", 1.0, "R", "alpha"),
+        ("Comma", ",", 1.0, "R", "alpha"), ("Period", ".", 1.0, "R", "alpha"),
+        ("Slash", "/", 1.0, "R", "alpha"), ("ShiftRight", "SHF", 2.75, "R", "mod"),
+    ):
+        add(cx, y4, w, 1.0, code, lbl, s, g)
+        cx += w
+    add(16.5, y4, 1.0, 1.0, "ArrowUp", "UP", "R", "nav")
+    add(19.0, y4, 1.0, 1.0, "Numpad1", "1", "R", "num")
+    add(20.0, y4, 1.0, 1.0, "Numpad2", "2", "R", "num")
+    add(21.0, y4, 1.0, 1.0, "Numpad3", "3", "R", "num")
+    add(22.0, y4, 1.0, 2.0, "NumpadEnter", "EN", "R", "accent")
+
+    y5 = 5.45
+    cx = 0.0
+    for code, lbl, w, s, g in (
+        ("ControlLeft", "CTL", 1.25, "L", "mod"), ("MetaLeft", "WIN", 1.25, "L", "mod"),
+        ("AltLeft", "ALT", 1.25, "L", "mod"), ("Space", "", 6.25, "L", "alpha"),
+        ("AltRight", "ALT", 1.25, "R", "mod"), ("MetaRight", "WIN", 1.25, "R", "mod"),
+        ("ContextMenu", "MNU", 1.25, "R", "mod"), ("ControlRight", "CTL", 1.25, "R", "mod"),
+    ):
+        add(cx, y5, w, 1.0, code, lbl, s, g)
+        cx += w
+    add(15.5, y5, 1.0, 1.0, "ArrowLeft", "LT", "R", "nav")
+    add(16.5, y5, 1.0, 1.0, "ArrowDown", "DN", "R", "nav")
+    add(17.5, y5, 1.0, 1.0, "ArrowRight", "RT", "R", "nav")
+    add(19.0, y5, 2.0, 1.0, "Numpad0", "0", "R", "num")
+    add(21.0, y5, 1.0, 1.0, "NumpadDecimal", ".", "R", "num")
+
+    assert len(keys) == 104, f"Expected 104 keys, got {len(keys)}"
+    return keys
+
+
+def _draw_four_point_star(
+    draw: Any, cx: float, cy: float, rx: float, ry: float,
+    fill: Tuple[int, int, int, int], outline: Optional[Tuple[int, int, int, int]] = None,
+    width: int = 2, pinch: float = 0.24,
+) -> None:
+    import math
+    pts = [
+        (
+            cx + math.cos(k * math.pi / 4.0 - math.pi / 2.0) * rx * (1.0 if k % 2 == 0 else pinch),
+            cy + math.sin(k * math.pi / 4.0 - math.pi / 2.0) * ry * (1.0 if k % 2 == 0 else pinch),
+        )
+        for k in range(8)
+    ]
+    draw.polygon(pts, fill=fill)
+    if outline is not None and width > 0:
+        draw.line(pts + [pts[0]], fill=outline, width=width, joint="curve")
+
+
+def _stage_to_desk(x: float, y: float, ss: float = 2.0) -> Tuple[float, float]:
+    return (((x - DESK_DRAW_X) / DESK_DRAW_W) * DESK_W * ss, ((y - DESK_DRAW_Y) / DESK_DRAW_H) * DESK_H * ss)
+
+
+def _lerp_quad_pt(tl, tr, br, bl, u: float, v: float) -> Tuple[float, float]:
+    tx, ty = tl[0] + (tr[0] - tl[0]) * u, tl[1] + (tr[1] - tl[1]) * u
+    bx, by = bl[0] + (br[0] - bl[0]) * u, bl[1] + (br[1] - bl[1]) * u
+    return (tx + (bx - tx) * v, ty + (by - ty) * v)
+
+
+def _build_desk_variant(dark: bool) -> np.ndarray:
+    """2x-supersampled wide flat-perspective cel-shaded desk matching existing anime border & apron."""
+    import math
+    from PIL import ImageDraw, ImageFilter
+
+    ss = 2
+    cw, ch = DESK_W * ss, DESK_H * ss
+    im = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(im)
+
+    if dark:
+        ink = (26, 22, 46, 255)
+        top_hi, top_lo = (72, 76, 114), (56, 60, 94)
+        rim_top, rim_front = (64, 68, 106, 255), (48, 52, 86, 255)
+        gold_hi, gold_lo, gold_ink = (212, 178, 116, 255), (164, 132, 78, 255), (54, 42, 44, 255)
+        apron_top, apron_bot, apron_line = (42, 45, 76), (29, 32, 58), (176, 146, 94, 200)
+        star_fill = (212, 182, 124, 235)
+        mat_hi, mat_lo = (48, 51, 84), (39, 41, 70)
+        mat_border, mat_stitch, mat_shadow = (102, 100, 152, 230), (146, 138, 198, 115), (16, 18, 34, 88)
+    else:
+        ink = (70, 56, 98, 255)
+        top_hi, top_lo = (247, 245, 255), (232, 227, 249)
+        rim_top, rim_front = (210, 201, 236, 255), (186, 176, 222, 255)
+        gold_hi, gold_lo, gold_ink = (242, 214, 162, 255), (210, 176, 118, 255), (128, 98, 76, 255)
+        apron_top, apron_bot, apron_line = (66, 68, 114), (48, 50, 88), (218, 188, 132, 215)
+        star_fill = (240, 210, 154, 250)
+        mat_hi, mat_lo = (224, 216, 246), (206, 196, 236)
+        mat_border, mat_stitch, mat_shadow = (158, 144, 206, 235), (250, 247, 255, 165), (98, 84, 146, 48)
+
+    tl = _stage_to_desk(*DESK_TOP_TL, ss)
+    tr = _stage_to_desk(*DESK_TOP_TR, ss)
+    br = _stage_to_desk(*DESK_TOP_BR, ss)
+    bl = _stage_to_desk(*DESK_TOP_BL, ss)
+
+    def _rounded_trap(t_l, t_r, b_r, b_l, r_px: float, segs: int = 10):
+        out = []
+        for cur, prv, nxt in ((t_l, b_l, t_r), (t_r, t_l, b_r), (b_r, t_r, b_l), (b_l, b_r, t_l)):
+            vp, vn = (prv[0] - cur[0], prv[1] - cur[1]), (nxt[0] - cur[0], nxt[1] - cur[1])
+            lp, ln = max(1e-3, math.hypot(*vp)), max(1e-3, math.hypot(*vn))
+            rp, rn = min(r_px, lp * 0.25), min(r_px, ln * 0.25)
+            p1 = (cur[0] + vp[0] / lp * rp, cur[1] + vp[1] / lp * rp)
+            p2 = (cur[0] + vn[0] / ln * rn, cur[1] + vn[1] / ln * rn)
+            for s in range(segs + 1):
+                t = s / segs
+                u = 1.0 - t
+                out.append((u * u * p1[0] + 2 * u * t * cur[0] + t * t * p2[0], u * u * p1[1] + 2 * u * t * cur[1] + t * t * p2[1]))
+        return out
+
+    ap_y0, ap_y1 = br[1] + 20 * ss, br[1] + 54 * ss
+    ap_l0, ap_r0 = bl[0] + 18 * ss, br[0] - 18 * ss
+    ap_poly = [
+        (ap_l0, ap_y0), (ap_r0, ap_y0), (ap_r0 - 20 * ss, ap_y1), (ap_r0 - 44 * ss, ap_y1),
+        (ap_r0 - 48 * ss, ap_y1 - 4 * ss), (ap_l0 + 48 * ss, ap_y1 - 4 * ss),
+        (ap_l0 + 44 * ss, ap_y1), (ap_l0 + 20 * ss, ap_y1),
+    ]
+    ap_mask = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(ap_mask).polygon(ap_poly, fill=255)
+    ap_arr = np.zeros((ch, cw, 4), dtype=np.uint8)
+    y_idx = np.arange(ch, dtype=np.float32)
+    gt = np.clip((y_idx - ap_y0) / max(1.0, ap_y1 - ap_y0), 0.0, 1.0)[:, None]
+    for ci in range(3):
+        ap_arr[:, :, ci] = np.clip(apron_top[ci] * (1.0 - gt) + apron_bot[ci] * gt, 0, 255).astype(np.uint8)
+    ap_arr[:, :, 3] = 255
+    im.paste(Image.fromarray(ap_arr, "RGBA"), (0, 0), ap_mask)
+    draw.line(ap_poly + [ap_poly[0]], fill=ink, width=4, joint="curve")
+
+    in_ap = [(ap_l0 + 42 * ss, ap_y0 + 10 * ss), (ap_r0 - 42 * ss, ap_y0 + 10 * ss), (ap_r0 - 52 * ss, ap_y1 - 8 * ss), (ap_l0 + 52 * ss, ap_y1 - 8 * ss)]
+    draw.line(in_ap + [in_ap[0]], fill=apron_line, width=3, joint="curve")
+    star_cy = ap_y0 + 20 * ss
+    for sx, sr_x, sr_y, dy_s in (
+        (ap_l0 + 68 * ss, 7, 8, 0), (ap_l0 + 92 * ss, 4, 4.5, -3), (ap_l0 + 108 * ss, 3.5, 4, 3),
+        (ap_r0 - 68 * ss, 7, 8, 0), (ap_r0 - 92 * ss, 4, 4.5, -3), (ap_r0 - 108 * ss, 3.5, 4, 3),
+    ):
+        _draw_four_point_star(draw, sx, star_cy + dy_s * ss, sr_x * ss, sr_y * ss, star_fill)
+
+    outer_pts = _rounded_trap(tl, tr, br, bl, 34 * ss)
+    gold_lip_pts = [(p[0], p[1] + 22 * ss) for p in outer_pts]
+    lav_lip_pts = [(p[0], p[1] + 13 * ss) for p in outer_pts]
+    draw.polygon(gold_lip_pts, fill=gold_lo, outline=ink)
+    draw.line(gold_lip_pts + [gold_lip_pts[0]], fill=ink, width=4, joint="curve")
+    draw.polygon(lav_lip_pts, fill=rim_front)
+    draw.rectangle([bl[0] + 18 * ss, br[1] + 13 * ss, br[0] - 18 * ss, br[1] + 18 * ss], fill=gold_hi)
+    draw.line(lav_lip_pts + [lav_lip_pts[0]], fill=ink, width=3, joint="curve")
+
+    top_mask = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(top_mask).polygon(outer_pts, fill=255)
+    top_arr = np.zeros((ch, cw, 4), dtype=np.uint8)
+    gt_top = np.clip((y_idx - tl[1]) / max(1.0, bl[1] - tl[1]), 0.0, 1.0)[:, None]
+    for ci in range(3):
+        top_arr[:, :, ci] = np.clip(top_hi[ci] * (1.0 - gt_top) + top_lo[ci] * gt_top, 0, 255).astype(np.uint8)
+    top_arr[:, :, 3] = 255
+    im.paste(Image.fromarray(top_arr, "RGBA"), (0, 0), top_mask)
+    bevel_pts = _rounded_trap((tl[0] + 8 * ss, tl[1] + 5 * ss), (tr[0] - 8 * ss, tr[1] + 5 * ss), (br[0] - 10 * ss, br[1] - 6 * ss), (bl[0] + 10 * ss, bl[1] - 6 * ss), 28 * ss)
+    draw.line(outer_pts + [outer_pts[0]], fill=ink, width=5, joint="curve")
+
+    gtl, gtr = _lerp_quad_pt(tl, tr, br, bl, 0.026, 0.048), _lerp_quad_pt(tl, tr, br, bl, 0.974, 0.048)
+    gbr, gbl = _lerp_quad_pt(tl, tr, br, bl, 0.974, 0.946), _lerp_quad_pt(tl, tr, br, bl, 0.026, 0.946)
+    notch = 26 * ss
+    frame_pts = []
+    for cur, prv, nxt in ((gtl, gbl, gtr), (gtr, gtl, gbr), (gbr, gtr, gbl), (gbl, gbr, gtl)):
+        vp, vn = (prv[0] - cur[0], prv[1] - cur[1]), (nxt[0] - cur[0], nxt[1] - cur[1])
+        lp, ln = max(1e-3, math.hypot(*vp)), max(1e-3, math.hypot(*vn))
+        p1 = (cur[0] + vp[0] / lp * notch * 1.15, cur[1] + vp[1] / lp * notch * 0.72)
+        p2 = (cur[0] + vn[0] / ln * notch * 1.15, cur[1] + vn[1] / ln * notch * 0.72)
+        mid_in = (cur[0] + (vp[0] / lp + vn[0] / ln) * notch * 0.56, cur[1] + (vp[1] / lp + vn[1] / ln) * notch * 0.36)
+        for s in range(11):
+            t = s / 10.0
+            u = 1.0 - t
+            frame_pts.append((u * u * p1[0] + 2 * u * t * mid_in[0] + t * t * p2[0], u * u * p1[1] + 2 * u * t * mid_in[1] + t * t * p2[1]))
+    draw.line(frame_pts + [frame_pts[0]], fill=gold_ink, width=9, joint="curve")
+    draw.line(frame_pts + [frame_pts[0]], fill=gold_hi, width=5, joint="curve")
+    draw.line(bevel_pts + [bevel_pts[0]], fill=rim_top, width=3, joint="curve")
+    for u_s, v_s, rx_s, ry_s in ((0.019, 0.072, 8.5, 5.5), (0.981, 0.072, 8.5, 5.5), (0.981, 0.916, 9.5, 6), (0.019, 0.916, 9.5, 6)):
+        sx, sy = _lerp_quad_pt(tl, tr, br, bl, u_s, v_s)
+        _draw_four_point_star(draw, sx, sy, rx_s * ss, ry_s * ss, gold_hi, gold_ink, 2)
+
+    p_tl, p_tr, p_br, p_bl = [_stage_to_desk(px, py, ss) for px, py in DESK_PAD_QUAD]
+    mat_pts = _rounded_trap(p_tl, p_tr, p_br, p_bl, 14 * ss)
+    sh_layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    ImageDraw.Draw(sh_layer).polygon([(p[0], p[1] + 4 * ss) for p in mat_pts], fill=mat_shadow)
+    im = Image.alpha_composite(im, sh_layer.filter(ImageFilter.GaussianBlur(radius=3 * ss)))
+    mat_mask = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(mat_mask).polygon(mat_pts, fill=255)
+    mat_arr = np.zeros((ch, cw, 4), dtype=np.uint8)
+    gm = np.clip((y_idx - p_tl[1]) / max(1.0, p_bl[1] - p_tl[1]), 0.0, 1.0)[:, None]
+    for ci in range(3):
+        mat_arr[:, :, ci] = np.clip(mat_hi[ci] * (1.0 - gm) + mat_lo[ci] * gm, 0, 255).astype(np.uint8)
+    mat_arr[:, :, 3] = 255
+    im.paste(Image.fromarray(mat_arr, "RGBA"), (0, 0), mat_mask)
+    draw = ImageDraw.Draw(im)
+    draw.line(mat_pts + [mat_pts[0]], fill=mat_border, width=4, joint="curve")
+    st_pts = _rounded_trap(
+        _lerp_quad_pt(p_tl, p_tr, p_br, p_bl, 0.008, 0.042), _lerp_quad_pt(p_tl, p_tr, p_br, p_bl, 0.992, 0.042),
+        _lerp_quad_pt(p_tl, p_tr, p_br, p_bl, 0.992, 0.958), _lerp_quad_pt(p_tl, p_tr, p_br, p_bl, 0.008, 0.958),
+        10 * ss,
+    )
+    for i in range(0, len(st_pts), 2):
+        draw.line([st_pts[i], st_pts[(i + 1) % len(st_pts)]], fill=mat_stitch, width=2)
+    mx_s, my_s = _lerp_quad_pt(p_tl, p_tr, p_br, p_bl, 0.972, 0.87)
+    _draw_four_point_star(draw, mx_s, my_s, 6 * ss, 4.5 * ss, star_fill)
+    return np.array(im.resize((DESK_W, DESK_H), Image.Resampling.LANCZOS), dtype=np.uint8)
+
+
+def _build_full104_keyboard_1024(keys104: List[List[Any]]) -> np.ndarray:
+    """2x-supersampled dreamy anime 104-key full-size mechanical keyboard homography-warped to DESK_KB_QUAD."""
+    from PIL import ImageDraw, ImageFilter, ImageFont
+
+    dreamy_src = DEFAULT_SOURCES_DIR / "props" / "dreamy_104_kb.png"
+    if dreamy_src.exists():
+        rgba = np.array(Image.open(dreamy_src).convert("RGBA"), dtype=np.uint8)
+        ch, cw = rgba.shape[:2]
+        # Plate inner corners measured on dreamy_104_kb.png (1263x376 tight bezel crop; ANSI 104 grid verified <0.5px drift)
+        ix0, ix1, iy0, iy1 = 18.0, float(cw) - 21.0, 20.0, float(ch) - 21.0
+        ss = 2
+        src_pts = np.array([[ix0, iy0], [ix1, iy0], [ix1, iy1], [ix0, iy1]], dtype=np.float32)
+        dst_pts = np.array([[x * ss, y * ss] for x, y in DESK_KB_QUAD], dtype=np.float32)
+        H_mat = cv2.getPerspectiveTransform(src_pts, dst_pts)
+        warped_2x = cv2.warpPerspective(
+            rgba, H_mat, (W * ss, H * ss),
+            flags=cv2.INTER_LANCZOS4,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0, 0),
+        )
+        bezel_pts = np.array([[[0.0, 0.0], [cw - 1.0, 0.0], [cw - 1.0, ch - 1.0], [0.0, ch - 1.0]]], dtype=np.float32)
+        ctl, ctr, cbr, cbl = cv2.perspectiveTransform(bezel_pts, H_mat)[0]
+        base_2x = Image.new("RGBA", (W * ss, H * ss), (0, 0, 0, 0))
+        sh_2x = Image.new("RGBA", (W * ss, H * ss), (0, 0, 0, 0))
+        ImageDraw.Draw(sh_2x).polygon(
+            [(ctl[0] - 2, ctl[1] + 20), (ctr[0] + 2, ctr[1] + 20), (cbr[0] + 6, cbr[1] + 30), (cbl[0] - 6, cbl[1] + 30)],
+            fill=(96, 78, 146, 72),
+        )
+        base_2x = Image.alpha_composite(base_2x, sh_2x.filter(ImageFilter.GaussianBlur(radius=7)))
+        bd = ImageDraw.Draw(base_2x)
+        ink = (128, 112, 168, 255)
+        lip_h = 15
+        side_poly = [
+            (cbl[0] + 5, cbl[1] - 10), (cbr[0] - 5, cbr[1] - 10),
+            (cbr[0] - 5, cbr[1] + lip_h - 6), (cbr[0] - 15, cbr[1] + lip_h),
+            (cbl[0] + 15, cbl[1] + lip_h), (cbl[0] + 5, cbl[1] + lip_h - 6),
+        ]
+        bd.polygon(side_poly, fill=(214, 206, 238, 255))
+        bd.line(side_poly + [side_poly[0]], fill=ink, width=3, joint="curve")
+        bd.line([(cbl[0] + 14, cbl[1] + 4), (cbr[0] - 14, cbr[1] + 4)], fill=(244, 240, 255, 235), width=3)
+        return np.array(
+            Image.alpha_composite(base_2x, Image.fromarray(warped_2x, "RGBA")).resize((W, H), Image.Resampling.LANCZOS),
+            dtype=np.uint8,
+        )
+
+    u_px_w, u_px_h = 56.0, 38.0
+    plate_w, plate_h = int(round(TOTAL_U_W * u_px_w)), int(round(TOTAL_U_H * u_px_h))
+    pad_l, pad_r, pad_t, pad_b = 26, 26, 20, 22
+    fw, fh = plate_w + pad_l + pad_r, plate_h + pad_t + pad_b
+
+    flat = Image.new("RGBA", (fw, fh), (0, 0, 0, 0))
+    d = ImageDraw.Draw(flat)
+    ink = (68, 52, 98, 255)
+    ch_arr = np.zeros((fh, fw, 4), dtype=np.uint8)
+    gy = np.linspace(0.0, 1.0, fh, dtype=np.float32)[:, None]
+    for ci in range(3):
+        ch_arr[:, :, ci] = np.clip((252, 250, 255)[ci] * (1.0 - gy) + (232, 226, 248)[ci] * gy, 0, 255).astype(np.uint8)
+    ch_arr[:, :, 3] = 255
+    ch_mask = Image.new("L", (fw, fh), 0)
+    ImageDraw.Draw(ch_mask).rounded_rectangle([2, 2, fw - 3, fh - 3], radius=18, fill=255)
+    flat.paste(Image.fromarray(ch_arr, "RGBA"), (0, 0), ch_mask)
+    d.rounded_rectangle([2, 2, fw - 3, fh - 3], radius=18, outline=ink, width=4)
+    d.rounded_rectangle([pad_l - 8, pad_t - 7, pad_l + plate_w + 8, pad_t + plate_h + 7], radius=10, fill=(198, 190, 226, 255), outline=(176, 166, 212, 255), width=3)
+    d.line([pad_l, pad_t + int(1.22 * u_px_h), pad_l + plate_w, pad_t + int(1.22 * u_px_h)], fill=(182, 173, 214, 220), width=2)
+    for li, lx in enumerate((pad_l + int(19.6 * u_px_w), pad_l + int(20.6 * u_px_w), pad_l + int(21.6 * u_px_w))):
+        d.ellipse([lx - 4, pad_t + int(0.45 * u_px_h) - 4, lx + 4, pad_t + int(0.45 * u_px_h) + 4], fill=(147, 197, 253, 255) if li == 0 else (214, 206, 238, 255), outline=ink, width=1)
+    _draw_four_point_star(d, pad_l + int(18.85 * u_px_w), pad_t + int(0.46 * u_px_h), 7.5, 6.5, (238, 208, 148, 255), (146, 114, 80, 255), 1)
+
+    pal = {
+        "alpha":  ((255, 253, 255, 255), (240, 236, 250, 255), (200, 192, 228, 255), (96, 80, 134, 235)),
+        "num":    ((253, 251, 255, 255), (236, 231, 249, 255), (194, 185, 226, 255), (92, 76, 130, 235)),
+        "mod":    ((214, 206, 240, 255), (190, 178, 226, 255), (150, 136, 196, 255), (70, 54, 108, 245)),
+        "fn":     ((232, 226, 248, 255), (210, 201, 238, 255), (168, 156, 208, 255), (78, 62, 118, 240)),
+        "nav":    ((224, 214, 246, 255), (200, 188, 234, 255), (158, 144, 204, 255), (74, 58, 114, 240)),
+        "accent": ((196, 224, 252, 255), (156, 196, 242, 255), (118, 154, 208, 255), (56, 70, 120, 250)),
+    }
+    try:
+        font_sm = ImageFont.truetype(r"C:\Windows\Fonts\segoeuib.ttf", 14)
+        font_xs = ImageFont.truetype(r"C:\Windows\Fonts\segoeuib.ttf", 11)
+    except Exception:
+        font_sm = font_xs = ImageFont.load_default()
+
+    for (u0, v0, uw, vh, code, label, _side, group) in keys104:
+        x0, y0 = pad_l + u0 * plate_w + 1.5, pad_t + v0 * plate_h + 1.2
+        x1, y1 = pad_l + (u0 + uw) * plate_w - 1.5, pad_t + (v0 + vh) * plate_h - 1.2
+        top_c, mid_c, skirt_c, txt_c = pal.get(group, pal["alpha"])
+        if code == "Escape":
+            top_c, mid_c, skirt_c, txt_c = (182, 222, 252, 255), (138, 190, 242, 255), (104, 148, 204, 255), (46, 58, 108, 255)
+        elif code == "NumpadEnter":
+            top_c, mid_c, skirt_c, txt_c = (212, 196, 246, 255), (182, 160, 228, 255), (142, 122, 188, 255), (66, 48, 106, 255)
+        d.rounded_rectangle([x0, y0 + 3, x1, y1 + 1], radius=6, fill=skirt_c, outline=ink, width=2)
+        d.rounded_rectangle([x0 + 1, y0, x1 - 1, y1 - 5], radius=5, fill=mid_c, outline=ink, width=2)
+        d.rounded_rectangle([x0 + 4, y0 + 2, x1 - 4, y1 - 10], radius=3, fill=top_c)
+        if code == "Space":
+            cx_sp, cy_sp = (x0 + x1) * 0.5, (y0 + y1 - 8) * 0.5
+            d.rounded_rectangle([cx_sp - 42, cy_sp - 2, cx_sp + 42, cy_sp + 2], radius=2, fill=(186, 174, 226, 220))
+        elif label in ("UP", "DN", "LT", "RT"):
+            cx_a, cy_a, r_a = (x0 + x1) * 0.5, (y0 + y1 - 8) * 0.5, 6.0
+            tri = {
+                "UP": [(cx_a, cy_a - r_a), (cx_a - r_a, cy_a + r_a * 0.8), (cx_a + r_a, cy_a + r_a * 0.8)],
+                "DN": [(cx_a, cy_a + r_a), (cx_a - r_a, cy_a - r_a * 0.8), (cx_a + r_a, cy_a - r_a * 0.8)],
+                "LT": [(cx_a - r_a, cy_a), (cx_a + r_a * 0.8, cy_a - r_a), (cx_a + r_a * 0.8, cy_a + r_a)],
+                "RT": [(cx_a + r_a, cy_a), (cx_a - r_a * 0.8, cy_a - r_a), (cx_a - r_a * 0.8, cy_a + r_a)],
+            }[label]
+            d.polygon(tri, fill=txt_c)
+        elif label:
+            uf = font_xs if len(label) >= 3 else font_sm
+            bb = d.textbbox((0, 0), label, font=uf)
+            d.text(((x0 + x1 - (bb[2] - bb[0])) * 0.5 - bb[0], (y0 + y1 - 8 - (bb[3] - bb[1])) * 0.5 - bb[1]), label, font=uf, fill=txt_c)
+
+    ss = 2
+    src_pts = np.array([[pad_l, pad_t], [pad_l + plate_w, pad_t], [pad_l + plate_w, pad_t + plate_h], [pad_l, pad_t + plate_h]], dtype=np.float32)
+    dst_pts = np.array([[x * ss, y * ss] for x, y in DESK_KB_QUAD], dtype=np.float32)
+    H_mat = cv2.getPerspectiveTransform(src_pts, dst_pts)
+    warped_2x = cv2.warpPerspective(np.array(flat, dtype=np.uint8), H_mat, (W * ss, H * ss), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+    ctl, ctr, cbr, cbl = cv2.perspectiveTransform(np.array([[[2, 2], [fw - 3, 2], [fw - 3, fh - 3], [2, fh - 3]]], dtype=np.float32), H_mat)[0]
+
+    base_2x = Image.new("RGBA", (W * ss, H * ss), (0, 0, 0, 0))
+    sh_2x = Image.new("RGBA", (W * ss, H * ss), (0, 0, 0, 0))
+    ImageDraw.Draw(sh_2x).polygon([(ctl[0] - 2, ctl[1] + 22), (ctr[0] + 2, ctr[1] + 22), (cbr[0] + 4, cbr[1] + 34), (cbl[0] - 4, cbl[1] + 34)], fill=(68, 56, 114, 92))
+    base_2x = Image.alpha_composite(base_2x, sh_2x.filter(ImageFilter.GaussianBlur(radius=6)))
+    bd = ImageDraw.Draw(base_2x)
+    lip_h = 18
+    side_poly = [(cbl[0] + 6, cbl[1] - 10), (cbr[0] - 6, cbr[1] - 10), (cbr[0] - 6, cbr[1] + lip_h - 6), (cbr[0] - 16, cbr[1] + lip_h), (cbl[0] + 16, cbl[1] + lip_h), (cbl[0] + 6, cbl[1] + lip_h - 6)]
+    bd.polygon(side_poly, fill=(196, 186, 226, 255), outline=ink)
+    bd.line(side_poly + [side_poly[0]], fill=ink, width=4, joint="curve")
+    bd.line([(cbl[0] + 14, cbl[1] + 4), (cbr[0] - 14, cbr[1] + 4)], fill=(242, 236, 255, 255), width=3)
+    return np.array(Image.alpha_composite(base_2x, Image.fromarray(warped_2x, "RGBA")).resize((W, H), Image.Resampling.LANCZOS), dtype=np.uint8)
+
+
+def _catmull_rom_chain(pts: List[Tuple[float, float]], samples_per_seg: int = 10) -> List[Tuple[float, float]]:
+    if len(pts) < 2:
+        return pts
+    ext = [pts[0]] + pts + [pts[-1]]
+    out: List[Tuple[float, float]] = []
+    for i in range(1, len(ext) - 2):
+        p0, p1, p2, p3 = ext[i - 1], ext[i], ext[i + 1], ext[i + 2]
+        for s in range(samples_per_seg):
+            t = s / float(samples_per_seg)
+            t2, t3 = t * t, t * t * t
+            x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3)
+            y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+            out.append((x, y))
+    out.append(pts[-1])
+    return out
+
+
+def _build_clean_chair_back_1024(master_bgr: np.ndarray) -> np.ndarray:
+    """2x-supersampled spotless diamond-quilted gaming chair + authentic lowered/tucked armrests."""
+    import math
+    from PIL import ImageDraw
+
+    # Always source the clean dark-slate armrest pad from v6-adult master when available (identical shared chair!).
+    adult_master_path = DEFAULT_SOURCES_DIR / "v6-adult" / "master_idle.png"
+    arm_src_bgr = load_1024_bgr(adult_master_path) if adult_master_path.exists() else master_bgr
+    master_rgb = cv2.cvtColor(arm_src_bgr, cv2.COLOR_BGR2RGB)
+    ss = 2
+    cw, ch = W * ss, H * ss
+    im = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    chair_cx = 496.0 * ss
+
+    outer_l_smooth = _catmull_rom_chain([
+        (496.0, 92.0), (444.0, 95.0), (402.0, 109.0), (376.0, 142.0),
+        (356.0, 200.0), (320.0, 258.0), (264.0, 310.0), (242.0, 358.0),
+        (246.0, 408.0), (264.0, 468.0), (271.0, 535.0), (268.0, 610.0),
+        (270.0, 678.0), (278.0, 728.0),
+    ], 10)
+
+    def _offset_inward(chain: List[Tuple[float, float]], is_left: bool):
+        gold_pts, navy_pts = [], []
+        for px, py in chain:
+            if py < 238.0:
+                w_b = w_g = 0.0
+            else:
+                tw = min(1.0, (py - 238.0) / 68.0)
+                tw = tw * tw * (3.0 - 2.0 * tw)
+                w_b, w_g = 31.0 * tw, 8.5 * tw
+            sgn = 1.0 if is_left else -1.0
+            extra = 3.0 * math.exp(-((py - 365.0) / 65.0) ** 2)
+            gold_pts.append((px + sgn * (w_b + extra), py))
+            navy_pts.append((px + sgn * (w_b + extra + w_g), py))
+        return gold_pts, navy_pts
+
+    outer_r_smooth = [(992.0 - px, py) for px, py in reversed(outer_l_smooth)]
+    gold_l, navy_l = _offset_inward(outer_l_smooth, True)
+    gold_r = [(992.0 - px, py) for px, py in reversed(gold_l)]
+    navy_r = [(992.0 - px, py) for px, py in reversed(navy_l)]
+    outer_poly = [(px * ss, py * ss) for px, py in (outer_l_smooth + outer_r_smooth)]
+    bolster_poly = [(px * ss, py * ss) for px, py in (gold_l + gold_r)]
+    navy_poly = [(px * ss, py * ss) for px, py in (navy_l + navy_r)]
+
+    # Extract clean left armrest strictly keeping entire solid dark-slate pad + support post (zero scuff holes!)
+    sub = master_rgb[620:736, 144:266].copy()
+    hsv_a = cv2.cvtColor(sub, cv2.COLOR_RGB2HSV)
+    hy_a, hx_a = np.mgrid[0:sub.shape[0], 0:sub.shape[1]]
+    bg_a = (sub.min(axis=2) >= 232) & (hsv_a[:, :, 1] <= 24)
+    # Exclude ONLY outer pink/lavender hair wisp at top-right (hy < 36) and lower-right dress ribbon (hy >= 72)
+    hair_a = (hy_a < 36) & (hsv_a[:, :, 0] >= 120) & (hsv_a[:, :, 0] <= 178) & (hsv_a[:, :, 1] >= 48) & (hsv_a[:, :, 2] >= 145)
+    rib_a = (hy_a >= 72) & (hsv_a[:, :, 0] >= 115) & (hsv_a[:, :, 0] <= 155) & (hsv_a[:, :, 1] >= 90) & (sub[:, :, 2] > sub[:, :, 0] + 32)
+    fg_a = (~bg_a & ~hair_a & ~rib_a).astype(np.uint8)
+    fg_a[(hy_a >= 72) & ((hx_a >= 92) | (hy_a >= 78 + (108 - hx_a) * 0.65)) & (hsv_a[:, :, 0] >= 112) & (hsv_a[:, :, 1] >= 75)] = 0
+    fg_a[:16, :] = 0
+    na, la, sa, _ = cv2.connectedComponentsWithStats(fg_a, 8)
+    keep_a = (la == (1 + int(np.argmax([sa[i, cv2.CC_STAT_AREA] for i in range(1, na)])))).astype(np.uint8) if na > 1 else fg_a
+    # Fill ALL enclosed interior holes so pad specular highlight stays 100% solid opaque!
+    inv_a = 1 - keep_a
+    cv2.floodFill(inv_a, np.zeros((inv_a.shape[0] + 2, inv_a.shape[1] + 2), dtype=np.uint8), (0, 0), 2)
+    keep_a = (inv_a != 2) | (keep_a > 0)
+    # Tightly defringe & decontaminate against #FFFFFF so dark backdrops (#0e1120) show ZERO pale 1px halo!
+    keep_u8 = (keep_a > 0).astype(np.uint8)
+    dist_in = cv2.distanceTransform(keep_u8, cv2.DIST_L2, 3)
+    arm_alpha_f = np.clip((dist_in - 0.55) / 0.85, 0.0, 1.0) * 255.0
+    arm_rgb_f = sub.astype(np.float32)
+    # Pull bright outer fringe pixels toward nearest solid dark-slate interior RGB
+    solid_in = dist_in >= 2.2
+    if np.any(solid_in):
+        _, lbl_in = cv2.distanceTransformWithLabels((~solid_in).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+        sy_in, sx_in = np.where(solid_in)
+        n_idx = np.clip(lbl_in.astype(np.int64) - 1, 0, len(sy_in) - 1)
+        near_rgb = arm_rgb_f[sy_in[n_idx], sx_in[n_idx]]
+        rim_pale = (dist_in > 0.0) & (dist_in < 2.2) & (arm_rgb_f.mean(axis=2) > near_rgb.mean(axis=2) + 22.0)
+        arm_rgb_f[rim_pale] = near_rgb[rim_pale]
+    arm_l_rgba = np.dstack([np.clip(np.round(arm_rgb_f), 0, 255).astype(np.uint8), np.clip(np.round(arm_alpha_f), 0, 255).astype(np.uint8)])
+    arm_l_rgba = apply_edge_color_bleed(arm_l_rgba, radius=6, fringe_clean=True)
+    arm_2x = Image.fromarray(arm_l_rgba, "RGBA").resize((arm_l_rgba.shape[1] * ss, arm_l_rgba.shape[0] * ss), Image.Resampling.LANCZOS)
+    ax_l, ay_l = int(146 * ss), int(622 * ss)
+    d_arm = ImageDraw.Draw(im)
+    d_arm.rounded_rectangle([208 * ss, 690 * ss, 240 * ss, 736 * ss], radius=6, fill=(44, 46, 78, 255), outline=(28, 22, 48, 255), width=3)
+    im.alpha_composite(arm_2x, (ax_l, ay_l))
+    arm_r_2x = arm_2x.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    d_arm.rounded_rectangle([992 * ss - 240 * ss, 690 * ss, 992 * ss - 208 * ss, 736 * ss], radius=6, fill=(44, 46, 78, 255), outline=(28, 22, 48, 255), width=3)
+    im.alpha_composite(arm_r_2x, (int(992 * ss - ax_l - arm_r_2x.width), ay_l))
+
+    yy_i = np.arange(ch, dtype=np.float32)[:, None]
+    xx_i = np.arange(cw, dtype=np.float32)[None, :]
+    vy = np.clip((yy_i - 220 * ss) / (510 * ss), 0.0, 1.0)
+    hx = np.clip(np.abs(xx_i - chair_cx) / (260 * ss), 0.0, 1.0)
+
+    outer_mask = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(outer_mask).polygon(outer_poly, fill=255)
+    bol_arr = np.zeros((ch, cw, 4), dtype=np.uint8)
+    hl_b = (1.0 - np.abs(hx - 0.88) * 3.0).clip(0.0, 1.0)
+    bol_arr[:, :, 0] = np.clip(248 - 30 * vy + 10 * hl_b, 198, 255).astype(np.uint8)
+    bol_arr[:, :, 1] = np.clip(246 - 30 * vy + 10 * hl_b, 196, 255).astype(np.uint8)
+    bol_arr[:, :, 2] = np.clip(255 - 20 * vy, 220, 255).astype(np.uint8)
+    bol_arr[:, :, 3] = 255
+    im.paste(Image.fromarray(bol_arr, "RGBA"), (0, 0), outer_mask)
+
+    gold_mask = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(gold_mask).polygon(bolster_poly, fill=255)
+    gold_arr = np.zeros((ch, cw, 4), dtype=np.uint8)
+    gold_arr[:, :, 0] = np.clip(238 - 36 * vy, 178, 248).astype(np.uint8)
+    gold_arr[:, :, 1] = np.clip(212 - 38 * vy, 152, 228).astype(np.uint8)
+    gold_arr[:, :, 2] = np.clip(166 - 36 * vy, 114, 182).astype(np.uint8)
+    gold_arr[:, :, 3] = 255
+    im.paste(Image.fromarray(gold_arr, "RGBA"), (0, 0), gold_mask)
+
+    navy_mask = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(navy_mask).polygon(navy_poly, fill=255)
+    pitch = 58.0
+    fu = np.abs((xx_i - chair_cx + yy_i) / pitch - np.round((xx_i - chair_cx + yy_i) / pitch)) * 2.0
+    fv = np.abs((yy_i - (xx_i - chair_cx)) / pitch - np.round((yy_i - (xx_i - chair_cx)) / pitch)) * 2.0
+    d_edge = np.minimum(fu, fv)
+    puff = np.clip(d_edge / 0.28, 0.0, 1.0) ** 0.55
+    stitch = np.exp(-((d_edge / 0.065) ** 2))
+    hl_top = np.exp(-(((d_edge - 0.10) / 0.07) ** 2)) * 0.4
+    quilt_vis = np.clip((yy_i - 165 * ss) / (95 * ss), 0.15, 1.0)
+    v_grad = np.clip((yy_i - 92 * ss) / (630 * ss), 0.0, 1.0)
+    h_vign = np.clip(np.abs(xx_i - chair_cx) / (205 * ss), 0.0, 1.0) ** 1.6
+    shade = ((0.86 + 0.18 * puff + 0.10 * hl_top - 0.34 * stitch) * quilt_vis + (1.0 - quilt_vis)) * (1.08 - 0.24 * v_grad) * (1.0 - 0.18 * h_vign)
+    navy_arr = np.dstack([
+        np.clip(56.0 * shade + 6.0 * (1.0 - v_grad), 24, 92),
+        np.clip(58.0 * shade + 6.0 * (1.0 - v_grad), 26, 96),
+        np.clip(102.0 * shade + 10.0 * (1.0 - v_grad), 50, 148),
+        np.full((ch, cw), 255.0),
+    ]).astype(np.uint8)
+    im.paste(Image.fromarray(navy_arr, "RGBA"), (0, 0), navy_mask)
+
+    draw = ImageDraw.Draw(im)
+    ink_chair = (36, 30, 62, 255)
+    draw.line([(px * ss, py * ss) for px, py in gold_l if py >= 242], fill=(134, 108, 76, 255), width=3, joint="curve")
+    draw.line([(px * ss, py * ss) for px, py in gold_r if py >= 242], fill=(134, 108, 76, 255), width=3, joint="curve")
+    draw.line([(px * ss, py * ss) for px, py in navy_l if py >= 242], fill=ink_chair, width=4, joint="curve")
+    draw.line([(px * ss, py * ss) for px, py in navy_r if py >= 242], fill=ink_chair, width=4, joint="curve")
+    draw.line([(px * ss + 14 * ss, py * ss) for px, py in outer_l_smooth if 268 <= py <= 692], fill=(255, 255, 255, 200), width=9, joint="curve")
+    draw.line([(px * ss - 14 * ss, py * ss) for px, py in outer_r_smooth if 268 <= py <= 692], fill=(255, 255, 255, 185), width=9, joint="curve")
+    draw.line(outer_poly, fill=ink_chair, width=5, joint="curve")
+    _draw_four_point_star(draw, chair_cx, 128 * ss, 8 * ss, 10 * ss, (238, 212, 162, 255))
+    _draw_four_point_star(draw, chair_cx - 22 * ss, 134 * ss, 4.5 * ss, 5.5 * ss, (234, 206, 152, 235))
+    _draw_four_point_star(draw, chair_cx + 22 * ss, 134 * ss, 4.5 * ss, 5.5 * ss, (234, 206, 152, 235))
+
+    out = np.array(im.resize((W, H), Image.Resampling.LANCZOS), dtype=np.uint8)
+    out[728:, :, 3] = 0
+    return apply_edge_color_bleed(out, radius=6, fringe_clean=True)
+
+
+def _clean_hair_back_and_tuck(
+    hair_back_rgba: np.ndarray,
+    master_rgba: np.ndarray,
+    mid_x: float = 500.0,
+) -> np.ndarray:
+    """Strip dress triangles/chair splinters, tuck wispy outer tufts crisply off bolsters, and blend seamlessly behind head_base."""
+    out = hair_back_rgba.copy()
+    rgb = out[:, :, :3]
+    a = out[:, :, 3]
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    rgb_i = rgb.astype(np.int16)
+    yy, xx = np.mgrid[0:H, 0:W]
+
+    # 1. Strip dark dress waist triangles (V < 146 & y>=585), gray/white chair wing splinters, right-bolster dark slivers, & gold trim
+    is_dress_triangle = (yy >= 585) & (np.abs(xx - mid_x) <= 188) & (hsv[:, :, 2] < 146)
+    is_chair_gray = (hsv[:, :, 1] < 48) & ((hsv[:, :, 2] > 116) | (np.abs(xx - mid_x) >= 184))
+    is_bolster_sliver = (yy >= 468) & (yy <= 548) & (np.abs(xx - mid_x) >= 186) & (hsv[:, :, 1] < 54) & (hsv[:, :, 2] < 156)
+    is_gold_splinter = (rgb_i[:, :, 0] > rgb_i[:, :, 2] + 4) & (rgb_i[:, :, 0] > 105)
+    is_hair_valid = (
+        (a > 16)
+        & (~is_dress_triangle)
+        & (~is_chair_gray)
+        & (~is_bolster_sliver)
+        & (~is_gold_splinter)
+        & (hsv[:, :, 2] >= 122)
+        & (
+            ((hsv[:, :, 0] >= 104) & (hsv[:, :, 0] <= 179) & (hsv[:, :, 1] >= 36))
+            | ((rgb_i[:, :, 2] - rgb_i[:, :, 0]) >= 18)
+        )
+    )
+    hair_ink = (cv2.dilate(is_hair_valid.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & (a > 16) & (hsv[:, :, 2] < 122) & (~is_dress_triangle) & (~is_bolster_sliver) & (~is_gold_splinter) & (np.abs(xx - mid_x) <= 204)
+    keep_hb = is_hair_valid | hair_ink
+
+    # 2. Extend clean pastel hair upward behind head_base (y=340..465) with smooth vertical feather (NO hard line at y=430!)
+    m_rgb = master_rgba[:, :, :3]
+    m_rgb_i = m_rgb.astype(np.int16)
+    m_hsv = cv2.cvtColor(m_rgb, cv2.COLOR_RGB2HSV)
+    m_fg = master_rgba[:, :, 3] > 20
+    is_skin_m = (m_rgb_i[:, :, 0] > 195) & (m_rgb_i[:, :, 1] > 148) & (m_rgb_i[:, :, 0] > m_rgb_i[:, :, 2] + 10)
+    is_m_hair = (
+        m_fg
+        & (~is_skin_m)
+        & (yy >= 340) & (yy <= 468)
+        & (np.abs(xx - mid_x) >= 62) & (np.abs(xx - mid_x) <= 198)
+        & (m_hsv[:, :, 2] >= 134)
+        & (
+            ((m_hsv[:, :, 0] >= 106) & (m_hsv[:, :, 0] <= 176) & (m_hsv[:, :, 1] >= 40))
+            | ((m_rgb_i[:, :, 2] - m_rgb_i[:, :, 0]) >= 22)
+        )
+    )
+    m_hair_ink = (cv2.dilate(is_m_hair.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & m_fg & (yy >= 340) & (yy <= 468) & (m_hsv[:, :, 2] < 125) & (np.abs(xx - mid_x) >= 62) & (np.abs(xx - mid_x) <= 200)
+    up_hair = is_m_hair | m_hair_ink
+    up_v_fade = np.clip((468.0 - yy.astype(np.float32)) / 34.0, 0.0, 1.0)
+    comb_rgb = rgb.copy()
+    comb_a = np.where(keep_hb, a, 0).astype(np.float32)
+    fill_up = up_hair & (comb_a < master_rgba[:, :, 3].astype(np.float32) * up_v_fade)
+    comb_rgb[fill_up] = m_rgb[fill_up]
+    comb_a[up_hair] = np.maximum(comb_a[up_hair], master_rgba[up_hair, 3].astype(np.float32) * up_v_fade[up_hair])
+
+    # 3. Drop tiny disconnected stray wisps & detached bottom purple waist triangles (must connect above y=580!)
+    n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats((comb_a > 20).astype(np.uint8), 8)
+    for ci in range(1, n_c):
+        area = int(st_c[ci, cv2.CC_STAT_AREA])
+        top_y = int(st_c[ci, cv2.CC_STAT_TOP])
+        if area < 300 or top_y >= 575:
+            comb_a[lbl_c == ci] = 0.0
+
+    # 4. Crisp tuck off outer white chair bolsters (tight 3px edge feather — zero foggy pink halo!)
+    max_hw = np.interp(
+        yy.astype(np.float32),
+        [340.0, 420.0, 490.0, 560.0, 625.0, 685.0],
+        [182.0, 192.0, 208.0, 214.0, 206.0, 192.0],
+    )
+    dx_abs = np.abs(xx.astype(np.float32) - (mid_x - 3.0))
+    tuck_fade = np.clip((max_hw + 2.0 - dx_abs) / 4.0, 0.0, 1.0)
+    comb_a = np.where(dx_abs > max_hw - 2.0, comb_a * tuck_fade, comb_a)
+    comb_a[712:, :] = 0.0
+    out_clean = np.dstack([comb_rgb, np.clip(np.round(comb_a), 0, 255).astype(np.uint8)])
+    return apply_edge_color_bleed(out_clean, radius=8, fringe_clean=True)
+
+
+def _clean_tail_wedge(tail_rgba: np.ndarray) -> np.ndarray:
+    """Remove flat synthetic slab on tail and seamlessly curve lower fluffy fur behind the clean right bolster/armrest."""
+    out = tail_rgba.copy()
+    rgb = out[:, :, :3].copy()
+    a = out[:, :, 3].astype(np.float32)
+    yy, xx = np.mgrid[0:H, 0:W]
+    # Keep real upper/mid tail cleanly above y=628 (zero flat polygonal bridge slab below y=628!)
+    a = np.where(yy >= 630, 0.0, a)
+    # Sample authentic lower tail cross-section around y=608..628
+    band = (yy >= 608) & (yy <= 628) & (a > 120)
+    bys, bxs = np.where(band)
+    if len(bxs) >= 12:
+        # Linear tangent from y=590..608 -> y=608..628 so curve continues seamlessly downward-left!
+        b_top = (yy >= 586) & (yy <= 607) & (a > 120)
+        _, txs = np.where(b_top)
+        cx_bot = float(np.mean(bxs))
+        cx_top = float(np.mean(txs)) if len(txs) >= 8 else cx_bot + 10.0
+        hw_bot = float(np.percentile(bxs, 97) - np.percentile(bxs, 3)) * 0.5
+        hw_bot = float(np.clip(hw_bot, 18.0, 32.0))
+        # Sample real fur color gradient left-to-right across the tail cross-section
+        col_base = np.median(rgb[bys, bxs], axis=0).astype(np.float32)
+        col_hi = np.clip(col_base * 1.09, 0, 255).astype(np.float32)
+        col_sh = np.clip(col_base * 0.80, 0, 255).astype(np.float32)
+        # Smooth quadratic curve tucking gracefully behind lowered right bolster & armrest (ends at y=706 behind desk/armrest)
+        p0 = (cx_bot, 622.0)
+        p1 = (cx_bot + (cx_bot - cx_top) * 0.9, 660.0)
+        p2 = (max(698.0, cx_bot - 48.0), 708.0)
+        n_steps = 120
+        for s in range(n_steps + 1):
+            t = s / float(n_steps)
+            mt = 1.0 - t
+            cx_t = mt * mt * p0[0] + 2 * mt * t * p1[0] + t * t * p2[0]
+            cy_t = mt * mt * p0[1] + 2 * mt * t * p1[1] + t * t * p2[1]
+            ty = int(round(cy_t))
+            if ty < 622 or ty >= 714:
+                continue
+            hw_t = hw_bot * (1.0 - 0.16 * t)
+            x0_t = max(0, int(round(cx_t - hw_t - 1.5)))
+            x1_t = min(W - 1, int(round(cx_t + hw_t + 1.5)))
+            row_xs = np.arange(x0_t, x1_t + 1, dtype=np.float32)
+            u_r = (row_xs - cx_t) / max(1.0, hw_t)
+            abs_u = np.abs(u_r)
+            edge_a = np.clip((1.03 - abs_u) * 8.0, 0.0, 1.0)
+            # Softly tuck bottom 14px behind armrest/desk edge
+            bot_a = np.clip((713.0 - ty) / 14.0, 0.0, 1.0)
+            new_a = 255.0 * edge_a * bot_a
+            # Subtle cel-shaded highlight on left-top edge + crisp dark-plum ink outline
+            lit = np.clip(0.5 - 0.5 * u_r, 0.0, 1.0)[:, None]
+            fur_col = col_sh[None, :] * (1.0 - lit) + col_hi[None, :] * lit
+            fur_col = fur_col * (1.0 - 0.18 * t)
+            ink_w = np.clip((abs_u - 0.87) / 0.10, 0.0, 1.0)[:, None]
+            fur_col = fur_col * (1.0 - 0.68 * ink_w) + np.array([[50.0, 38.0, 88.0]]) * (0.68 * ink_w)
+            blend_in = float(np.clip((ty - 622) / 10.0, 0.0, 1.0))
+            dst_a = a[ty, x0_t:x1_t + 1]
+            use = (new_a > dst_a) | (blend_in >= 0.75)
+            mask_row = use & (new_a > 2.0)
+            if np.any(mask_row):
+                # Overwrite smoothly once below real cut y=628, blend across y=622..629
+                w_m = blend_in if ty < 630 else 1.0
+                if ty < 630:
+                    w_eff = np.where(dst_a > 120, w_m, 1.0)[:, None]
+                else:
+                    w_eff = np.ones((len(row_xs), 1), dtype=np.float32)
+                cur_rgb = rgb[ty, x0_t:x1_t + 1].astype(np.float32)
+                blended = cur_rgb * (1.0 - w_eff) + fur_col * w_eff
+                rgb[ty, x0_t:x1_t + 1][mask_row] = np.clip(np.round(blended[mask_row]), 0, 255).astype(np.uint8)
+                a[ty, x0_t:x1_t + 1][mask_row] = np.maximum(dst_a[mask_row], new_a[mask_row])
+    a[714:, :] = 0.0
+    out[:, :, :3] = rgb
+    out[:, :, 3] = np.clip(np.round(a), 0, 255).astype(np.uint8)
+    n_t, lbl_t, st_t, _ = cv2.connectedComponentsWithStats((out[:, :, 3] > 18).astype(np.uint8), 8)
+    if n_t > 2:
+        best_t = 1 + int(np.argmax([st_t[i, cv2.CC_STAT_AREA] for i in range(1, n_t)]))
+        out[lbl_t != best_t, 3] = 0
+    return apply_edge_color_bleed(out, radius=8, fringe_clean=True)
+
+
+def _clean_adult_idle_arm_wedges(arm_rgba: np.ndarray, side: str) -> np.ndarray:
+    """Trim dangling diagonal dark outer sleeve tips behind hands on starry-dress idle_hand_L/R."""
+    out = arm_rgba.copy()
+    a = out[:, :, 3]
+    rgb = out[:, :, :3]
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    yy, xx = np.mgrid[0:H, 0:W]
+    # Remove thin outer dark diagonal wedge tips right outside wrists (y>=696, low-brightness non-skin non-white!)
+    is_skin = (rgb[:, :, 0].astype(np.int16) > 175) & (rgb[:, :, 0].astype(np.int16) > rgb[:, :, 2].astype(np.int16) + 8)
+    is_white_cuff = (hsv[:, :, 1] < 48) & (hsv[:, :, 2] > 182)
+    is_gold = (rgb[:, :, 0].astype(np.int16) > 155) & (rgb[:, :, 1].astype(np.int16) > 125) & (rgb[:, :, 0].astype(np.int16) > rgb[:, :, 2].astype(np.int16) + 12)
+    if side == "L":
+        wedge = (yy >= 700) & (xx <= 306) & (~is_skin) & (~is_white_cuff) & (~is_gold)
+        out[wedge, 3] = 0
+        # Also trim detached dark ink tips at y>=726 left of wrist x<314
+        out[(yy >= 726) & (xx <= 314) & (~is_skin), 3] = 0
+    else:
+        wedge = (yy >= 700) & (xx >= 682) & (~is_skin) & (~is_white_cuff) & (~is_gold)
+        out[wedge, 3] = 0
+        out[(yy >= 726) & (xx >= 674) & (~is_skin), 3] = 0
+    # Drop tiny orphaned slivers
+    n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats((out[:, :, 3] > 16).astype(np.uint8), 8)
+    if n_c > 2:
+        best_c = 1 + int(np.argmax([st_c[i, cv2.CC_STAT_AREA] for i in range(1, n_c)]))
+        for ci in range(1, n_c):
+            if ci != best_c and int(st_c[ci, cv2.CC_STAT_AREA]) < 600:
+                out[lbl_c == ci, 3] = 0
+    return out
+
+
+def _clean_jk_arm_and_cuff(arm_rgba: np.ndarray, master_rgba: np.ndarray, side: str) -> np.ndarray:
+    """Restore intact JK double-striped navy sailor cuffs & strip skirt/chair slivers on idle_hand_L/R."""
+    out = arm_rgba.copy()
+    yy, xx = np.mgrid[0:H, 0:W]
+    m_rgb = master_rgba[:, :, :3]
+    m_hsv = cv2.cvtColor(m_rgb, cv2.COLOR_RGB2HSV)
+    # Restore crisp white sailor cuff + dark navy stripes + wrist skin from master_idle right in sleeve wrist zone!
+    if side == "L":
+        drop_outer = (yy >= 585) & (xx < 322)
+        cuff_zone = (yy >= 678) & (yy <= 769) & (xx >= 322) & (xx <= 416)
+    else:
+        drop_outer = (yy >= 585) & (xx > 668)
+        cuff_zone = (yy >= 678) & (yy <= 769) & (xx >= 570) & (xx <= 664)
+    # Strictly avoid copying white background, pale purple keyboard mat, OR dark pleated skirt next to wrists!
+    is_bg_or_pad = (m_hsv[:, :, 2] >= 242) & (m_hsv[:, :, 1] <= 12)
+    is_lav_pad = (yy >= 746) & (m_hsv[:, :, 0] >= 118) & (m_hsv[:, :, 0] <= 148) & (m_hsv[:, :, 1] >= 18) & (m_hsv[:, :, 1] <= 78) & (m_hsv[:, :, 2] >= 176)
+    is_navy_stripe = (m_hsv[:, :, 2] < 120) & (m_rgb[:, :, 2].astype(np.int16) >= m_rgb[:, :, 0].astype(np.int16))
+    restore = cuff_zone & (master_rgba[:, :, 3] > 180) & (~is_bg_or_pad) & (~is_lav_pad) & (is_navy_stripe | (yy <= 748))
+    out[restore, :3] = m_rgb[restore]
+    out[restore, 3] = 255
+    out[drop_outer, 3] = 0
+    # Strip pleated dark-navy skirt chunks trapped inside inner wrists below y=718 (leaves clean rounded hands/cuffs over desk!)
+    cur_rgb = out[:, :, :3].astype(np.int16)
+    cur_hsv = cv2.cvtColor(out[:, :, :3], cv2.COLOR_RGB2HSV)
+    is_skin_c = (cur_rgb[:, :, 0] > 175) & (cur_rgb[:, :, 1] > 125) & (cur_rgb[:, :, 0] > cur_rgb[:, :, 2] + 6) & (cur_hsv[:, :, 1] < 130)
+    if side == "L":
+        skirt_in_wrist = (yy >= 716) & (xx >= 394) & (~is_skin_c)
+        # Keep cuff dark ink only above y=716 or touching white cuff left of x=402
+        out[skirt_in_wrist, 3] = 0
+    else:
+        skirt_in_wrist = (yy >= 716) & (xx <= 592) & (~is_skin_c)
+        out[skirt_in_wrist, 3] = 0
+    # Drop tiny specks
+    n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats((out[:, :, 3] > 16).astype(np.uint8), 8)
+    if n_c > 2:
+        best_c = 1 + int(np.argmax([st_c[i, cv2.CC_STAT_AREA] for i in range(1, n_c)]))
+        for ci in range(1, n_c):
+            if ci != best_c and int(st_c[ci, cv2.CC_STAT_AREA]) < 800:
+                out[lbl_c == ci, 3] = 0
+    return out
+
+
+def _restore_uncut_fingertips(arm_rgba: np.ndarray, master_rgba: np.ndarray, side: str) -> np.ndarray:
+    """Restore peach-pink fingertips & tight dark ink outlines clipped below y=769 on idle hands."""
+    out = arm_rgba.copy()
+    rgb = master_rgba[:, :, :3]
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    ri = rgb.astype(np.int16)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    yy, xx = np.mgrid[0:H, 0:W]
+    x_win = (xx >= 306) & (xx <= 424) if side == "L" else (xx >= 566) & (xx <= 684)
+    is_skin = (
+        x_win & (yy >= 752) & (yy <= 796)
+        & (ri[:, :, 0] > 180) & (ri[:, :, 1] > 128) & (ri[:, :, 2] > 105)
+        & (ri[:, :, 0] - ri[:, :, 2] >= 12) & (ri[:, :, 0] - ri[:, :, 1] >= 8)
+        & (hsv[:, :, 1] < 135)
+    )
+    skin_dil = cv2.dilate(is_skin.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    is_ink = x_win & (yy >= 752) & (yy <= 796) & skin_dil & (gray < 155)
+    mask = is_skin | is_ink
+    nc, lc, st, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
+    keep = np.zeros((H, W), dtype=bool)
+    for i in range(1, nc):
+        if int(st[i, cv2.CC_STAT_AREA]) >= 20:
+            keep |= (lc == i)
+    if np.any(keep):
+        fa = _blur_mask(keep.astype(np.float32), 0.35)
+        cur_a = out[:, :, 3].astype(np.float32) / 255.0
+        add_a = np.where(keep, np.maximum(cur_a, fa), cur_a)
+        use_src = keep & (fa > cur_a)
+        out[use_src, :3] = rgb[use_src]
+        out[:, :, 3] = np.clip(np.round(add_a * 255.0), 0, 255).astype(np.uint8)
+    return out
+
+
+def _extract_mouse_grab_right_arm(
+    raw_bgr: np.ndarray,
+    master_bgr: np.ndarray,
+    target_mouse_pos: List[float],
+) -> Tuple[np.ndarray, Tuple[float, float]]:
+    """Extract clean viewer-RIGHT arm + hand + white mouse from pose_mouse_grab_right.png & shift mouse to target_mouse_pos."""
+    aligned = align_raw_to_master(raw_bgr, master_bgr)
+    rgba = extract_foreground_rgba(aligned, drop_small_islands=False)
+    rgb = rgba[:, :, :3]
+    alpha = rgba[:, :, 3].astype(np.float32)
+    fg = alpha > 16.0
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    ri = rgb.astype(np.int16)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    yy, xx = np.mgrid[0:H, 0:W]
+
+    is_skin = fg & (ri[:, :, 0] > 175) & (ri[:, :, 1] > 126) & (ri[:, :, 2] > 102) & (ri[:, :, 0] > ri[:, :, 2] + 8) & (hsv[:, :, 1] < 130)
+    is_sleeve = fg & (hsv[:, :, 0] >= 110) & (hsv[:, :, 0] <= 162) & (hsv[:, :, 1] >= 72) & (hsv[:, :, 2] < 205)
+    is_dark_sleeve = fg & (hsv[:, :, 0] >= 110) & (hsv[:, :, 0] <= 145) & (hsv[:, :, 1] >= 50) & (hsv[:, :, 2] < 132)
+    is_gold = fg & (ri[:, :, 0] > 140) & (ri[:, :, 1] > 110) & ((ri[:, :, 0] - ri[:, :, 2]) >= 14)
+    is_white_cuff = fg & (ri.min(axis=2) > 170) & (hsv[:, :, 1] < 68) & (yy < 756)
+    is_not_hair = ~(
+        ((hsv[:, :, 0] >= 130) & (hsv[:, :, 0] <= 170) & (hsv[:, :, 1] >= 44) & (hsv[:, :, 2] >= 152))
+        | ((hsv[:, :, 0] >= 106) & (hsv[:, :, 0] <= 134) & (hsv[:, :, 1] >= 48) & (hsv[:, :, 2] >= 166) & (yy < 665))
+    )
+
+    # Exterior desk-mat flood-fill (stops at gray<155 dark ink outline so lavender mouse bevel & cuff shadow stay 100% intact)
+    is_desk_lav = (
+        (hsv[:, :, 0] >= 118) & (hsv[:, :, 0] <= 152)
+        & (hsv[:, :, 1] >= 28) & (hsv[:, :, 1] <= 90)
+        & (hsv[:, :, 2] >= 162) & (hsv[:, :, 2] <= 232)
+        & (gray >= 155)
+    )
+    ext_lav = np.zeros((H, W), dtype=np.uint8)
+    dl_u8 = is_desk_lav.astype(np.uint8)
+    for sx, sy in ((840, 790), (835, 815), (710, 815), (702, 795), (825, 765), (695, 765)):
+        if dl_u8[sy, sx] == 1 and ext_lav[sy, sx] == 0:
+            tmp = dl_u8.copy()
+            cv2.floodFill(tmp, np.zeros((H + 2, W + 2), dtype=np.uint8), (sx, sy), 2)
+            ext_lav |= (tmp == 2).astype(np.uint8)
+    ext_lav_bool = ext_lav > 0
+    rim_above_mat = (
+        (yy >= 750) & (yy <= 768) & (xx >= 778)
+        & (~is_skin) & (gray < 170)
+        & (cv2.dilate(ext_lav, np.ones((5, 5), np.uint8)) > 0)
+        & ~((xx <= 804) & (yy >= 768))
+    )
+
+    # Mouse + hand polygon in pose_mouse_grab_right.png
+    m_roi = np.zeros((H, W), dtype=np.uint8)
+    m_poly = np.array([
+        [702, 760], [722, 742], [768, 742], [800, 758],
+        [812, 780], [810, 806], [796, 822], [768, 824],
+        [738, 818], [714, 798], [704, 778],
+    ], dtype=np.int32)
+    cv2.fillPoly(m_roi, [m_poly], 1)
+
+    pillar_cut = (xx >= 754) & (xx <= 795) & (yy >= 680) & (yy <= 758) & (hsv[:, :, 2] < 150) & (hsv[:, :, 1] < 120) & (~is_skin)
+    sleeve_outer_x = np.interp(
+        yy.astype(np.float32),
+        [518, 570, 610, 648, 685, 705, 725, 738, 750],
+        [662, 670, 682, 702, 732, 742, 754, 756, 756],
+    )
+    r_armrest = (
+        ((xx >= 705) & (yy >= 640) & (yy <= 756) & (hsv[:, :, 2] < 135) & (hsv[:, :, 1] < 125) & (~is_skin))
+        | ((yy >= 600) & (yy <= 754) & (xx > sleeve_outer_x) & (~is_skin) & (~is_white_cuff))
+        | pillar_cut
+    )
+    cuff_box = (yy >= 688) & (yy <= 748) & (xx >= 680) & (xx <= 756) & fg & (~pillar_cut) & (~ext_lav_bool)
+
+    mouse_mask = (m_roi > 0) & fg & (~ext_lav_bool) & (~rim_above_mat) & (~pillar_cut)
+    mouse_mask &= ~((yy >= 752) & (yy <= 766) & (xx >= 782) & (~is_skin))
+    nm, lm_c, sm_c, _ = cv2.connectedComponentsWithStats(mouse_mask.astype(np.uint8), 8)
+    if nm > 1:
+        bm = 1 + int(np.argmax([sm_c[i, cv2.CC_STAT_AREA] for i in range(1, nm)]))
+        mouse_mask = lm_c == bm
+    mh_inv = (1 - mouse_mask.astype(np.uint8)).astype(np.uint8)
+    cv2.floodFill(mh_inv, np.zeros((H + 2, W + 2), dtype=np.uint8), (0, 0), 2)
+    mouse_mask = ((mh_inv != 2) | mouse_mask) & (~ext_lav_bool) & (~pillar_cut) & (~rim_above_mat)
+
+    r_roi = np.zeros((H, W), dtype=np.uint8)
+    r_poly = np.array([
+        [604, 518], [662, 518], [674, 575], [692, 635],
+        [726, 682], [776, 718], [824, 742], [822, 830],
+        [682, 830], [656, 760], [634, 715], [608, 665], [600, 600],
+    ], dtype=np.int32)
+    cv2.fillPoly(r_roi, [r_poly], 1)
+
+    r_core = (
+        ((r_roi > 0) & fg & is_not_hair & (~r_armrest) & (~ext_lav_bool) & (~rim_above_mat)
+         & (is_sleeve | is_dark_sleeve | is_gold | is_white_cuff | is_skin))
+        | cuff_box | mouse_mask
+    )
+    rc_inv = (1 - r_core.astype(np.uint8)).astype(np.uint8)
+    cv2.floodFill(rc_inv, np.zeros((H + 2, W + 2), dtype=np.uint8), (0, 0), 2)
+    r_core = ((rc_inv != 2) | r_core) & (~r_armrest) & (~ext_lav_bool) & (~rim_above_mat) & (~pillar_cut)
+    r_ink = (
+        (cv2.dilate(r_core.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+        & (gray < 155) & (r_roi > 0) & (~r_armrest) & (~ext_lav_bool) & (~rim_above_mat) & (~pillar_cut)
+    )
+    r_mask = r_core | r_ink | mouse_mask
+    nr, lr, sr, _ = cv2.connectedComponentsWithStats(r_mask.astype(np.uint8), 8)
+    r_clean = np.zeros((H, W), dtype=bool)
+    for i in range(1, nr):
+        if int(sr[i, cv2.CC_STAT_AREA]) >= 220:
+            r_clean |= (lr == i)
+    out = np.zeros((H, W, 4), dtype=np.uint8)
+    out[:, :, :3] = rgb
+    top_fade = np.clip((yy.astype(np.float32) - 518.0) / 22.0, 0.0, 1.0)
+    out[:, :, 3] = np.clip(np.round(alpha * _blur_mask(r_clean.astype(np.float32), 0.45) * top_fade), 0, 255).astype(np.uint8)
+
+    # Measure mouse centroid inside lower mouse region (exclude wrist skin above y=755)
+    ym, xm = np.where(mouse_mask & r_clean & (~is_skin))
+    mcx, mcy = (float(xm.mean()), float(ym.mean())) if len(xm) else (753.7, 773.9)
+    tdx = float(target_mouse_pos[0]) - mcx
+    tdy = float(target_mouse_pos[1]) - mcy
+    y_grid, x_grid = np.mgrid[0:H, 0:W].astype(np.float32)
+    t_w = np.clip((y_grid - 520.0) / max(1.0, float(target_mouse_pos[1]) - 54.0 - 520.0), 0.0, 1.0)
+    w_s = t_w * t_w * (3.0 - 2.0 * t_w)
+    shifted = cv2.remap(
+        out,
+        x_grid - tdx * w_s,
+        y_grid - tdy * w_s,
+        interpolation=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0, 0),
+    )
+    return shifted, (round(float(target_mouse_pos[0]), 1), round(float(target_mouse_pos[1]), 1))
+
+
+def _extract_jk_clean_single_arm_pose(raw_bgr: np.ndarray, master_bgr: np.ndarray, side: str) -> np.ndarray:
+    """Clean contour-following single-arm cutout for JK pose_left_tap (viewer R) / pose_right_tap (viewer L)."""
+    aligned_bgr = align_raw_to_master(raw_bgr, master_bgr)
+    rgba = extract_foreground_rgba(aligned_bgr, drop_small_islands=False)
+    rgb = rgba[:, :, :3]
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    rgb_i = rgb.astype(np.int16)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    yy, xx = np.mgrid[0:H, 0:W]
+
+    # Smooth sleeve + cuff + uncut hand contour polygon (y down to 796 so fingertips stay intact!)
+    if side == "R":
+        pts = np.array([
+            [598, 468], [634, 468], [648, 520], [662, 600],
+            [666, 682], [662, 738], [658, 796], [564, 796],
+            [562, 725], [578, 685], [608, 635], [600, 560],
+        ], dtype=np.int32)
+    else:
+        pts = np.array([
+            [356, 468], [394, 468], [396, 560], [386, 635],
+            [416, 685], [430, 725], [428, 796], [328, 796],
+            [328, 738], [322, 682], [326, 600], [340, 520],
+        ], dtype=np.int32)
+    poly_m = np.zeros((H, W), dtype=np.uint8)
+    cv2.fillPoly(poly_m, [pts], 1)
+
+    is_skin = (rgb_i[:, :, 0] > 168) & (rgb_i[:, :, 1] > 120) & (rgb_i[:, :, 0] > rgb_i[:, :, 2] + 6) & (hsv[:, :, 1] < 130)
+    skin_dil = cv2.dilate(is_skin.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    is_skin_or_ink = is_skin | (skin_dil & (gray < 155))
+    is_lav_pad = (yy >= 746) & (hsv[:, :, 0] >= 115) & (hsv[:, :, 0] <= 150) & (hsv[:, :, 1] >= 18) & (hsv[:, :, 1] <= 80) & (hsv[:, :, 2] >= 174) & (~is_skin)
+    is_hair_bg = (yy < 695) & (hsv[:, :, 0] >= 108) & (hsv[:, :, 0] <= 178) & (hsv[:, :, 1] >= 58) & (hsv[:, :, 2] >= 122) & (~is_skin)
+    keep = (poly_m > 0) & (rgba[:, :, 3] > 20) & (~is_lav_pad) & (~is_hair_bg)
+    # Trim pure keyboard top white/gray below y=752 outside hand skin & tight ink outline
+    keep &= ~((yy >= 752) & (~is_skin_or_ink))
+    n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(keep.astype(np.uint8), 8)
+    if n_c > 1:
+        best_c = 1 + int(np.argmax([st_c[i, cv2.CC_STAT_AREA] for i in range(1, n_c)]))
+        keep = lbl_c == best_c
+    top_fade = np.clip((yy.astype(np.float32) - 468.0) / 22.0, 0.0, 1.0)
+    out = np.zeros_like(rgba)
+    out[:, :, :3] = rgb
+    out[:, :, 3] = np.clip(np.round(rgba[:, :, 3].astype(np.float32) * _blur_mask(keep.astype(np.float32), 0.5) * top_fade), 0, 255).astype(np.uint8)
+    return out
+
+
+def _clean_pose_wings_and_tail(pose_rgba: np.ndarray, is_jk: bool = False) -> np.ndarray:
+    """Strip white/gray chair-wing arcs, blue tail wedges, and dark desk lines from pose_both_tap/knead_kb/cute_fists."""
+    out = pose_rgba.copy()
+    rgb = out[:, :, :3]
+    rgb_i = rgb.astype(np.int16)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    a = out[:, :, 3] > 20
+    yy, xx = np.mgrid[0:H, 0:W]
+
+    is_skin = a & (rgb_i[:, :, 0] > 168) & (rgb_i[:, :, 1] > 120) & (rgb_i[:, :, 0] > rgb_i[:, :, 2] + 6) & (hsv[:, :, 1] < 130)
+    is_gold = a & (rgb_i[:, :, 0] > 145) & (rgb_i[:, :, 1] > 115) & (rgb_i[:, :, 0] > rgb_i[:, :, 2] + 8)
+    is_hair = a & (hsv[:, :, 0] >= 108) & (hsv[:, :, 0] <= 179) & (hsv[:, :, 1] >= 52) & (hsv[:, :, 2] >= 122) & (~is_skin) & (~is_gold)
+    # Remove outer chair bolsters/gold wings & dark slate armrests outside body/hair corridor
+    flank_wing = a & (yy >= 440) & (np.abs(xx - 496) >= 170) & (~is_hair) & (~is_skin) & (~is_gold)
+    # Remove dark navy rectangular chair-back slivers behind upper shoulders (y=390..468, |x-496|>=118)
+    upper_chair_box = a & (yy >= 385) & (yy <= 468) & (np.abs(xx - 496) >= 118) & (hsv[:, :, 0] >= 94) & (hsv[:, :, 0] <= 128) & (hsv[:, :, 2] < 138) & (~is_hair) & (~is_skin)
+    # Remove blue tail wedge peeking on far right (x>=685, y>=620)
+    tail_wedge = a & (xx >= 685) & (yy >= 620) & (hsv[:, :, 0] >= 94) & (hsv[:, :, 0] <= 130) & ((rgb_i[:, :, 2] - rgb_i[:, :, 0]) >= 28)
+    # Remove residual bottom desk-top horizontal gray bar outside hands/wrists
+    desk_bar = a & (yy >= 736) & (yy <= 764) & (hsv[:, :, 1] < 65) & (~is_skin) & ((xx < 340) | (xx > 650))
+    if is_jk:
+        # Remove inner white chair wing arcs peeking between lower skirt/sailor sleeves & hair (y>=590, x<340 or x>652)
+        jk_wing = a & (yy >= 590) & ((xx < 340) | (xx > 652)) & (~is_hair) & (~is_skin)
+        out[jk_wing | flank_wing | upper_chair_box | tail_wedge | desk_bar, 3] = 0
+    else:
+        out[flank_wing | upper_chair_box | tail_wedge | desk_bar, 3] = 0
+    # Drop orphaned outer specks
+    n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats((out[:, :, 3] > 16).astype(np.uint8), 8)
+    if n_c > 2:
+        best_c = 1 + int(np.argmax([st_c[i, cv2.CC_STAT_AREA] for i in range(1, n_c)]))
+        for ci in range(1, n_c):
+            if ci != best_c and int(st_c[ci, cv2.CC_STAT_AREA]) < 1500:
+                comp = lbl_c == ci
+                if not np.any(comp & (is_gold | is_skin)):
+                    out[comp, 3] = 0
+    return out
+
+
+def _compute_hair_geometry(head_rgba: np.ndarray, hair_back_rgba: np.ndarray, lm: Dict[str, Any]) -> Dict[str, Any]:
+    """Measure continuous head+hair_back geometry metadata for unified multi-segment hair bone-spring sway."""
+    mid_x = float(lm["mid_x"])
+    hb_a = hair_back_rgba[:, :, 3] > 20
+    hd_a = head_rgba[:, :, 3] > 20
+    hy_hb, _ = np.where(hb_a)
+    hy_hd, _ = np.where(hd_a)
+    ov_top = int(hy_hb.min()) if len(hy_hb) else 340
+    ov_bot = int(hy_hd.max()) if len(hy_hd) else 424
+    tip_y = int(hy_hb.max()) if len(hy_hb) else 690
+    crown_y = int(lm["crown_y"])
+    neck_y = int(round(float(lm["neck_y"])))
+
+    def _side_bounds(is_left: bool) -> Dict[str, Any]:
+        def _span_at(y_target: int) -> Tuple[int, int]:
+            y0, y1 = max(0, y_target - 8), min(H, y_target + 9)
+            mask_band = (hb_a | hd_a)[y0:y1, :]
+            xs_all = np.where(np.any(mask_band, axis=0))[0]
+            xs = xs_all[xs_all < int(mid_x - 24)] if is_left else xs_all[xs_all > int(mid_x + 24)]
+            if len(xs) == 0:
+                return (int(mid_x - 160), int(mid_x - 80)) if is_left else (int(mid_x + 80), int(mid_x + 160))
+            return int(xs.min()), int(xs.max())
+
+        u_min, u_max = _span_at(290)
+        m_min, m_max = _span_at(430)
+        l_min, l_max = _span_at(560)
+        t_min, t_max = _span_at(min(tip_y - 12, 665))
+        return {
+            "rootX": round(mid_x - 56.0 if is_left else mid_x + 56.0, 1),
+            "outerUpperX": u_min if is_left else u_max,
+            "outerMidX": m_min if is_left else m_max,
+            "outerLowerX": l_min if is_left else l_max,
+            "outerTipX": t_min if is_left else t_max,
+            "innerX": u_max if is_left else u_min,
+            "tipY": tip_y,
+        }
+
+    lb = _side_bounds(True)
+    rb = _side_bounds(False)
+    return {
+        "crownPivot": [round(mid_x, 1), round(float(crown_y + 24), 1)],
+        "neckPivot": [round(mid_x, 1), round(float(neck_y), 1)],
+        "rootOverlapMargin": max(24, ov_bot - ov_top),
+        "layerOverlapY": [ov_top, ov_bot],
+        "yBands": {
+            "crown": crown_y,
+            "upper": 290,
+            "mid": 430,
+            "lower": 560,
+            "tip": tip_y,
+        },
+        "leftBounds": lb,
+        "rightBounds": rb,
+        "spineL": [
+            [lb["rootX"], float(crown_y + 24)],
+            [round((lb["outerUpperX"] + lb["innerX"]) * 0.5, 1), 290.0],
+            [round((lb["outerMidX"] + mid_x - 96.0) * 0.5, 1), 430.0],
+            [round((lb["outerLowerX"] + mid_x - 108.0) * 0.5, 1), 560.0],
+            [round((lb["outerTipX"] + mid_x - 118.0) * 0.5, 1), float(min(tip_y - 10, 668))],
+        ],
+        "spineR": [
+            [rb["rootX"], float(crown_y + 24)],
+            [round((rb["outerUpperX"] + rb["innerX"]) * 0.5, 1), 290.0],
+            [round((rb["outerMidX"] + mid_x + 96.0) * 0.5, 1), 430.0],
+            [round((rb["outerLowerX"] + mid_x + 108.0) * 0.5, 1), 560.0],
+            [round((rb["outerTipX"] + mid_x + 118.0) * 0.5, 1), float(min(tip_y - 10, 668))],
+        ],
+        "tuckEnvelopeHalfW": [
+            [crown_y, 128],
+            [290, 158],
+            [420, 190],
+            [490, 206],
+            [560, 212],
+            [625, 204],
+            [685, 190],
+        ],
+    }
+
+
+def _apply_v7_geometry_and_meta(
+    meta: Dict[str, Any],
+    keys104: List[List[Any]],
+    hair_geom: Dict[str, Any],
+) -> None:
+    geom = meta.setdefault("geometry", {})
+    geom["deskKbLayout"] = "full104"
+    geom["deskKbQuad"] = DESK_KB_QUAD
+    geom["deskPadQuad"] = DESK_PAD_QUAD
+    geom["deskMouse"] = DESK_MOUSE_POS
+    geom["deskKeys104"] = keys104
+    geom["deskEmptyClip"] = [[140, 720], [928, 720], [928, 900], [140, 900]]
+    geom["hairGeometry"] = hair_geom
+    meta["hairGeometry"] = hair_geom
+    meta["deskKbLayout"] = "full104"
+
+
+def _sync_outfit_manifest(media_dir: Path, keys104: List[List[Any]], hair_geoms: Dict[str, Dict[str, Any]]) -> None:
+    mf_path = media_dir / "outfitManifest.json"
+    if not mf_path.exists():
+        return
+    data = json.loads(mf_path.read_text(encoding="utf-8"))
+    for entry in data.get("outfits") or []:
+        oid = entry.get("id")
+        entry["deskKbLayout"] = "full104"
+        entry["deskKbQuad"] = DESK_KB_QUAD
+        entry["deskPadQuad"] = DESK_PAD_QUAD
+        entry["deskMouse"] = DESK_MOUSE_POS
+        entry["deskKeys104"] = keys104
+        if oid in hair_geoms:
+            entry["hairGeometry"] = hair_geoms[oid]
+    mf_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"Synced {mf_path} with full104 deskKbQuad/deskPadQuad/deskKeys104 & hairGeometry")
+
+
 def build_form(
     *,
     form: str,
@@ -3168,7 +4520,13 @@ def build_form(
     media_dir: Path,
     strict: bool,
 ) -> Dict[str, Any]:
-    form_dir = sources_dir / ("v6-chibi" if form == "chibi" else "v6-adult")
+    is_jk = form == "jk"
+    if form == "chibi":
+        form_dir = sources_dir / "v6-chibi"
+    elif is_jk:
+        form_dir = sources_dir / "v6-adult-jk"
+    else:
+        form_dir = sources_dir / "v6-adult"
     if strict:
         validate_strict_form(form_dir, is_chibi=(form == "chibi"))
 
@@ -3178,13 +4536,21 @@ def build_form(
 
     master_bgr = load_1024_bgr(master_path)
     fg_rgba = extract_foreground_rgba(master_bgr, drop_small_islands=True)
-    lm = calibrate_landmarks(fg_rgba, form=form)
+    lm_form = "chibi" if form == "chibi" else "adult"
+    lm = calibrate_landmarks(fg_rgba, form=lm_form)
+    if is_jk:
+        cfg_path = form_dir / "outfit_rig.json"
+        if cfg_path.exists():
+            ov = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for ck, lk in (("chinY", "chin_y"), ("neckY", "neck_y"), ("chestY", "chest_y"), ("hipY", "hip_y")):
+                if isinstance(ov.get(ck), (int, float)):
+                    lm[lk] = int(round(ov[ck])) if lk == "chin_y" else float(ov[ck])
     _fill_kb_bbox_solid(fg_rgba, master_bgr, lm["kb_bbox"])
     clean_kb_bgr = None
     cute_raw = form_dir / "raw" / "pose_cute_fists.png"
     if cute_raw.exists():
         clean_kb_bgr = align_raw_to_master(load_1024_bgr(cute_raw), master_bgr)
-    layers = extract_v6_layers(fg_rgba, lm, form=form, clean_kb_bgr=clean_kb_bgr, keep_hands=True)
+    layers = extract_v6_layers(fg_rgba, lm, form=lm_form, clean_kb_bgr=clean_kb_bgr, keep_hands=True)
     master_kb_mask = layers["keyboard_fg"][:, :, 3] > 20
 
     raw_overlays = extract_raw_overlays(
@@ -3197,15 +4563,83 @@ def build_form(
     )
     layers.update(raw_overlays)
 
-    meta = build_v6_manifest_meta(lm, form=form)
+    # Apply V7 lossless raster repairs + 2x cel-shaded props for adult & jk
+    keys104 = build_keys_104()
+    hair_geom: Optional[Dict[str, Any]] = None
+    if form in ("adult", "jk"):
+        layers["chair_back"] = _build_clean_chair_back_1024(master_bgr)
+        layers["keyboard_fg"] = _build_full104_keyboard_1024(keys104)
+        layers["tail"] = _clean_tail_wedge(layers["tail"])
+        # Re-anchor JK tail root cleanly at real bottom fur center
+        if is_jk:
+            ys_tj, xs_tj = np.where(layers["tail"][:, :, 3] > 20)
+            if len(ys_tj) > 20:
+                yb_tj = max(int(ys_tj.min()), int(ys_tj.max()) - 12)
+                sel = ys_tj >= yb_tj
+                lm["tail_spine"][0] = [round(float(np.mean(xs_tj[sel])), 1), round(float(np.mean(ys_tj[sel])), 1)]
+        if "hair_back" in layers:
+            layers["hair_back"] = _clean_hair_back_and_tuck(layers["hair_back"], fg_rgba, mid_x=float(lm["mid_x"]))
+        if is_jk:
+            layers["idle_hand_L"] = _restore_uncut_fingertips(_clean_jk_arm_and_cuff(layers["idle_hand_L"], fg_rgba, "L"), fg_rgba, "L")
+            layers["idle_hand_R"] = _restore_uncut_fingertips(_clean_jk_arm_and_cuff(layers["idle_hand_R"], fg_rgba, "R"), fg_rgba, "R")
+            # Extend JK dark navy pleated skirt bottom 6px behind the top keyboard bezel (eliminates bright thin desk sliver gap at y=754..760!)
+            tb_jk = layers["torso_body"].copy()
+            sk_ref = tb_jk[748:755, :, :]
+            for dy_sk in range(1, 10):
+                ty_sk = 754 + dy_sk
+                src_sk = tb_jk[754 - (dy_sk % 3), :, :]
+                fill_sk = (src_sk[:, 3] > 200) & (tb_jk[ty_sk, :, 3] < 200)
+                if np.any(fill_sk):
+                    tb_jk[ty_sk, fill_sk] = src_sk[fill_sk]
+            layers["torso_body"] = tb_jk
+            plt_path = form_dir / "raw" / "pose_left_tap.png"
+            prt_path = form_dir / "raw" / "pose_right_tap.png"
+            if plt_path.exists():
+                layers["pose_left_tap"] = _extract_jk_clean_single_arm_pose(load_1024_bgr(plt_path), master_bgr, "R")
+            if prt_path.exists():
+                layers["pose_right_tap"] = _extract_jk_clean_single_arm_pose(load_1024_bgr(prt_path), master_bgr, "L")
+        else:
+            layers["idle_hand_L"] = _restore_uncut_fingertips(_clean_adult_idle_arm_wedges(layers["idle_hand_L"], "L"), fg_rgba, "L")
+            layers["idle_hand_R"] = _restore_uncut_fingertips(_clean_adult_idle_arm_wedges(layers["idle_hand_R"], "R"), fg_rgba, "R")
+        for pk in ("pose_both_tap", "pose_knead_kb", "pose_cute_fists"):
+            if pk in layers:
+                layers[pk] = _clean_pose_wings_and_tail(layers[pk], is_jk=is_jk)
+        if "hair_back" in layers:
+            hair_geom = _compute_hair_geometry(layers["head_base"], layers["hair_back"], lm)
+
+    meta = build_v6_manifest_meta(lm, form=lm_form)
+    if is_jk:
+        meta["outfit"] = "starry-jk"
+        meta["rigRevision"] = "hybrid-master-v6-adult-jk"
+        meta["materialProfile"] = {"bellBowEnabled": False}
+        meta.setdefault("geometry", {})["handStyle"] = {
+            "skinStops": ["#fff5f2", "#fce7e0", "#f4d1c9"],
+            "blushRgb": [244, 143, 177],
+            "inkColor": "#5c3d5e",
+            "cuffColor": "#f8fafc",
+            "cuffInk": "#1e3a8a",
+            "sleeveColor": "#f1f5f9",
+            "fingerScale": 0.92,
+            "wristOffset": 10.0,
+        }
+    if hair_geom is not None:
+        _apply_v7_geometry_and_meta(meta, keys104, hair_geom)
+
     if form == "chibi":
         out_atlas = media_dir / "gemini-cat-atlas-chibi.webp"
         out_manifest = media_dir / "catRigManifestChibi.js"
         manifest_var = "GeminiCatRigManifestChibi"
+        force_h = None
+    elif is_jk:
+        out_atlas = media_dir / "gemini-cat-atlas-jk.webp"
+        out_manifest = media_dir / "catRigManifestJk.js"
+        manifest_var = "GeminiCatRigManifestJk"
+        force_h = 1776
     else:
         out_atlas = media_dir / "gemini-cat-atlas.webp"
         out_manifest = media_dir / "catRigManifest.js"
         manifest_var = "GeminiCatRigManifest"
+        force_h = 1776
 
     return pack_v6_atlas(
         layers=layers,
@@ -3213,6 +4647,7 @@ def build_form(
         out_manifest_js=out_manifest,
         meta=meta,
         manifest_var=manifest_var,
+        force_atlas_h=force_h,
     )
 
 
@@ -3230,17 +4665,34 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Build hybrid-master-v6 atlas and rig manifest")
     parser.add_argument("--sources", type=Path, default=DEFAULT_SOURCES_DIR)
     parser.add_argument("--media", type=Path, default=DEFAULT_MEDIA_DIR)
-    parser.add_argument("--forms", type=str, default="adult", help="Comma-separated forms: adult or adult,chibi")
+    parser.add_argument("--forms", type=str, default="adult", help="Comma-separated forms: adult, jk, or chibi")
     parser.add_argument("--strict", action="store_true", help="Phase B strict mode (validates all 12+12 PNGs)")
+    parser.add_argument("--rebuild-desk", action="store_true", help="Rebuild wide light+dark cel-shaded desk WebPs")
+    parser.add_argument("--sync-outfit-manifest", action="store_true", help="Sync full104 desk/hair metadata into outfitManifest.json")
     args = parser.parse_args(argv)
+
+    if args.rebuild_desk:
+        dl = _build_desk_variant(dark=False)
+        dd = _build_desk_variant(dark=True)
+        Image.fromarray(dl, "RGBA").save(args.media / "prop-desk-table.webp", format="WEBP", quality=92, method=6)
+        Image.fromarray(dd, "RGBA").save(args.media / "prop-desk-table-dark.webp", format="WEBP", quality=92, method=6)
+        print(f"Rebuilt prop-desk-table.webp ({(args.media / 'prop-desk-table.webp').stat().st_size} B) & dark ({(args.media / 'prop-desk-table-dark.webp').stat().st_size} B)")
 
     forms = ["adult", "chibi"] if args.strict else [f.strip().lower() for f in args.forms.split(",") if f.strip()]
     for f in forms:
-        if f not in ("adult", "chibi"):
-            raise ValueError(f"Unsupported form '{f}' (expected 'adult' or 'chibi')")
+        if f not in ("adult", "jk", "chibi"):
+            raise ValueError(f"Unsupported form '{f}' (expected 'adult', 'jk', or 'chibi')")
 
+    hair_geoms: Dict[str, Dict[str, Any]] = {}
     for f in forms:
-        build_form(form=f, sources_dir=args.sources, media_dir=args.media, strict=args.strict)
+        mf = build_form(form=f, sources_dir=args.sources, media_dir=args.media, strict=args.strict)
+        if f == "adult" and "hairGeometry" in mf:
+            hair_geoms["starry-dress"] = mf["hairGeometry"]
+        elif f == "jk" and "hairGeometry" in mf:
+            hair_geoms["starry-jk"] = mf["hairGeometry"]
+
+    if args.sync_outfit_manifest:
+        _sync_outfit_manifest(args.media, build_keys_104(), hair_geoms)
 
     removed = remove_retired_media(args.media)
     if removed:

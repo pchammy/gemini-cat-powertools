@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import math
+import sys
+import threading
 import time
-from dataclasses import dataclass, field
+import weakref
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
-    QConicalGradient,
     QFont,
     QIcon,
     QImage,
@@ -20,9 +21,6 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
-    QPolygonF,
-    QRadialGradient,
-    QTransform,
 )
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -37,58 +35,37 @@ from PyQt6.QtWidgets import (
 )
 
 from pet_core import (
-    CENTER_HIGHLIGHT_CODES,
-    DESK_KEY_BY_CODE,
-    EXTENDED_KEYS,
     I18N_BUNDLE,
     KEY_ROWS,
     SHARED_RULES,
     compute_event_total_tokens,
-    compute_mouse_arm_transform,
     format_combo_label,
     format_compact_tokens,
     format_duration_ms,
     format_usd,
-    is_hybrid_v6_manifest,
     pick_cost_mood,
     resolve_companion_rank,
     resolve_language,
 )
 
-DEFAULT_DESK_KB_QUAD: tuple[tuple[float, float], ...] = (
-    (292.0, 796.0),
-    (732.0, 796.0),
-    (758.0, 894.0),
-    (266.0, 894.0),
-)
-_DESK_KEY_BY_LABEL: dict[str, dict[str, Any]] = {}
-for _k in EXTENDED_KEYS:
-    _DESK_KEY_BY_LABEL.setdefault(_k["label"], _k)
+from pet_overlays_stage import (LS_INK, LS_TITLE, LS_MUTED, LS_INDIGO, LS_PINK, LS_GOLD_INK, _draw_starry_card, _heatmap_color, _make_starry_gradient)
 
-STAR_PALETTES = (
-    (QColor(122, 222, 250), QColor(191, 181, 252), QColor(245, 173, 224), QColor(252, 232, 166)),
-    (QColor(250, 166, 219), QColor(209, 173, 252), QColor(133, 217, 252), QColor(252, 219, 184)),
-    (QColor(252, 232, 158), QColor(250, 181, 224), QColor(173, 186, 252), QColor(125, 224, 252)),
-)
 
-# Light-starry palette tokens shared across HUD & speech cards
-LS_INK = QColor(15, 23, 42)
-LS_TITLE = QColor(30, 41, 59)
-LS_MUTED = QColor(51, 65, 85)
-LS_INDIGO = QColor(79, 70, 229)
-LS_PINK = QColor(219, 39, 119)
-LS_GOLD_INK = QColor(180, 83, 9)
-LS_LAVENDER_BORDER = QColor(255, 255, 255, 192)
-LS_HAPPY_BORDER = QColor(255, 255, 255, 206)
-LS_COZY_BORDER = QColor(255, 255, 255, 206)
-
-_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-_FINGER_MAX_LEN = (34.0, 40.0, 42.0, 40.0, 35.0)
-_FINGER_BASE_R = (5.1, 4.5, 4.6, 4.3, 3.9)
-_FINGER_TIP_R = (4.1, 3.7, 3.8, 3.5, 3.2)
-_SKIN_INK = QColor("#6d4d6d")
-
-from pet_overlays_stage import (_draw_starry_card, _heatmap_color, _make_starry_gradient)
+if sys.platform == "win32":
+    _UI_FONT_FAMILY = "Microsoft YaHei UI"
+    _MONO_FONT_FAMILY = "Consolas"
+    _UI_FONT_CSS = "'Microsoft YaHei UI','Segoe UI',sans-serif"
+    _MONO_FONT_CSS = "'Consolas','Microsoft YaHei UI',monospace"
+elif sys.platform == "darwin":
+    _UI_FONT_FAMILY = "PingFang SC"
+    _MONO_FONT_FAMILY = "Menlo"
+    _UI_FONT_CSS = "'PingFang SC','SF Pro Text','Helvetica Neue',sans-serif"
+    _MONO_FONT_CSS = "'Menlo','PingFang SC',monospace"
+else:
+    _UI_FONT_FAMILY = "Noto Sans CJK SC"
+    _MONO_FONT_FAMILY = "DejaVu Sans Mono"
+    _UI_FONT_CSS = "'Noto Sans CJK SC','Noto Sans',sans-serif"
+    _MONO_FONT_CSS = "'DejaVu Sans Mono','Noto Sans CJK SC',monospace"
 
 
 def paint_whisper_pill(
@@ -103,7 +80,7 @@ def paint_whisper_pill(
     """Paint translucent light-starry whisper pill above or at top of stage."""
     sc = scale_factor
     painter.save()
-    painter.setFont(QFont("Microsoft YaHei UI", max(8, round(8.5 * sc)), QFont.Weight.DemiBold))
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(8, round(8.5 * sc)), QFont.Weight.DemiBold))
     fm = painter.fontMetrics()
     tw = min(stage_rect.width() - 16, fm.horizontalAdvance(text) + round(20 * sc))
     th = round(23 * sc)
@@ -133,7 +110,8 @@ def paint_key_bubbles(
     t = float(frame["t"])
     sc = scale_factor
     painter.save()
-    painter.setFont(QFont("Consolas", max(8, round(9.5 * sc)), QFont.Weight.Bold))
+    painter.setFont(QFont(_MONO_FONT_FAMILY, max(8, round(9.5 * sc)), QFont.Weight.Bold))
+    base_opacity = painter.opacity()
     for idx, b in enumerate(key_bubbles):
         p = max(0.0, min(1.0, (t - b.start_t) / b.dur))
         alpha = 1.0 - p * p
@@ -145,12 +123,14 @@ def paint_key_bubbles(
 
         b_col = QColor(244, 114, 182, round(235 * alpha)) if b.side == "right" else QColor(147, 197, 253, round(235 * alpha)) if b.side == "space" else QColor(196, 181, 253, round(235 * alpha))
         t_col = QColor(190, 24, 93, round(250 * alpha)) if b.side == "right" else QColor(29, 78, 216, round(250 * alpha)) if b.side == "space" else QColor(30, 27, 75, round(250 * alpha))
-        painter.setOpacity(painter.opacity() * max(0.0, min(1.0, alpha)))
+        painter.save()
+        painter.setOpacity(base_opacity * max(0.0, min(1.0, alpha)))
         painter.setBrush(_make_starry_gradient(r))
         painter.setPen(QPen(b_col, 1.3))
         painter.drawRoundedRect(r, 7.0 * sc, 7.0 * sc)
         painter.setPen(t_col)
         painter.drawText(r, Qt.AlignmentFlag.AlignCenter, b.label)
+        painter.restore()
     painter.restore()
 
 
@@ -189,12 +169,12 @@ def paint_task_bubble(
     inner = card.adjusted(pad_x, pad_y, -pad_x, -pad_y)
 
     head_h = (17.0 if compact_w else 20.0) * sc
-    painter.setFont(QFont("Microsoft YaHei UI", max(8, round((8.4 if compact_w else 9.2) * sc)), QFont.Weight.Bold))
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(8, round((8.4 if compact_w else 9.2) * sc)), QFont.Weight.Bold))
     painter.setPen(LS_INDIGO)
     title_w = (68.0 if is_en else (60.0 if compact_w else 72.0)) * sc
-    painter.drawText(QRectF(inner.left(), inner.top(), title_w, head_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "✦ Task Done" if is_en else "✦ 任务完成")
+    painter.drawText(QRectF(inner.left(), inner.top(), title_w, head_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "★ Task Done" if is_en else "★ 任务完成")
 
-    painter.setFont(QFont("Microsoft YaHei UI", max(8, round(8.0 * sc)), QFont.Weight.DemiBold))
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(8, round(8.0 * sc)), QFont.Weight.DemiBold))
     close_w = (16.0 if compact_w else 18.0) * sc
     pin_w = (34.0 if (is_en or not compact_w) else 30.0) * sc
     btn_h = (15.5 if compact_w else 17.0) * sc
@@ -214,7 +194,7 @@ def paint_task_bubble(
     painter.drawText(close_rect, Qt.AlignmentFlag.AlignCenter, "×")
 
     model_name = str(event.get("modelName") or "Gemini")
-    painter.setFont(QFont("Microsoft YaHei UI", max(8, round(8.0 * sc))))
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(8, round(8.0 * sc))))
     fm_m = painter.fontMetrics()
     model_x = inner.left() + title_w + 2 * sc
     max_model_w = max(24.0 * sc, pin_rect.left() - model_x - 4 * sc)
@@ -231,7 +211,7 @@ def paint_task_bubble(
     sub_h = (13.0 if compact_w else 15.0) * sc
     mood = pick_cost_mood(event.get("totalCostUsd") or 0.0)
     subj = str(event.get("taskTitle") or "").strip() or ("Completed a coding turn" if is_en else "完成一轮对话任务")
-    painter.setFont(QFont("Microsoft YaHei UI", max(8, round((7.8 if compact_w else 8.2) * sc))))
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(8, round((7.8 if compact_w else 8.2) * sc))))
     fm_s = painter.fontMetrics()
     mood_w = fm_s.horizontalAdvance(mood) + 6 * sc
     subj_w = max(36.0, inner.width() - mood_w - 4 * sc)
@@ -274,13 +254,13 @@ def paint_task_bubble(
         lbl_y = mr.top() + (1.5 if compact_card else 2.5) * sc
         val_y = mr.top() + (10.0 if compact_card else 13.0) * sc
         sub_off = (11.0 if compact_card else 13.0) * sc
-        painter.setFont(QFont("Microsoft YaHei UI", max(8, round((7.8 if compact_card else (8.0 if compact_w else 8.2)) * sc))))
+        painter.setFont(QFont(_UI_FONT_FAMILY, max(8, round((7.8 if compact_card else (8.0 if compact_w else 8.2)) * sc))))
         painter.setPen(LS_MUTED)
         painter.drawText(QRectF(mr.left() + 5 * sc, lbl_y, mr.width() - 8 * sc, 11 * sc), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, lbl)
-        painter.setFont(QFont("Consolas", max(8, round((8.5 if compact_card else (9.2 if compact_w else 10.5)) * sc)), QFont.Weight.Bold))
+        painter.setFont(QFont(_MONO_FONT_FAMILY, max(8, round((8.5 if compact_card else (9.2 if compact_w else 10.5)) * sc)), QFont.Weight.Bold))
         painter.setPen(LS_GOLD_INK if is_usd else LS_INK)
         painter.drawText(QRectF(mr.left() + 5 * sc, val_y, mr.width() - 8 * sc, 15 * sc), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, val)
-        painter.setFont(QFont("Microsoft YaHei UI", max(7, round((7.2 if compact_card else (7.4 if compact_w else 7.8)) * sc))))
+        painter.setFont(QFont(_UI_FONT_FAMILY, max(7, round((7.2 if compact_card else (7.4 if compact_w else 7.8)) * sc))))
         painter.setPen(LS_MUTED)
         painter.drawText(QRectF(mr.left() + 5 * sc, mr.bottom() - sub_off, mr.width() - 8 * sc, 11 * sc), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, painter.fontMetrics().elidedText(sub, Qt.TextElideMode.ElideRight, round(mr.width() - 8 * sc)))
 
@@ -311,9 +291,9 @@ def paint_micro_bubble(painter: QPainter, rect: QRectF, event: dict[str, Any], *
     dur_str = format_duration_ms(event.get("durationMs") or 0.0).replace(" ", "\u00a0")
     pill = QRectF(rect.left(), rect.top() + 4 * sc, rect.width(), 26 * sc)
     _draw_starry_card(painter, pill, 11 * sc, kind="normal", border_width=1.2)
-    painter.setFont(QFont("Consolas", max(8, round(8.5 * sc)), QFont.Weight.Bold))
+    painter.setFont(QFont(_MONO_FONT_FAMILY, max(8, round(8.5 * sc)), QFont.Weight.Bold))
     painter.setPen(LS_INK)
-    painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, f"✦ {usd_str} · {total_tok} tok · {dur_str}")
+    painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, f"★ {usd_str} · {total_tok} tok · {dur_str}")
     painter.restore()
 
 
@@ -341,8 +321,8 @@ def paint_capsule(
     painter.setBrush(dot_grad)
     painter.drawEllipse(dot_rect)
 
-    painter.setFont(QFont("Microsoft YaHei UI", max(8, round(9 * sc)), QFont.Weight.DemiBold))
-    name_text = "✦ Gemini Cat" if is_en else "✦ Gemini 娘"
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(8, round(9 * sc)), QFont.Weight.DemiBold))
+    name_text = "★ Gemini Cat" if is_en else "★ Gemini 娘"
     name_w = painter.fontMetrics().horizontalAdvance(name_text) + 4 * sc
     name_rect = QRectF(dot_rect.right() + 6 * sc, rect.top(), name_w, rect.height())
     painter.setPen(LS_INK)
@@ -352,14 +332,14 @@ def paint_capsule(
     usd_txt = f"~{format_usd(bubble_event.get('totalCostUsd'))}" if bubble_event else ("Idle" if is_en else "待命中")
     usd_left = name_rect.right() + 4 * sc
     usd_w = max(44.0 * sc, act_rect.left() - usd_left - 6 * sc)
-    painter.setFont(QFont("Consolas", max(8, round(9 * sc)), QFont.Weight.Bold))
+    painter.setFont(QFont(_MONO_FONT_FAMILY, max(8, round(9 * sc)), QFont.Weight.Bold))
     painter.setPen(LS_GOLD_INK)
     painter.drawText(QRectF(usd_left, rect.top(), usd_w, rect.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, usd_txt)
 
     painter.setBrush(QColor(238, 242, 255))
     painter.setPen(QPen(QColor(196, 181, 253), 1.0))
     painter.drawRoundedRect(act_rect, 9 * sc, 9 * sc)
-    painter.setFont(QFont("Microsoft YaHei UI", max(8, round(8.0 * sc))))
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(8, round(8.0 * sc))))
     painter.setPen(LS_INDIGO)
     painter.drawText(act_rect, Qt.AlignmentFlag.AlignCenter, ("Lock" if locked else "Open") if is_en else ("锁定" if locked else "展开"))
     painter.restore()
@@ -390,7 +370,7 @@ def paint_desk_ticker_pill(
     if len(combo_text) > 15:
         combo_text = combo_text.replace("Space", "␣")
     is_active = len(sim.extended_pressed_codes) > 0
-    painter.setFont(QFont("Microsoft YaHei UI", max(8, round(8.0 * sc)), QFont.Weight.Bold))
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(8, round(8.0 * sc)), QFont.Weight.Bold))
     fm = painter.fontMetrics()
     combo_w = min(inner.width() * 0.48, max(50.0 * sc, fm.horizontalAdvance(combo_text) + 12 * sc))
     combo_r = QRectF(inner.left(), inner.top(), combo_w, inner.height())
@@ -407,12 +387,12 @@ def paint_desk_ticker_pill(
     painter.setPen(QColor(255, 255, 255) if is_active else LS_MUTED)
     painter.drawText(combo_r, Qt.AlignmentFlag.AlignCenter, fm.elidedText(combo_text, Qt.TextElideMode.ElideRight, round(combo_w - 6 * sc)))
 
-    scene_badge = {"academic": "学", "turbo": "冲", "night": "夜", "comfort": "茶"}.get(str(frame.get("scene_mode") or "casual"), "✦")
+    scene_badge = {"academic": "学", "turbo": "冲", "night": "夜", "comfort": "茶"}.get(str(frame.get("scene_mode") or "casual"), "★")
     if is_en:
-        scene_badge = {"academic": "A", "turbo": "T", "night": "N", "comfort": "C"}.get(str(frame.get("scene_mode") or "casual"), "✦")
+        scene_badge = {"academic": "A", "turbo": "T", "night": "N", "comfort": "C"}.get(str(frame.get("scene_mode") or "casual"), "★")
     unit_lbl = " hits" if is_en else "击"
-    right_txt = f"{scene_badge}·{sim.total_presses}{unit_lbl}" + (" 🔒" if locked else "")
-    painter.setFont(QFont("Microsoft YaHei UI", max(8, round(8.0 * sc)), QFont.Weight.DemiBold))
+    right_txt = f"{scene_badge} {sim.total_presses}{unit_lbl}" + (" 🔒" if locked else "")
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(8, round(8.0 * sc)), QFont.Weight.DemiBold))
     right_w = min(inner.width() * 0.30, painter.fontMetrics().horizontalAdvance(right_txt) + 10 * sc)
     right_r = QRectF(inner.right() - right_w, inner.top(), right_w, inner.height())
     painter.setPen(LS_INDIGO)
@@ -420,11 +400,22 @@ def paint_desk_ticker_pill(
 
     center_txt = "Local key counts" if is_en else "仅本地键位计数"
     center_r = QRectF(combo_r.right() + 6 * sc, inner.top(), max(0.0, right_r.left() - combo_r.right() - 10 * sc), inner.height())
-    painter.setFont(QFont("Microsoft YaHei UI", max(8, round(8.2 * sc))))
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(8, round(8.2 * sc))))
     painter.setPen(LS_MUTED)
     if painter.fontMetrics().horizontalAdvance(center_txt) <= center_r.width() + 2.0:
         painter.drawText(center_r, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, painter.fontMetrics().elidedText(center_txt, Qt.TextElideMode.ElideRight, round(center_r.width())))
     painter.restore()
+
+
+_HEATMAP_BASELINES: weakref.WeakKeyDictionary[Any, dict[str, dict[str, int]]] = weakref.WeakKeyDictionary()
+
+
+def reset_heatmap_baseline(sim: Any) -> None:
+    """Clear tracked heatmap baseline for a simulation instance after an explicit stats reset."""
+    try:
+        _HEATMAP_BASELINES.pop(sim, None)
+    except TypeError:
+        pass
 
 
 def paint_key_hud(
@@ -438,6 +429,7 @@ def paint_key_hud(
     compact: bool,
     show_key_heatmap: bool = False,
     key_counts: dict[str, int] | None = None,
+    session_base_counts: dict[str, int] | None = None,
 ) -> None:
     """Paint light-starry 21-key or compact 2-row keyboard HUD."""
     sc = scale_factor
@@ -446,11 +438,50 @@ def paint_key_hud(
     hm_max = 0
     hm_counts: dict[str, int] = {}
     if show_key_heatmap:
-        for row in KEY_ROWS:
-            for k in row:
-                c = int((key_counts or {}).get(k["code"], 0)) + int(sim.hit_counts.get(k["code"], 0))
+        all_codes = [k["code"] for row in KEY_ROWS for k in row]
+        if session_base_counts is not None:
+            for code in all_codes:
+                persisted = int((key_counts or {}).get(code, 0))
+                sess = int(sim.hit_counts.get(code, 0))
+                base = int(session_base_counts.get(code, 0))
+                c = persisted + max(0, sess - base)
                 if c > 0:
-                    hm_counts[k["code"]] = c
+                    hm_counts[code] = c
+                    if c > hm_max:
+                        hm_max = c
+        elif key_counts is None:
+            reset_heatmap_baseline(sim)
+            for code in all_codes:
+                c = int(sim.hit_counts.get(code, 0))
+                if c > 0:
+                    hm_counts[code] = c
+                    if c > hm_max:
+                        hm_max = c
+        else:
+            cur_persisted = {code: int(key_counts.get(code, 0)) for code in all_codes}
+            snap: dict[str, dict[str, int]] | None = None
+            try:
+                snap = _HEATMAP_BASELINES.get(sim)
+            except TypeError:
+                snap = None
+            if snap is None or snap.get("last_persisted") != cur_persisted:
+                hit_at_snap = {code: int(sim.hit_counts.get(code, 0)) for code in all_codes}
+                snap = {"last_persisted": cur_persisted, "hit_at_snap": hit_at_snap}
+                try:
+                    _HEATMAP_BASELINES[sim] = snap
+                except TypeError:
+                    pass
+            else:
+                hit_at_snap = snap["hit_at_snap"]
+                for code in all_codes:
+                    cur_hit = int(sim.hit_counts.get(code, 0))
+                    if cur_hit < hit_at_snap.get(code, 0):
+                        hit_at_snap[code] = cur_hit
+            for code in all_codes:
+                cur_hit = int(sim.hit_counts.get(code, 0))
+                c = cur_persisted[code] + max(0, cur_hit - snap["hit_at_snap"].get(code, 0))
+                if c > 0:
+                    hm_counts[code] = c
                     if c > hm_max:
                         hm_max = c
     painter.save()
@@ -465,7 +496,7 @@ def paint_key_hud(
     if is_en and combo_text in ("待机", "等待按键"):
         combo_text = "Idle"
     is_active = len(sim.pressed_codes) > 0
-    painter.setFont(QFont("Microsoft YaHei UI", max(7, round(8.0 * sc)), QFont.Weight.Bold))
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(7, round(8.0 * sc)), QFont.Weight.Bold))
     combo_w = min(inner.width() * 0.38, max(44.0 * sc, painter.fontMetrics().horizontalAdvance(combo_text) + 12 * sc))
     combo_rect = QRectF(inner.left(), inner.top(), combo_w, head_h)
     if is_active:
@@ -485,7 +516,7 @@ def paint_key_hud(
     chip_w = min(78.0 * sc, inner.width() * 0.34)
     chip_rect = QRectF(inner.right() - chip_w, inner.top() + 1 * sc, chip_w, head_h - 2 * sc)
 
-    painter.setFont(QFont("Consolas", max(7, round(8.0 * sc))))
+    painter.setFont(QFont(_MONO_FONT_FAMILY, max(7, round(8.0 * sc))))
     painter.setPen(LS_MUTED)
     hits_lbl = f"{sim.total_presses} hits" if is_en else f"{sim.total_presses} 击"
     hits_w = max(18.0 * sc, chip_rect.left() - combo_rect.right() - 8 * sc)
@@ -499,7 +530,7 @@ def paint_key_hud(
         painter.setPen(QPen(QColor(196, 181, 253), 1.0))
         chip_fg = LS_INDIGO
     painter.drawRoundedRect(chip_rect, chip_rect.height() * 0.5, chip_rect.height() * 0.5)
-    painter.setFont(QFont("Microsoft YaHei UI", max(7, round(7.5 * sc)), QFont.Weight.DemiBold))
+    painter.setFont(QFont(_UI_FONT_FAMILY, max(7, round(7.5 * sc)), QFont.Weight.DemiBold))
     painter.setPen(chip_fg)
     painter.drawText(chip_rect, Qt.AlignmentFlag.AlignCenter, chip_text)
 
@@ -590,42 +621,74 @@ def paint_key_hud(
                 painter.setPen(QPen(QColor(255, 255, 255, 200), 1.0))
             painter.drawRoundedRect(cap_draw, 6 * sc, 6 * sc)
 
-            painter.setFont(QFont("Microsoft YaHei UI", max(7, round(8.5 * sc)), QFont.Weight.DemiBold))
+            painter.setFont(QFont(_UI_FONT_FAMILY, max(7, round(8.5 * sc)), QFont.Weight.DemiBold))
             painter.setPen(QColor(255, 255, 255) if pressed else LS_INK)
             painter.drawText(cap_draw, Qt.AlignmentFlag.AlignCenter, k["label"])
 
             cnt = sim.hit_counts.get(k["code"], 0)
             if cnt > 0:
-                painter.setFont(QFont("Consolas", max(6, round(6.5 * sc))))
+                painter.setFont(QFont(_MONO_FONT_FAMILY, max(6, round(6.5 * sc))))
                 painter.setPen(QColor(255, 255, 255, 215) if pressed else QColor(100, 116, 139, 195))
                 painter.drawText(cap_draw.adjusted(2 * sc, 1 * sc, -3 * sc, -1 * sc), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight, str(cnt) if cnt < 1000 else "999+")
     painter.restore()
 
 
+_ATLAS_PIXMAP_CACHE: dict[tuple[str, int, int], QPixmap] = {}
+
+
 def build_layer_pixmaps_and_icon(
-    atlas_path: Path, manifest: dict[str, Any]
+    atlas_path: Path,
+    manifest: dict[str, Any],
+    *,
+    atlas_image: QImage | QPixmap | None = None,
 ) -> tuple[Path, QPixmap, dict[str, tuple[QPixmap, tuple[int, int, int, int]]], QIcon]:
-    """Resolve atlas pixmap, slice layer sub-pixmaps for squeezed peek/overlays, and build tray icon."""
+    """Resolve atlas pixmap (reusing shared decoded image/cache), slice layer sub-pixmaps, and build tray icon."""
     resolved = atlas_path
-    atlas = QPixmap(str(resolved))
-    if atlas.isNull() and resolved.suffix.lower() == ".webp" and resolved.with_suffix(".png").exists():
-        resolved = resolved.with_suffix(".png")
-        atlas = QPixmap(str(resolved))
+    atlas: QPixmap
+    if isinstance(atlas_image, QPixmap) and not atlas_image.isNull():
+        atlas = atlas_image
+    elif isinstance(atlas_image, QImage) and not atlas_image.isNull():
+        atlas = QPixmap.fromImage(atlas_image)
+    else:
+        cache_key: tuple[str, int, int] | None = None
+        try:
+            st = resolved.stat()
+            cache_key = (str(resolved.resolve()), int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            cache_key = None
+        cached = _ATLAS_PIXMAP_CACHE.get(cache_key) if cache_key is not None else None
+        if cached is not None and not cached.isNull():
+            atlas = cached
+        else:
+            atlas = QPixmap(str(resolved))
+            if atlas.isNull() and resolved.suffix.lower() == ".webp" and resolved.with_suffix(".png").exists():
+                resolved = resolved.with_suffix(".png")
+                atlas = QPixmap(str(resolved))
+                try:
+                    st2 = resolved.stat()
+                    cache_key = (str(resolved.resolve()), int(st2.st_mtime_ns), int(st2.st_size))
+                except OSError:
+                    cache_key = None
+            if not atlas.isNull() and cache_key is not None:
+                if len(_ATLAS_PIXMAP_CACHE) > 4:
+                    _ATLAS_PIXMAP_CACHE.clear()
+                _ATLAS_PIXMAP_CACHE[cache_key] = atlas
     layer_pixmaps: dict[str, tuple[QPixmap, tuple[int, int, int, int]]] = {}
     for name, meta in (manifest.get("layers") or {}).items():
         ax, ay, aw, ah = meta["atlas"]
         ox, oy, ow, oh = meta["orig"]
         layer_pixmaps[name] = (atlas.copy(ax, ay, aw, ah), (ox, oy, ow, oh))
-    head_meta = (manifest.get("layers") or {}).get("head_base")
-    if head_meta and not atlas.isNull():
-        hx, hy, hw, hh = head_meta["atlas"]
-        side = min(hw, hh)
-        crop = atlas.copy(hx + (hw - side) // 2, hy, side, side).scaled(
-            64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
-        )
-        icon = QIcon(crop)
-    else:
-        icon = QIcon()
+    avatar_path = atlas_path.parent / "gemini-cat-avatar.png"
+    icon = QIcon(str(avatar_path)) if avatar_path.exists() else QIcon()
+    if icon.isNull():
+        head_meta = (manifest.get("layers") or {}).get("head_base")
+        if head_meta and not atlas.isNull():
+            hx, hy, hw, hh = head_meta["atlas"]
+            side = min(hw, hh)
+            crop = atlas.copy(hx + (hw - side) // 2, hy, side, side).scaled(
+                64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            icon = QIcon(crop)
     return resolved, atlas, layer_pixmaps, icon
 
 
@@ -639,6 +702,116 @@ def _quota_arc_color(frac: float) -> QColor:
     return QColor(14, 165, 233)
 
 
+def merge_freshest_quota_snapshot(
+    quota_snapshot: dict[str, dict[str, Any]] | None,
+    last_run_usage: dict[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Prefer fresh quota-snapshots.json embedded in lastRunUsage over older quota-samples.json."""
+    merged: dict[str, dict[str, Any]] = {}
+    if isinstance(quota_snapshot, dict):
+        for fam, buckets in quota_snapshot.items():
+            if isinstance(buckets, dict):
+                merged[fam] = dict(buckets)
+    fresh = (last_run_usage or {}).get("quota") if isinstance(last_run_usage, dict) else None
+    if isinstance(fresh, dict):
+        for fam in ("gemini", "claude"):
+            fb = fresh.get(fam)
+            if not isinstance(fb, dict):
+                continue
+            dst = merged.setdefault(fam, {})
+            for wk in ("5h", "weekly"):
+                b = fb.get(wk)
+                if isinstance(b, dict) and isinstance(b.get("fraction"), (int, float)):
+                    dst[wk] = dict(b)
+    return merged
+
+
+def _fmt_usage_usd(val: Any) -> str:
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(n) or n < 0:
+        return "—"
+    if n == 0.0:
+        return "$0.00"
+    if n < 0.01:
+        return f"${n:.4f}"
+    if n < 1.0:
+        return f"${n:.2f}" if round(n, 2) == round(n, 3) else f"${n:.3f}"
+    return f"${n:.2f}"
+
+
+def format_last_run_pill_text(last_run_usage: dict[str, Any] | None, lang: str = "zh") -> str:
+    """Format compact desktop pill readout from PowerTools lastRunUsage (e.g. '18.4k · $0.06' or '—')."""
+    _ = lang
+    if not isinstance(last_run_usage, dict) or not last_run_usage.get("available"):
+        return "—"
+    lr = last_run_usage.get("lastRun")
+    if not isinstance(lr, dict):
+        return "—"
+    tok = format_compact_tokens(lr.get("totalTokens") or 0)
+    usd = lr.get("usdCost")
+    if lr.get("pricingMatched") and isinstance(usd, (int, float)):
+        return f"{tok} · {_fmt_usage_usd(usd)}"
+    return f"{tok} · —"
+
+
+def format_last_run_tooltip(last_run_usage: dict[str, Any] | None, lang: str = "zh") -> str:
+    """Format rich multi-line hover tooltip with token breakdown, CNY cost, totals, and fresh quota."""
+    en = resolve_language(lang) == "en"
+    if not isinstance(last_run_usage, dict) or not last_run_usage.get("available"):
+        err = str((last_run_usage or {}).get("error") or ("No run data" if en else "暂无运行记录"))
+        return f"PowerTools · {err}"
+    lr = last_run_usage.get("lastRun")
+    if not isinstance(lr, dict):
+        return "PowerTools · No run data" if en else "PowerTools · 暂无运行记录"
+    model = str(lr.get("pricingModel") or lr.get("model") or "unknown")
+    in_t = format_compact_tokens(lr.get("inputTokens") or 0)
+    out_t = format_compact_tokens(lr.get("outputTokens") or 0)
+    cr_t = format_compact_tokens(lr.get("cacheReadTokens") or 0)
+    th_t = format_compact_tokens(lr.get("thinkingTokens") or 0)
+    tot_t = format_compact_tokens(lr.get("totalTokens") or 0)
+    usd_s = _fmt_usage_usd(lr.get("usdCost")) if lr.get("pricingMatched") else ("Unpriced" if en else "待匹配费率")
+    cny_v = lr.get("cnyCost")
+    cny_s = f" (≈¥{float(cny_v):.2f})" if isinstance(cny_v, (int, float)) else ""
+    lines = [
+        f"{'Last Run' if en else '上次运行'} ({model})",
+        f"{'Total' if en else '总计'}: {tot_t} · {usd_s}{cny_s}",
+        (
+            f"In {in_t} · Out {out_t} (incl. Think {th_t}) · Cache {cr_t}"
+            if en
+            else f"输入 {in_t} · 输出 {out_t}（含思考 {th_t}）· 缓存 {cr_t}"
+        ),
+    ]
+    ts = last_run_usage.get("todaySummary")
+    if isinstance(ts, dict) and int(ts.get("runCount") or 0) > 0:
+        t_cny = f" / ¥{float(ts['cnyCost']):.2f}" if isinstance(ts.get("cnyCost"), (int, float)) else ""
+        lines.append(
+            f"{'Today' if en else '今日累计'}: {int(ts['runCount'])} runs · {format_compact_tokens(ts.get('totalTokens') or 0)} · {_fmt_usage_usd(ts.get('usdCost'))}{t_cny}"
+            if en
+            else f"今日累计: {int(ts['runCount'])} 次 · {format_compact_tokens(ts.get('totalTokens') or 0)} · {_fmt_usage_usd(ts.get('usdCost'))}{t_cny}"
+        )
+    cs = last_run_usage.get("conversationSummary")
+    if isinstance(cs, dict) and int(cs.get("runCount") or 0) > 0:
+        lines.append(
+            f"{'This chat' if en else '本对话'}: {int(cs['runCount'])} runs · {format_compact_tokens(cs.get('totalTokens') or 0)} · {_fmt_usage_usd(cs.get('usdCost'))}"
+            if en
+            else f"本对话: {int(cs['runCount'])} 次 · {format_compact_tokens(cs.get('totalTokens') or 0)} · {_fmt_usage_usd(cs.get('usdCost'))}"
+        )
+    q = last_run_usage.get("quota") or {}
+    gem = q.get("gemini") if isinstance(q, dict) else None
+    if isinstance(gem, dict):
+        parts = []
+        if isinstance((gem.get("5h") or {}).get("percent"), (int, float)):
+            parts.append(f"5h {gem['5h']['percent']:.1f}%")
+        if isinstance((gem.get("weekly") or {}).get("percent"), (int, float)):
+            parts.append(f"W {gem['weekly']['percent']:.1f}%")
+        if parts:
+            lines.append(f"Gemini {'Quota' if en else '额度'}: {' · '.join(parts)}")
+    return "\n".join(lines)
+
+
 def paint_agent_status_and_quota(
     painter: QPainter,
     stage_rect: QRectF,
@@ -646,15 +819,20 @@ def paint_agent_status_and_quota(
     agent_state: dict[str, Any] | None,
     quota_snapshot: dict[str, dict[str, Any]] | None,
     bubble_event: dict[str, Any] | None = None,
+    last_run_usage: dict[str, Any] | None = None,
     scale_factor: float = 1.0,
     lang: str = "zh",
     t: float = 0.0,
+    cpm: int | None = None,
     wpm: int = 0,
+    speed_unit: str = "wpm",
     owner_style: dict[str, Any] | None = None,
     bubble_visible: bool = False,
     out_listener_rect: QRectF | None = None,
+    out_usage_rect: QRectF | None = None,
+    out_speed_rect: QRectF | None = None,
 ) -> QRectF:
-    """Paint Row 1 HUD bar: Agent badge, clickable 0T/AI listener status pill, WPM pill, and Quota ring/%."""
+    """Paint Row 1 HUD bar: Agent badge, clickable WPM/CPM pill, PowerTools last-run pill, and fresh Quota ring/%."""
     _ = bubble_event
     sc = max(0.75, float(scale_factor or 1.0))
     is_en = str(lang or "zh") == "en"
@@ -665,18 +843,45 @@ def paint_agent_status_and_quota(
     row_h = 20.0 * sc
     cur_x = stage_rect.left() + 6.0 * sc
 
-    # Right cluster: compact Quota ring + inline % pill (reserved first so left pills never collide)
+    # Reserve left Agent badge width FIRST so '思考中' never gets crushed into '...'
+    st_name = str((agent_state or {}).get("state") or "idle")
+    reserve_badge_w = 0.0
+    badge_label = ""
+    badge_bg, badge_fg = QColor(238, 242, 255, 236), QColor(99, 102, 241)
+    if st_name != "idle":
+        palette = {
+            "thinking": (QColor(238, 242, 255, 236), QColor(99, 102, 241), "Think" if is_en else "思考中"),
+            "running_tool": (QColor(236, 254, 255, 238), QColor(8, 145, 178), "Tool" if is_en else "工具"),
+            "waiting_approval": (QColor(255, 251, 235, 245), QColor(217, 119, 6), "Approve" if is_en else "待审批"),
+            "error": (QColor(255, 241, 242, 244), QColor(225, 29, 72), "Err" if is_en else "报错"),
+            "done": (QColor(236, 253, 245, 238), QColor(5, 150, 105), "Done" if is_en else "完成"),
+        }
+        badge_bg, badge_fg, badge_label = palette.get(st_name, palette["thinking"])
+        painter.save()
+        painter.setFont(QFont(_UI_FONT_FAMILY, max(7, round(7.2 * sc)), QFont.Weight.Bold))
+        reserve_badge_w = painter.fontMetrics().horizontalAdvance(badge_label) + 20.0 * sc
+        painter.restore()
+
+    # Right cluster: compact fresh Quota ring + inline % pill (prefers quota-snapshots.json)
     right_limit = stage_rect.right() - 6.0 * sc
-    gem = (quota_snapshot or {}).get("gemini") or {}
+    merged_quota = merge_freshest_quota_snapshot(quota_snapshot, last_run_usage)
+    gem = merged_quota.get("gemini") or {}
     q5 = (gem.get("5h") or {}).get("fraction")
     qw = (gem.get("weekly") or {}).get("fraction")
     if isinstance(q5, (int, float)) or isinstance(qw, (int, float)):
         painter.save()
         sz = row_h
-        pct_txt = f"{round((q5 if isinstance(q5, (int, float)) else qw) * 100)}%"
-        painter.setFont(QFont("Consolas", max(7, round(7.6 * sc)), QFont.Weight.Bold))
+        has_5h = isinstance(q5, (int, float))
+        has_wk = isinstance(qw, (int, float))
+        if has_5h and has_wk and stage_rect.width() >= 295.0 * sc:
+            pct_txt = f"5h {round(q5 * 100)}% · W {round(qw * 100)}%"
+        elif has_5h:
+            pct_txt = f"5h {round(q5 * 100)}%"
+        else:
+            pct_txt = f"W {round(qw * 100)}%"
+        painter.setFont(QFont(_MONO_FONT_FAMILY, max(6, round(6.9 * sc)), QFont.Weight.Bold))
         fm_q = painter.fontMetrics()
-        pw_q = sz + fm_q.horizontalAdvance(pct_txt) + 10.0 * sc
+        pw_q = sz + fm_q.horizontalAdvance(pct_txt) + 8.0 * sc
         pill_q = QRectF(right_limit - pw_q, row_top, pw_q, row_h)
         painter.setBrush(QColor(255, 255, 255, 232))
         painter.setPen(QPen(QColor(196, 181, 253, 185), 1.0))
@@ -695,43 +900,62 @@ def paint_agent_status_and_quota(
             painter.drawArc(rect_arc, 90 * 16, round(-fv * 360 * 16))
         painter.setPen(LS_INK)
         painter.drawText(
-            QRectF(ring_box.right() + 2.0 * sc, row_top, pill_q.right() - ring_box.right() - 6.0 * sc, row_h),
+            QRectF(ring_box.right() + 2.0 * sc, row_top, pill_q.right() - ring_box.right() - 5.0 * sc, row_h),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter,
             pct_txt,
         )
         painter.restore()
         right_limit = pill_q.left() - 4.0 * sc
 
-    st_name = str((agent_state or {}).get("state") or "idle")
-    if st_name != "idle" and (right_limit - cur_x) >= 36.0 * sc:
-        palette = {
-            "thinking": (QColor(238, 242, 255, 236), QColor(99, 102, 241), "Think" if is_en else "思考中"),
-            "running_tool": (QColor(236, 254, 255, 238), QColor(8, 145, 178), "Tool" if is_en else "工具"),
-            "waiting_approval": (QColor(255, 251, 235, 245), QColor(217, 119, 6), "Approve" if is_en else "待审批"),
-            "error": (QColor(255, 241, 242, 244), QColor(225, 29, 72), "Err" if is_en else "报错"),
-            "done": (QColor(236, 253, 245, 238), QColor(5, 150, 105), "Done" if is_en else "完成"),
-        }
-        bg_c, fg_c, label = palette.get(st_name, palette["thinking"])
+    # Real PowerTools last-run Token & USD cost pill (replaces misleading ~$4.05·N/A)
+    usage_txt = format_last_run_pill_text(last_run_usage, lang)
+    if out_usage_rect is not None:
+        out_usage_rect.setRect(0.0, 0.0, 0.0, 0.0)
+    avail_for_usage = right_limit - cur_x - (reserve_badge_w + 4.0 * sc if reserve_badge_w > 0 else 0.0)
+    if usage_txt and avail_for_usage >= 44.0 * sc:
         painter.save()
-        painter.setFont(QFont("Microsoft YaHei UI", max(7, round(7.6 * sc)), QFont.Weight.Bold))
+        painter.setFont(QFont(_MONO_FONT_FAMILY, max(6, round(6.5 * sc)), QFont.Weight.Bold))
+        fm_u = painter.fontMetrics()
+        uw = fm_u.horizontalAdvance(usage_txt) + 10.0 * sc
+        if uw > avail_for_usage and usage_txt != "—" and " · " in usage_txt:
+            compact_u = usage_txt.replace(" · ", "·")
+            uw_c = fm_u.horizontalAdvance(compact_u) + 8.0 * sc
+            if uw_c <= avail_for_usage:
+                usage_txt, uw = compact_u, uw_c
+        if uw <= avail_for_usage:
+            u_rect = QRectF(right_limit - uw, row_top, uw, row_h)
+            has_data = usage_txt != "—"
+            painter.setBrush(QColor(255, 251, 235, 234) if has_data else QColor(255, 255, 255, 200))
+            painter.setPen(QPen(QColor(251, 191, 36, 175) if has_data else QColor(203, 213, 225, 160), 1.0))
+            painter.drawRoundedRect(u_rect, row_h * 0.5, row_h * 0.5)
+            painter.setPen(LS_GOLD_INK if has_data else LS_MUTED)
+            painter.drawText(u_rect, Qt.AlignmentFlag.AlignCenter, usage_txt)
+            if out_usage_rect is not None:
+                out_usage_rect.setRect(u_rect.x(), u_rect.y(), u_rect.width(), u_rect.height())
+            right_limit = u_rect.left() - 4.0 * sc
+        painter.restore()
+
+    if st_name != "idle" and (right_limit - cur_x) >= 36.0 * sc:
+        painter.save()
+        painter.setFont(QFont(_UI_FONT_FAMILY, max(7, round(7.2 * sc)), QFont.Weight.Bold))
         fm = painter.fontMetrics()
-        pw = min(max(36.0 * sc, (right_limit - cur_x) * 0.56), fm.horizontalAdvance(label) + 18.0 * sc)
+        pw = min(right_limit - cur_x, max(reserve_badge_w, 36.0 * sc))
         badge_rect = QRectF(cur_x, row_top, pw, row_h)
         pulse = 0.72 + 0.28 * math.sin(t * 5.2) if st_name == "waiting_approval" else 1.0
-        border_c = QColor(fg_c)
+        border_c = QColor(badge_fg)
         border_c.setAlpha(round(205 * pulse))
-        painter.setBrush(bg_c)
+        painter.setBrush(badge_bg)
         painter.setPen(QPen(border_c, 1.25))
         painter.drawRoundedRect(badge_rect, row_h * 0.5, row_h * 0.5)
         dot_r = 5.4 * sc
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(border_c)
         painter.drawEllipse(QRectF(badge_rect.left() + 5.5 * sc, badge_rect.center().y() - dot_r * 0.5, dot_r, dot_r))
-        painter.setPen(fg_c)
+        painter.setPen(badge_fg)
         painter.drawText(
             QRectF(badge_rect.left() + 13.0 * sc, row_top, badge_rect.width() - 16.0 * sc, row_h),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            fm.elidedText(label, Qt.TextElideMode.ElideRight, round(badge_rect.width() - 16.0 * sc)),
+            fm.elidedText(badge_label, Qt.TextElideMode.ElideRight, round(badge_rect.width() - 16.0 * sc)),
         )
         painter.restore()
         cur_x = badge_rect.right() + 4.0 * sc
@@ -740,21 +964,28 @@ def paint_agent_status_and_quota(
     if out_listener_rect is not None:
         out_listener_rect.setRect(0.0, 0.0, 0.0, 0.0)
 
-    # Compact live WPM pill on Row 1
-    wpm_val = max(0, int(wpm or 0))
+    if out_speed_rect is not None:
+        out_speed_rect.setRect(0.0, 0.0, 0.0, 0.0)
+
+    # Clickable live speed pill on Row 1 (defaults to WPM = round(CPM / 5), click toggles WPM <-> CPM)
+    unit = "cpm" if str(speed_unit or "wpm").strip().lower() == "cpm" else "wpm"
+    cpm_val = max(0, int(cpm)) if cpm is not None else max(0, int(wpm or 0) * 5)
+    speed_val = cpm_val if unit == "cpm" else int(round(cpm_val / 5.0))
     if (right_limit - cur_x) >= 34.0 * sc:
-        w_txt = f"{wpm_val} WPM"
+        w_txt = f"{speed_val} {'CPM' if unit == 'cpm' else 'WPM'}"
         painter.save()
-        painter.setFont(QFont("Consolas", max(6, round(7.0 * sc)), QFont.Weight.Bold))
+        painter.setFont(QFont(_MONO_FONT_FAMILY, max(6, round(7.0 * sc)), QFont.Weight.Bold))
         fm_w = painter.fontMetrics()
         ww = fm_w.horizontalAdvance(w_txt) + 10.0 * sc
         if ww <= (right_limit - cur_x):
             w_rect = QRectF(cur_x, row_top, ww, row_h)
-            painter.setBrush(QColor(238, 242, 255, 228) if wpm_val > 0 else QColor(255, 255, 255, 200))
-            painter.setPen(QPen(QColor(129, 140, 248, 190 if wpm_val > 0 else 120), 1.0))
+            painter.setBrush(QColor(238, 242, 255, 228) if speed_val > 0 else QColor(255, 255, 255, 200))
+            painter.setPen(QPen(QColor(129, 140, 248, 190 if speed_val > 0 else 120), 1.0))
             painter.drawRoundedRect(w_rect, row_h * 0.5, row_h * 0.5)
-            painter.setPen(QColor(67, 56, 202) if wpm_val > 0 else LS_MUTED)
+            painter.setPen(QColor(67, 56, 202) if speed_val > 0 else LS_MUTED)
             painter.drawText(w_rect, Qt.AlignmentFlag.AlignCenter, w_txt)
+            if out_speed_rect is not None:
+                out_speed_rect.setRect(w_rect.x(), w_rect.y(), w_rect.width(), w_rect.height())
         painter.restore()
     return badge_rect
 
@@ -773,7 +1004,7 @@ class PrivacyNoticeDialog(QWidget):
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
         title = QLabel("About & Privacy · Gemini Cat" if is_en else "关于与隐私说明 · Gemini 娘")
-        title.setStyleSheet("color:#1e1b4b;font-family:'Microsoft YaHei UI';font-size:14px;font-weight:700;")
+        title.setStyleSheet(f"color:#1e1b4b;font-family:{_UI_FONT_CSS};font-size:14px;font-weight:700;")
         body = QLabel(
             "1. Keystrokes are counted locally for animation & typing stats only (never uploaded).\n"
             "2. The optional in-page overlay uses Chromium CDP injection scoped to main hub pages (advanced feature; disable anytime if your policy forbids CDP).\n"
@@ -784,7 +1015,7 @@ class PrivacyNoticeDialog(QWidget):
             "3. Agent 状态徽章与配额环仅读取本机插件状态文件。"
         )
         body.setWordWrap(True)
-        body.setStyleSheet("color:#334155;font-family:'Microsoft YaHei UI';font-size:12px;line-height:1.5;")
+        body.setStyleSheet(f"color:#334155;font-family:{_UI_FONT_CSS};font-size:12px;line-height:1.5;")
         btn = QPushButton("Got it" if is_en else "我知道了")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setStyleSheet("background:#4f46e5;color:#fff;border:none;border-radius:10px;padding:7px 18px;font-weight:700;font-size:12px;")
@@ -830,12 +1061,12 @@ class TypingStatsPopup(QWidget):
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
         self._title_lbl = QLabel()
-        self._title_lbl.setStyleSheet("color:#312e81;font-family:'Microsoft YaHei UI';font-size:13px;font-weight:700;")
+        self._title_lbl.setStyleSheet(f"color:#312e81;font-family:{_UI_FONT_CSS};font-size:13px;font-weight:700;")
         hdr.addWidget(self._title_lbl, 1)
 
         btn_qss = (
             "QPushButton{background:#eef2ff;color:#4f46e5;border:1px solid #c4b5fd;border-radius:7px;"
-            "padding:2px 8px;font-family:'Microsoft YaHei UI';font-size:11px;font-weight:600;}"
+            "padding:2px 8px;font-family:" + _UI_FONT_CSS + ";font-size:11px;font-weight:600;}"
             "QPushButton:hover{background:#e0e7ff;}"
         )
         self._refresh_btn = QPushButton()
@@ -857,7 +1088,7 @@ class TypingStatsPopup(QWidget):
         self._summary_lbl.setWordWrap(True)
         self._summary_lbl.setStyleSheet(
             "background:rgba(255,255,255,220);border:1px solid #ddd6fe;border-radius:9px;"
-            "padding:8px;color:#1e1b4b;font-family:'Microsoft YaHei UI';font-size:11px;"
+            f"padding:8px;color:#1e1b4b;font-family:{_UI_FONT_CSS};font-size:11px;"
         )
         root.addWidget(self._summary_lbl)
 
@@ -866,7 +1097,7 @@ class TypingStatsPopup(QWidget):
         self._body_lbl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self._body_lbl.setStyleSheet(
             "background:rgba(255,255,255,220);border:1px solid #ddd6fe;border-radius:9px;"
-            "padding:8px;color:#312e81;font-family:'Consolas','Microsoft YaHei UI';font-size:11px;"
+            f"padding:8px;color:#312e81;font-family:{_MONO_FONT_CSS};font-size:11px;"
         )
         root.addWidget(self._body_lbl, 1)
         self.refresh_stats(language)
@@ -903,7 +1134,7 @@ class TypingStatsPopup(QWidget):
             else (f"{rank_pct}% to next" if is_en else f"距下阶 {rank_pct}% · 零衰减")
         )
 
-        self._title_lbl.setText("✦ Typing & Key Stats" if is_en else "✦ 码字与按键统计")
+        self._title_lbl.setText("★ Typing & Key Stats" if is_en else "★ 码字与按键统计")
         self._refresh_btn.setText("Refresh" if is_en else "刷新")
         self._reset_btn.setText("Reset" if is_en else "清零")
         if is_en:
@@ -956,10 +1187,10 @@ class OwnerStyleNoticeDialog(QWidget):
         root.setSpacing(10)
         title = QLabel(t.get("noticeTitle") or "Privacy & Token Declaration · Enable Personalized Catgirl?")
         title.setWordWrap(True)
-        title.setStyleSheet("color:#065f46;font-family:'Microsoft YaHei UI';font-size:13px;font-weight:700;")
+        title.setStyleSheet(f"color:#065f46;font-family:{_UI_FONT_CSS};font-size:13px;font-weight:700;")
         body = QLabel(t.get("noticeBody") or "Enabling scans redacted user messages locally and may consume AI tokens.")
         body.setWordWrap(True)
-        body.setStyleSheet("color:#334155;font-family:'Microsoft YaHei UI';font-size:11px;line-height:1.45;")
+        body.setStyleSheet(f"color:#334155;font-family:{_UI_FONT_CSS};font-size:11px;line-height:1.45;")
         dis_btn = QPushButton(t.get("noticeDisableBtn") or ("Keep OFF" if self._pending_enable else "Disable"))
         dis_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         dis_btn.setStyleSheet("background:#f1f5f9;color:#475569;border:1px solid #cbd5e1;border-radius:9px;padding:6px 14px;font-weight:600;font-size:12px;")
@@ -993,17 +1224,30 @@ class OwnerStyleNoticeDialog(QWidget):
 
 
 class _CheckMarkBox(QCheckBox):
-    """Consistent crisp rounded checkbox with painted white checkmark across all Windows themes."""
+    """Consistent crisp rounded checkbox with painted white checkmark and wrapped text across Windows themes."""
 
     def __init__(self, accent_hex: str = "#10b981", text_hex: str = "#1e1b4b", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._accent = QColor(accent_hex)
         self._text_color = QColor(text_hex)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        sp = self.sizePolicy()
+        sp.setHeightForWidth(True)
+        self.setSizePolicy(sp)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        fm = self.fontMetrics()
+        text_w = max(80, int(width) - 24)
+        rect = fm.boundingRect(0, 0, text_w, 2000, int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap), self.text())
+        return max(22, rect.height() + 4)
 
     def sizeHint(self):  # type: ignore[override]
         sh = super().sizeHint()
-        sh.setHeight(max(22, sh.height()))
+        w = self.width() if self.width() > 60 else max(sh.width(), 320)
+        sh.setHeight(self.heightForWidth(w))
         return sh
 
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -1027,13 +1271,16 @@ class _CheckMarkBox(QCheckBox):
         p.setPen(self._text_color)
         p.drawText(
             QRectF(box.right() + 7.0, 0.0, max(0.0, self.width() - box.right() - 8.0), float(self.height())),
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
             self.text(),
         )
 
 
 class OwnerStylePopup(QWidget):
     """Memory & Persona card: opt-in toggle, .md persona editor shortcut, traces/phrases, clear, and guarded AI distill."""
+
+    _distill_finished = pyqtSignal(dict)
+    _store_op_finished = pyqtSignal(str, int, object)
 
     def __init__(self, store: Any, *, language: str = "auto", on_changed: Any = None, on_request_enable: Any = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1042,6 +1289,11 @@ class OwnerStylePopup(QWidget):
         self._on_changed = on_changed
         self._on_request_enable = on_request_enable
         self._busy_refresh = False
+        self._distill_in_flight = False
+        self._op_seq = 0
+        self._latest_mut_seq = 0
+        self._distill_finished.connect(self._on_distill_finished)
+        self._store_op_finished.connect(self._on_store_op_finished)
         self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedWidth(382)
@@ -1051,13 +1303,13 @@ class OwnerStylePopup(QWidget):
         root.setSpacing(6)
         btn_qss = (
             "QPushButton{background:#eef2ff;color:#4f46e5;border:1px solid #c4b5fd;border-radius:7px;"
-            "padding:3px 8px;font-family:'Microsoft YaHei UI';font-size:11px;font-weight:600;}"
+            "padding:3px 8px;font-family:" + _UI_FONT_CSS + ";font-size:11px;font-weight:600;}"
             "QPushButton:hover{background:#e0e7ff;}"
         )
 
         hdr = QHBoxLayout()
         self._title_lbl = QLabel()
-        self._title_lbl.setStyleSheet("color:#312e81;font-family:'Microsoft YaHei UI';font-size:13px;font-weight:700;")
+        self._title_lbl.setStyleSheet(f"color:#312e81;font-family:{_UI_FONT_CSS};font-size:13px;font-weight:700;")
         self._mode_lbl = QLabel()
         self._mode_lbl.setStyleSheet("background:#ecfdf5;color:#065f46;border:1px solid #6ee7b7;border-radius:8px;padding:2px 6px;font-size:10px;font-weight:700;")
         self._close_btn = QPushButton("×")
@@ -1070,7 +1322,7 @@ class OwnerStylePopup(QWidget):
         root.addLayout(hdr)
 
         self._enable_chk = _CheckMarkBox("#10b981", "#1e1b4b")
-        self._enable_chk.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.DemiBold))
+        self._enable_chk.setFont(QFont(_UI_FONT_FAMILY, 9, QFont.Weight.DemiBold))
         self._enable_chk.toggled.connect(self._on_toggle_enabled)
         root.addWidget(self._enable_chk)
 
@@ -1078,7 +1330,7 @@ class OwnerStylePopup(QWidget):
         self._stats_lbl.setWordWrap(True)
         self._stats_lbl.setStyleSheet(
             "background:rgba(255,255,255,225);border:1px solid #ddd6fe;border-radius:9px;"
-            "padding:7px;color:#1e1b4b;font-family:'Microsoft YaHei UI';font-size:11px;"
+            f"padding:7px;color:#1e1b4b;font-family:{_UI_FONT_CSS};font-size:11px;"
         )
         root.addWidget(self._stats_lbl)
 
@@ -1087,7 +1339,7 @@ class OwnerStylePopup(QWidget):
         self._details_lbl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self._details_lbl.setStyleSheet(
             "background:rgba(255,255,255,220);border:1px solid #ddd6fe;border-radius:9px;"
-            "padding:7px;color:#312e81;font-family:'Microsoft YaHei UI';font-size:10.5px;"
+            f"padding:7px;color:#312e81;font-family:{_UI_FONT_CSS};font-size:10.5px;"
         )
         root.addWidget(self._details_lbl)
 
@@ -1096,10 +1348,10 @@ class OwnerStylePopup(QWidget):
         self._refresh_btn.setStyleSheet(btn_qss)
         self._refresh_btn.clicked.connect(lambda: self.refresh(fetch=True))
         self._open_md_btn = QPushButton()
-        self._open_md_btn.setStyleSheet("QPushButton{background:#ecfdf5;color:#047857;border:1px solid #6ee7b7;border-radius:7px;padding:3px 9px;font-family:'Microsoft YaHei UI';font-size:11px;font-weight:700;}QPushButton:hover{background:#d1fae5;}")
+        self._open_md_btn.setStyleSheet("QPushButton{background:#ecfdf5;color:#047857;border:1px solid #6ee7b7;border-radius:7px;padding:3px 9px;font-family:" + _UI_FONT_CSS + ";font-size:11px;font-weight:700;}QPushButton:hover{background:#d1fae5;}")
         self._open_md_btn.clicked.connect(self._on_open_md)
         self._clear_btn = QPushButton()
-        self._clear_btn.setStyleSheet("QPushButton{background:#fff1f2;color:#be123c;border:1px solid #fda4af;border-radius:7px;padding:3px 9px;font-family:'Microsoft YaHei UI';font-size:11px;font-weight:600;}QPushButton:hover{background:#ffe4e6;}")
+        self._clear_btn.setStyleSheet("QPushButton{background:#fff1f2;color:#be123c;border:1px solid #fda4af;border-radius:7px;padding:3px 9px;font-family:" + _UI_FONT_CSS + ";font-size:11px;font-weight:600;}QPushButton:hover{background:#ffe4e6;}")
         self._clear_btn.clicked.connect(self._on_clear)
         btn_row.addWidget(self._refresh_btn)
         btn_row.addWidget(self._open_md_btn)
@@ -1109,21 +1361,21 @@ class OwnerStylePopup(QWidget):
 
         self._md_tip_lbl = QLabel()
         self._md_tip_lbl.setWordWrap(True)
-        self._md_tip_lbl.setStyleSheet("background:rgba(248,250,252,220);border:1px dashed #cbd5e1;border-radius:7px;padding:5px 7px;color:#334155;font-family:'Microsoft YaHei UI';font-size:10px;")
+        self._md_tip_lbl.setStyleSheet(f"background:rgba(248,250,252,220);border:1px dashed #cbd5e1;border-radius:7px;padding:5px 7px;color:#334155;font-family:{_UI_FONT_CSS};font-size:10px;")
         root.addWidget(self._md_tip_lbl)
 
         ai_title = QLabel()
         self._ai_title_lbl = ai_title
-        ai_title.setStyleSheet("color:#6b21a8;font-family:'Microsoft YaHei UI';font-size:11.5px;font-weight:700;margin-top:4px;")
+        ai_title.setStyleSheet(f"color:#6b21a8;font-family:{_UI_FONT_CSS};font-size:11.5px;font-weight:700;margin-top:4px;")
         root.addWidget(ai_title)
 
         self._ai_chk = _CheckMarkBox("#9333ea", "#4c1d95")
-        self._ai_chk.setFont(QFont("Microsoft YaHei UI", 9))
+        self._ai_chk.setFont(QFont(_UI_FONT_FAMILY, 9))
         self._ai_chk.toggled.connect(self._on_toggle_ai)
         root.addWidget(self._ai_chk)
 
         self._auto_ai_chk = _CheckMarkBox("#7c3aed", "#4c1d95")
-        self._auto_ai_chk.setFont(QFont("Microsoft YaHei UI", 8))
+        self._auto_ai_chk.setFont(QFont(_UI_FONT_FAMILY, 8))
         self._auto_ai_chk.toggled.connect(self._on_toggle_auto_ai)
         root.addWidget(self._auto_ai_chk)
 
@@ -1134,7 +1386,7 @@ class OwnerStylePopup(QWidget):
         self._ai_model_edit.editingFinished.connect(self._on_save_ai_meta)
         cap_lbl = QLabel("上限")
         self._ai_cap_lbl = cap_lbl
-        cap_lbl.setStyleSheet("color:#6b21a8;font-family:'Microsoft YaHei UI';font-size:10.5px;")
+        cap_lbl.setStyleSheet(f"color:#6b21a8;font-family:{_UI_FONT_CSS};font-size:10.5px;")
         self._ai_cap_spin = QSpinBox()
         self._ai_cap_spin.setRange(0, 50)
         self._ai_cap_spin.setFixedWidth(68)
@@ -1148,7 +1400,7 @@ class OwnerStylePopup(QWidget):
         key_row = QHBoxLayout()
         self._key_edit = QLineEdit()
         self._key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self._key_edit.setStyleSheet("background:#fff;border:1px solid #d8b4fe;border-radius:6px;padding:2px 6px;font-size:10.5px;")
+        self._key_edit.setStyleSheet("background:#fff;border:1px solid #d8b4fe;border-radius:6px;padding:2px 6px;font-size:10.5px;color:#1e1b4b;")
         self._save_key_btn = QPushButton("Save Key")
         self._save_key_btn.setStyleSheet(btn_qss)
         self._save_key_btn.clicked.connect(self._on_save_key)
@@ -1158,12 +1410,12 @@ class OwnerStylePopup(QWidget):
 
         self._ai_info_lbl = QLabel()
         self._ai_info_lbl.setWordWrap(True)
-        self._ai_info_lbl.setStyleSheet("color:#64748b;font-family:'Microsoft YaHei UI';font-size:10px;")
+        self._ai_info_lbl.setStyleSheet(f"color:#64748b;font-family:{_UI_FONT_CSS};font-size:10px;")
         root.addWidget(self._ai_info_lbl)
 
         self._distill_btn = QPushButton()
         self._distill_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._distill_btn.setStyleSheet("QPushButton{background:#9333ea;color:#fff;border:none;border-radius:8px;padding:5px 10px;font-family:'Microsoft YaHei UI';font-size:11px;font-weight:700;}QPushButton:hover{background:#7e22ce;}")
+        self._distill_btn.setStyleSheet("QPushButton{background:#9333ea;color:#fff;border:none;border-radius:8px;padding:5px 10px;font-family:" + _UI_FONT_CSS + ";font-size:11px;font-weight:700;}QPushButton:hover{background:#7e22ce;}")
         self._distill_btn.clicked.connect(self.trigger_distill_with_confirm)
         root.addWidget(self._distill_btn)
         self.refresh(fetch=False)
@@ -1171,6 +1423,54 @@ class OwnerStylePopup(QWidget):
     def _emit_changed(self, payload: dict[str, Any]) -> None:
         if callable(self._on_changed):
             self._on_changed(payload)
+
+    def _run_store_op(self, op_name: str, fn: Any, *, is_mutation: bool = False) -> None:
+        self._op_seq += 1
+        seq = self._op_seq
+        if is_mutation:
+            self._latest_mut_seq = seq
+
+        def _worker() -> None:
+            try:
+                res = fn()
+            except Exception as exc:
+                res = {"__error__": str(exc)}
+            try:
+                self._store_op_finished.emit(op_name, seq, res)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name=f"gemini-cat-owner-{op_name}", daemon=True).start()
+
+    def _on_store_op_finished(self, op_name: str, seq: int, res: Any) -> None:
+        en = resolve_language(self._language) == "en"
+        if isinstance(res, dict) and "__error__" in res:
+            self._ai_info_lbl.setText(str(res["__error__"] or "Operation failed"))
+            return
+        if op_name == "open_md":
+            if isinstance(res, dict) and res.get("ok"):
+                self._ai_info_lbl.setText("Opened catgirl-persona.md nya~" if en else "已打开 catgirl-persona.md 喵~")
+            else:
+                err_msg = res.get("error") if isinstance(res, dict) else "Failed to open .md"
+                self._ai_info_lbl.setText(str(err_msg or "Failed to open .md"))
+            return
+        if op_name == "fetch" and seq < self._latest_mut_seq:
+            return
+        if op_name in ("update", "update_silent", "clear", "fetch") and seq < self._latest_mut_seq:
+            return
+        if not isinstance(res, dict):
+            return
+        if op_name == "clear":
+            self._emit_changed(res)
+            self.refresh(fetch=False, payload=res)
+            t = _owner_style_tr(self._language)
+            self._ai_info_lbl.setText(t.get("clearedToast") or "Cleared.")
+        elif op_name == "update_silent":
+            self._emit_changed(res)
+        else:
+            if op_name == "update":
+                self._emit_changed(res)
+            self.refresh(fetch=False, payload=res)
 
     def _on_toggle_enabled(self, checked: bool) -> None:
         if self._busy_refresh or self._store is None:
@@ -1183,59 +1483,53 @@ class OwnerStylePopup(QWidget):
                 self._busy_refresh = False
             self._on_request_enable()
             return
-        payload = self._store.update_config({"enabled": bool(checked)})
-        self._emit_changed(payload)
-        self.refresh(fetch=False, payload=payload)
+        store = self._store
+        self._run_store_op("update", lambda: store.update_config({"enabled": bool(checked)}), is_mutation=True)
 
     def _on_open_md(self) -> None:
         if self._store is None:
             return
-        res = self._store.open_persona_md()
-        if res.get("ok"):
-            self._ai_info_lbl.setText("已打开 catgirl-persona.md 喵~" if resolve_language(self._language) != "en" else "Opened catgirl-persona.md nya~")
-        else:
-            self._ai_info_lbl.setText(str(res.get("error") or "Failed to open .md"))
+        store = self._store
+        self._run_store_op("open_md", lambda: store.open_persona_md())
 
     def _on_toggle_ai(self, checked: bool) -> None:
         if self._busy_refresh or self._store is None:
             return
-        payload = self._store.update_config({"aiDistillEnabled": bool(checked)})
-        self._emit_changed(payload)
-        self.refresh(fetch=False, payload=payload)
+        store = self._store
+        self._run_store_op("update", lambda: store.update_config({"aiDistillEnabled": bool(checked)}), is_mutation=True)
 
     def _on_toggle_auto_ai(self, checked: bool) -> None:
         if self._busy_refresh or self._store is None:
             return
-        payload = self._store.update_config({"autoDistillEnabled": bool(checked)})
-        self._emit_changed(payload)
-        self.refresh(fetch=False, payload=payload)
+        store = self._store
+        self._run_store_op("update", lambda: store.update_config({"autoDistillEnabled": bool(checked)}), is_mutation=True)
 
     def _on_save_ai_meta(self) -> None:
         if self._busy_refresh or self._store is None:
             return
-        payload = self._store.update_config({"aiModel": self._ai_model_edit.text().strip(), "aiDailyCap": int(self._ai_cap_spin.value())})
-        self._emit_changed(payload)
+        store = self._store
+        model = self._ai_model_edit.text().strip()
+        cap = int(self._ai_cap_spin.value())
+        self._run_store_op("update_silent", lambda: store.update_config({"aiModel": model, "aiDailyCap": cap}), is_mutation=True)
 
     def _on_save_key(self) -> None:
         raw = self._key_edit.text().strip()
         if not raw or self._store is None:
             return
-        payload = self._store.update_config({"aiApiKey": raw})
         self._key_edit.clear()
-        self._emit_changed(payload)
-        self.refresh(fetch=False, payload=payload)
+        store = self._store
+        self._ai_info_lbl.setText("Saving API key..." if resolve_language(self._language) == "en" else "保存密钥中…")
+        self._run_store_op("update", lambda: store.update_config({"aiApiKey": raw}), is_mutation=True)
 
     def _on_clear(self) -> None:
         if self._store is None:
             return
-        payload = self._store.clear_traces()
-        self._emit_changed(payload)
-        self.refresh(fetch=False, payload=payload)
-        t = _owner_style_tr(self._language)
-        self._ai_info_lbl.setText(t.get("clearedToast") or "Cleared.")
+        store = self._store
+        self._ai_info_lbl.setText("Clearing..." if resolve_language(self._language) == "en" else "清空中…")
+        self._run_store_op("clear", lambda: store.clear_traces(), is_mutation=True)
 
     def trigger_distill_with_confirm(self) -> None:
-        if self._store is None:
+        if self._store is None or self._distill_in_flight:
             return
         t = _owner_style_tr(self._language)
         payload = self._store.cached_payload()
@@ -1250,7 +1544,29 @@ class OwnerStylePopup(QWidget):
         ans = QMessageBox.warning(self, t.get("aiConfirmTitle") or "Confirm AI Distill?", body, QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
         if ans != QMessageBox.StandardButton.Ok:
             return
-        res = self._store.run_ai_distill(confirm_token_cost=True, model=model)
+        self._distill_in_flight = True
+        self._distill_btn.setEnabled(False)
+        self._ai_info_lbl.setText("Distilling in background..." if resolve_language(self._language) == "en" else "后台提炼中喵，请稍候…")
+        store = self._store
+
+        def _worker() -> None:
+            try:
+                res = store.run_ai_distill(confirm_token_cost=True, model=model)
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)}
+            if not isinstance(res, dict):
+                res = {"ok": False, "error": "invalid_response"}
+            try:
+                self._distill_finished.emit(res)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name="gemini-cat-ai-distill", daemon=True).start()
+
+    def _on_distill_finished(self, res: dict[str, Any]) -> None:
+        self._distill_in_flight = False
+        self._distill_btn.setEnabled(True)
+        t = _owner_style_tr(self._language)
         if res.get("ok"):
             self._emit_changed(res)
             self.refresh(fetch=False, payload=res)
@@ -1263,8 +1579,9 @@ class OwnerStylePopup(QWidget):
     def refresh(self, language: str | None = None, *, fetch: bool = True, payload: dict[str, Any] | None = None) -> None:
         if language is not None:
             self._language = language
+        should_async_fetch = payload is None and fetch and self._store is not None
         if payload is None and self._store is not None:
-            payload = self._store.fetch() if fetch else self._store.cached_payload()
+            payload = self._store.cached_payload()
         payload = payload or {}
         cfg = payload.get("config") or {}
         prof = payload.get("profile") or {}
@@ -1334,6 +1651,9 @@ class OwnerStylePopup(QWidget):
         if lay is not None:
             lay.activate()
         self.resize(382, max(380, self.sizeHint().height()))
+        if should_async_fetch:
+            store = self._store
+            self._run_store_op("fetch", lambda: store.fetch())
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -1383,7 +1703,7 @@ def toggle_owner_style_popup_for(win: Any, *, distill: bool = False) -> None:
         win._owner_style_popup.hide()
         return
     win._owner_style_popup.refresh(win.language, fetch=bool(win.enable_global_hooks))
-    win._place_side_popup(win._owner_style_popup, 378, 504)
+    win._place_side_popup(win._owner_style_popup, 382, 504)
     if distill:
         if not win.is_owner_style_enabled():
             show_owner_style_notice_for(win, pending_enable=True)

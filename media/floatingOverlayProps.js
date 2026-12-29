@@ -18,10 +18,27 @@
       const y0 = kbB.minY - pad;
       const x1 = kbB.maxX + pad;
       const y1 = kbB.maxY + pad;
-      const hasFx = ctx.sim.pressedExtended.size > 0 || ctx.sim.keyGlows.size > 0 || ctx.sim.keyRipples.length > 0;
+      const heatOn = Boolean(ctx.state.showKeyHeatmap && ctx.typingStats && ctx.typingStats.keyCounts && typeof ctx.sampleBlueVioletHeat === 'function');
+      let heatMax = 0;
+      let heatSum = 0;
+      if (heatOn) {
+        const kcMap = ctx.typingStats.keyCounts;
+        for (const k of ctx.DESK_KEYS) {
+          const cnt = Number(kcMap[k.code] || 0);
+          if (cnt > 0) {
+            heatSum += cnt;
+            if (cnt > heatMax) heatMax = cnt;
+          }
+        }
+      }
+      const hasHeat = heatOn && heatMax > 0;
+      const hasFx = ctx.sim.pressedExtended.size > 0 || ctx.sim.keyGlows.size > 0 || ctx.sim.keyRipples.length > 0 || hasHeat;
       const qSig = Array.isArray(ctx.DESK_KB_QUAD) ? ctx.DESK_KB_QUAD.map((p) => `${Math.round(p[0])},${Math.round(p[1])}`).join(';') : '';
-      const sig = `idle|${qSig}|${kbDrop.toFixed(2)}`;
+      const kCount = Array.isArray(ctx.DESK_KEYS) ? ctx.DESK_KEYS.length : 0;
+      const hasBaked104 = Boolean(ctx.activeGeom && (ctx.activeGeom.deskKbLayout === 'full104' || ctx.activeGeom.deskKbLayout === 'compact74'));
+      const sig = `base104:${hasBaked104 ? 'baked' : 'gen'}:${kCount}|${qSig}|${kbDrop.toFixed(2)}|h:${hasHeat ? `${heatMax}:${heatSum}` : '0'}`;
       if (!hasFx && ctx.lastKbOverlayOn && sig === ctx.lastKbOverlaySig) return;
+      if (hasHeat && ctx.sim.pressedExtended.size === 0 && ctx.sim.keyGlows.size === 0 && ctx.sim.keyRipples.length === 0 && ctx.lastKbOverlayOn && sig === ctx.lastKbOverlaySig) return;
       const texScale = 2;
       const cw = Math.max(64, Math.round((x1 - x0) * texScale));
       const ch = Math.max(32, Math.round((y1 - y0) * texScale));
@@ -33,16 +50,16 @@
       kc.clearRect(0, 0, cw, ch);
       const kpx = (bx) => (bx - x0) * texScale;
       const kpy = (by) => (by - y0) * texScale;
-      // Audit #13: subtle grounding shadow & hairline tray rim so white keyboard reads cleanly on light backgrounds without an ugly box
+      // Grounding shadow; draw procedural 2x chassis/keycaps only when manifest lacks baked full104 keyboard_fg
       if (Array.isArray(ctx.DESK_KB_QUAD) && ctx.DESK_KB_QUAD.length === 4) {
         kc.save();
         const bMidX = (ctx.DESK_KB_QUAD[3][0] + ctx.DESK_KB_QUAD[2][0]) * 0.5;
-        const bMidY = (ctx.DESK_KB_QUAD[3][1] + ctx.DESK_KB_QUAD[2][1]) * 0.5 + kbDrop + 7;
+        const bMidY = (ctx.DESK_KB_QUAD[3][1] + ctx.DESK_KB_QUAD[2][1]) * 0.5 + kbDrop + 4.5;
         const shRx = Math.max(60, (ctx.DESK_KB_QUAD[2][0] - ctx.DESK_KB_QUAD[3][0]) * 0.52) * texScale;
-        const shRy = 7.5 * texScale;
+        const shRy = 5.5 * texScale;
         const sg = kc.createRadialGradient(kpx(bMidX), kpy(bMidY), 0, kpx(bMidX), kpy(bMidY), shRx);
-        sg.addColorStop(0, 'rgba(49, 46, 129, 0.14)');
-        sg.addColorStop(0.78, 'rgba(49, 46, 129, 0.08)');
+        sg.addColorStop(0, 'rgba(49, 46, 129, 0.16)');
+        sg.addColorStop(0.76, 'rgba(49, 46, 129, 0.08)');
         sg.addColorStop(1, 'rgba(49, 46, 129, 0)');
         kc.save();
         kc.translate(kpx(bMidX), kpy(bMidY));
@@ -52,21 +69,152 @@
         kc.arc(0, 0, shRx, 0, Math.PI * 2);
         kc.fill();
         kc.restore();
-        ctx.polyPath(kc, ctx.DESK_KB_QUAD, kpx, kpy, kbDrop);
-        kc.strokeStyle = 'rgba(99, 102, 241, 0.20)';
-        kc.lineWidth = Math.max(1.0, 1.0 * texScale);
-        kc.stroke();
+
+        if (!hasBaked104) {
+          // Outer pastel white chassis bezel with subtle bottom rim thickness
+          const padU = 0.012, padV = 0.042;
+          const chassisTop = [
+            ctx.bilerpQuad(ctx.DESK_KB_QUAD, -padU, -padV),
+            ctx.bilerpQuad(ctx.DESK_KB_QUAD, 1 + padU, -padV),
+            ctx.bilerpQuad(ctx.DESK_KB_QUAD, 1 + padU, 1 + padV),
+            ctx.bilerpQuad(ctx.DESK_KB_QUAD, -padU, 1 + padV),
+          ];
+          ctx.polyPath(kc, chassisTop, kpx, kpy, kbDrop + 3.2);
+          kc.fillStyle = '#c8c1e3';
+          kc.strokeStyle = 'rgba(59, 42, 82, 0.72)';
+          kc.lineWidth = Math.max(1.0, 0.95 * texScale);
+          kc.fill();
+          kc.stroke();
+
+          ctx.polyPath(kc, chassisTop, kpx, kpy, kbDrop);
+          const cg = kc.createLinearGradient(0, kpy(y0), 0, kpy(y1));
+          cg.addColorStop(0, '#fdfcff');
+          cg.addColorStop(1, '#ece9f8');
+          kc.fillStyle = cg;
+          kc.strokeStyle = 'rgba(59, 42, 82, 0.78)';
+          kc.lineWidth = Math.max(1.0, 0.95 * texScale);
+          kc.fill();
+          kc.stroke();
+
+          // Recessed keyplate tray
+          ctx.polyPath(kc, ctx.DESK_KB_QUAD, kpx, kpy, kbDrop);
+          kc.fillStyle = 'rgba(139, 128, 184, 0.24)';
+          kc.fill();
+          kc.strokeStyle = 'rgba(67, 50, 104, 0.34)';
+          kc.lineWidth = Math.max(0.7, 0.65 * texScale);
+          kc.stroke();
+        }
         kc.restore();
       }
-      if (hasFx) drawDeskKeyboardOverlay(kc, kpx, kpy, texScale, kbDrop);
+      drawDeskKeyboardOverlay(kc, kpx, kpy, texScale, kbDrop);
       ctx.glRig.setKeyboardOverlay(ctx.kbOverlayCanvas, [x0, y0, x1, y1]);
       ctx.lastKbOverlayOn = true;
-      ctx.lastKbOverlaySig = hasFx ? '' : sig;
+      ctx.lastKbOverlaySig = (ctx.sim.pressedExtended.size === 0 && ctx.sim.keyGlows.size === 0 && ctx.sim.keyRipples.length === 0) ? sig : '';
+    }
+
+    function classifyKeycapTone(k) {
+      const c = k.code || '';
+      if (c === 'Escape') return 'esc';
+      if (c === 'Enter' || c === 'NumpadEnter') return 'enter';
+      if (k.group === 'fn' || k.group === 'nav' || k.group === 'mod' || k.side === 'space') return 'mod';
+      if (c === 'ArrowUp' || c === 'ArrowDown' || c === 'ArrowLeft' || c === 'ArrowRight') return 'accent';
+      if (k.group === 'numop' || c === 'NumLock') return 'mod';
+      return 'alpha';
+    }
+
+    function drawKeycapMicroGlyph(c, k, px, py, kbDrop, sc) {
+      const cx0 = k.u + k.uw * 0.5;
+      const cy0 = k.v + k.vh * 0.44;
+      const [gx, gy] = ctx.bilerpQuad(ctx.DESK_KB_QUAD, cx0, cy0);
+      const x = px(gx), y = py(gy + kbDrop);
+      const code = k.code;
+      c.save();
+      c.strokeStyle = code === 'Escape' ? 'rgba(67,56,202,0.72)' : 'rgba(67,50,104,0.48)';
+      c.fillStyle = code === 'Escape' ? 'rgba(67,56,202,0.68)' : 'rgba(67,50,104,0.44)';
+      c.lineWidth = Math.max(0.65, 0.72 * sc);
+      c.lineCap = 'round';
+      c.lineJoin = 'round';
+      if (code === 'ArrowUp' || code === 'ArrowDown' || code === 'ArrowLeft' || code === 'ArrowRight') {
+        const s = 2.0 * sc;
+        c.beginPath();
+        if (code === 'ArrowUp') { c.moveTo(x - s, y + s * 0.6); c.lineTo(x, y - s * 0.7); c.lineTo(x + s, y + s * 0.6); }
+        else if (code === 'ArrowDown') { c.moveTo(x - s, y - s * 0.6); c.lineTo(x, y + s * 0.7); c.lineTo(x + s, y - s * 0.6); }
+        else if (code === 'ArrowLeft') { c.moveTo(x + s * 0.6, y - s); c.lineTo(x - s * 0.7, y); c.lineTo(x + s * 0.6, y + s); }
+        else { c.moveTo(x - s * 0.6, y - s); c.lineTo(x + s * 0.7, y); c.lineTo(x - s * 0.6, y + s); }
+        c.stroke();
+      } else if (code === 'KeyF' || code === 'KeyJ' || code === 'Numpad5') {
+        const bw = 2.4 * sc;
+        c.beginPath();
+        c.moveTo(x - bw, y + 2.0 * sc);
+        c.lineTo(x + bw, y + 2.0 * sc);
+        c.stroke();
+      } else if (code === 'Space') {
+        c.beginPath();
+        c.moveTo(x - 10 * sc, y);
+        c.lineTo(x + 10 * sc, y);
+        c.stroke();
+      } else if (code === 'Enter' || code === 'NumpadEnter') {
+        const s = 2.2 * sc;
+        c.beginPath();
+        c.moveTo(x + s, y - s * 0.7); c.lineTo(x + s, y + s * 0.4); c.lineTo(x - s, y + s * 0.4);
+        c.moveTo(x - s * 0.35, y - s * 0.25); c.lineTo(x - s, y + s * 0.4); c.lineTo(x - s * 0.35, y + s * 1.0);
+        c.stroke();
+      } else if (code === 'Escape') {
+        c.beginPath(); c.arc(x, y, 1.8 * sc, 0, Math.PI * 2); c.fill();
+      }
+      c.restore();
     }
 
     function drawDeskKeyboardOverlay(c, px, py, sc, kbDrop) {
-      if (ctx.sim.pressedExtended.size === 0 && ctx.sim.keyGlows.size === 0 && ctx.sim.keyRipples.length === 0) return;
+      const heatMap = (ctx.state.showKeyHeatmap && ctx.typingStats && ctx.typingStats.keyCounts && typeof ctx.sampleBlueVioletHeat === 'function')
+        ? ctx.typingStats.keyCounts
+        : null;
+      let heatMax = 0;
+      if (heatMap) {
+        for (const k of ctx.DESK_KEYS) {
+          const cnt = Number(heatMap[k.code] || 0);
+          if (cnt > heatMax) heatMax = cnt;
+        }
+      }
+      const hasHeat = heatMax > 0;
+      const hasBaked104 = Boolean(ctx.activeGeom && (ctx.activeGeom.deskKbLayout === 'full104' || ctx.activeGeom.deskKbLayout === 'compact74'));
       c.save();
+
+      // Pass 1: Resting keycap grid only when not already baked into full104 keyboard_fg; always draw heatmap tints
+      for (const k of ctx.DESK_KEYS) {
+        const basePoly = [
+          ctx.bilerpQuad(ctx.DESK_KB_QUAD, k.u, k.v),
+          ctx.bilerpQuad(ctx.DESK_KB_QUAD, k.u + k.uw, k.v),
+          ctx.bilerpQuad(ctx.DESK_KB_QUAD, k.u + k.uw, k.v + k.vh),
+          ctx.bilerpQuad(ctx.DESK_KB_QUAD, k.u, k.v + k.vh),
+        ];
+        if (!hasBaked104) {
+          const tone = classifyKeycapTone(k);
+          ctx.polyPath(c, basePoly, px, py, kbDrop + 1.15);
+          c.fillStyle = tone === 'esc' ? '#93c5fd' : tone === 'enter' ? '#c4b5fd' : tone === 'accent' ? '#a5b4fc' : tone === 'mod' ? '#bdb7dd' : '#cbc7e2';
+          c.fill();
+          ctx.polyPath(c, basePoly, px, py, kbDrop);
+          c.fillStyle = tone === 'esc' ? '#dbeafe' : tone === 'enter' ? '#ede9fe' : tone === 'accent' ? '#e0e7ff' : tone === 'mod' ? '#e6e2f6' : '#fbfaff';
+          c.fill();
+          c.strokeStyle = 'rgba(59, 42, 82, 0.62)';
+          c.lineWidth = Math.max(0.55, 0.56 * sc);
+          c.stroke();
+          drawKeycapMicroGlyph(c, k, px, py, kbDrop, sc);
+        }
+
+        // Heatmap tint strictly inside keycap boundary
+        if (hasHeat) {
+          const cnt = Number(heatMap[k.code] || 0);
+          if (cnt > 0) {
+            const intensity = Math.log1p(cnt) / Math.log1p(heatMax);
+            ctx.polyPath(c, basePoly, px, py, kbDrop);
+            c.fillStyle = ctx.sampleBlueVioletHeat(intensity);
+            c.fill();
+          }
+        }
+      }
+
+      // Pass 2: Recessed keycap depression + FLUSH clipped plane glow (ZERO floating stars or oversized halos!)
       for (const k of ctx.DESK_KEYS) {
         const on = ctx.sim.pressedExtended.has(k.code);
         const glow = on ? 1 : (ctx.sim.keyGlows.get(k.code) || 0);
@@ -74,56 +222,46 @@
         const isCenter = ctx.CENTER_KEY_CODES.has(k.code);
         const isPrimaryCenter = ctx.PRIMARY_CENTER_KEYS.has(k.code);
         const dep = Math.max(ctx.sim.keyPressAnim.get(k.code) || 0, glow * 0.55);
-        const pressShift = dep * 2.9;
+        const pressShift = dep * 1.9;
         const basePoly = [
           ctx.bilerpQuad(ctx.DESK_KB_QUAD, k.u, k.v),
           ctx.bilerpQuad(ctx.DESK_KB_QUAD, k.u + k.uw, k.v),
           ctx.bilerpQuad(ctx.DESK_KB_QUAD, k.u + k.uw, k.v + k.vh),
           ctx.bilerpQuad(ctx.DESK_KB_QUAD, k.u, k.v + k.vh),
         ];
-        // Pressed cavity shadow under top edge to show real keycap depression
+
+        c.save();
         ctx.polyPath(c, basePoly, px, py, kbDrop);
-        c.fillStyle = `rgba(30,27,75,${(0.28 + dep * 0.34).toFixed(3)})`;
+        c.clip();
+        // Dark recessed socket shadow along top inside clip
+        c.fillStyle = `rgba(30,27,75,${(0.32 + dep * 0.28).toFixed(3)})`;
         c.fill();
 
-        // Depressed keycap surface shifted downward slightly
+        // Depressed keycap surface shifted gently downward inside socket
         ctx.polyPath(c, basePoly, px, py, kbDrop + pressShift);
-        const fa = (glow * (isPrimaryCenter ? 0.96 : isCenter ? 0.90 : k.side === 'space' ? 0.84 : 0.82)).toFixed(3);
-        c.fillStyle = isPrimaryCenter
-          ? `rgba(245,158,11,${fa})`
-          : isCenter
-            ? (k.side === 'right' ? `rgba(217,70,239,${fa})` : `rgba(99,102,241,${fa})`)
-            : k.side === 'right'
-              ? `rgba(236,72,153,${fa})`
-              : k.side === 'space'
-                ? `rgba(99,102,241,${fa})`
-                : `rgba(14,165,233,${fa})`;
-        c.strokeStyle = isPrimaryCenter
-          ? `rgba(255,251,235,${(0.65 + glow * 0.35).toFixed(3)})`
-          : `rgba(255,255,255,${(0.45 + glow * 0.55).toFixed(3)})`;
-        c.lineWidth = Math.max(1.2, (isCenter ? 1.55 : 1.1) * sc);
-        c.fill(); c.stroke();
+        const fa = (glow * (isPrimaryCenter ? 0.88 : isCenter ? 0.82 : 0.78)).toFixed(3);
+        const rgb = isPrimaryCenter ? '245,158,11' : isCenter ? (k.side === 'right' ? '192,132,252' : '99,102,241') : k.side === 'right' ? '244,114,182' : k.side === 'space' ? '129,140,248' : '56,189,248';
+        c.fillStyle = `rgba(${rgb},${fa})`;
+        c.fill();
 
-        if (dep > 0.06) {
-          const [kcx, kcy] = ctx.bilerpQuad(ctx.DESK_KB_QUAD, k.u + k.uw * 0.5, k.v + k.vh * 0.5);
-          const hx = px(kcx), hy = py(kcy + kbDrop + pressShift);
-          const gRad = Math.max(14, (isPrimaryCenter ? 32 : isCenter ? 26 : 20) * sc);
-          const rg = c.createRadialGradient(hx, hy, 1, hx, hy, gRad);
-          const rgb = isPrimaryCenter ? '251,191,36' : isCenter ? '167,139,250' : k.side === 'right' ? '244,114,182' : k.side === 'space' ? '129,140,248' : '56,189,248';
-          rg.addColorStop(0, `rgba(${rgb},${(0.72 * glow).toFixed(3)})`);
-          rg.addColorStop(0.48, `rgba(${rgb},${(0.32 * glow).toFixed(3)})`);
-          rg.addColorStop(1, `rgba(${rgb},0)`);
-          c.fillStyle = rg;
-          c.beginPath(); c.arc(hx, hy, gRad, 0, Math.PI * 2); c.fill();
-          if (isCenter) {
-            c.strokeStyle = isPrimaryCenter ? `rgba(254,243,199,${(0.92 * glow).toFixed(3)})` : `rgba(255,255,255,${(0.84 * glow).toFixed(3)})`;
-            c.lineWidth = Math.max(1.2, 1.35 * sc);
-            c.beginPath(); c.ellipse(hx, hy, (isPrimaryCenter ? 13 : 10) * sc, (isPrimaryCenter ? 8 : 6.2) * sc, 0, 0, Math.PI * 2); c.stroke();
-          }
-          // Subtle fingertip contact spark dot right at pressed key center
-          ctx.drawCrystalStar(c, hx, hy - 1.5 * sc, (isPrimaryCenter ? 7.2 : isCenter ? 5.6 : 4.2) * sc, ctx.sim.t * 4, isPrimaryCenter ? 2 : k.side === 'right' ? 1 : 0, 0.92 * glow);
-        }
+        // Flush keycap-plane edge highlight strictly clipped inside keycap quad
+        const [kcx, kcy] = ctx.bilerpQuad(ctx.DESK_KB_QUAD, k.u + k.uw * 0.5, k.v + k.vh * 0.5);
+        const hx = px(kcx), hy = py(kcy + kbDrop + pressShift);
+        const inRad = Math.max(4, Math.min(18, (k.uw + k.vh) * 140) * sc);
+        const rg = c.createRadialGradient(hx, hy, 0.5, hx, hy, inRad);
+        rg.addColorStop(0, `rgba(255,255,255,${(0.46 * glow).toFixed(3)})`);
+        rg.addColorStop(1, 'rgba(255,255,255,0)');
+        c.fillStyle = rg;
+        c.fillRect(hx - inRad, hy - inRad, inRad * 2, inRad * 2);
+
+        c.strokeStyle = `rgba(255,255,255,${(0.62 * glow).toFixed(3)})`;
+        c.lineWidth = Math.max(0.8, 1.0 * sc);
+        ctx.polyPath(c, basePoly, px, py, kbDrop + pressShift);
+        c.stroke();
+        c.restore();
       }
+
+      // Pass 3: Subtle keycap-plane ripple strictly clipped to DESK_KB_QUAD
       if (ctx.sim.keyRipples.length > 0) {
         c.save();
         ctx.polyPath(c, ctx.DESK_KB_QUAD, px, py, kbDrop);
@@ -132,13 +270,12 @@
           const p = ctx.clamp(rp.age / Math.max(0.01, rp.dur), 0, 1);
           const [rx, ry] = ctx.bilerpQuad(ctx.DESK_KB_QUAD, rp.u, rp.v);
           const cx = px(rx), cy = py(ry + kbDrop);
-          const rad = (12 + ctx.easeOutCubic(p) * 68) * sc;
-          const alpha = (1 - p) * (1 - p) * 0.62;
+          const rad = (8 + ctx.easeOutCubic(p) * 34) * sc;
+          const alpha = (1 - p) * (1 - p) * 0.30;
           if (alpha <= 0.01) continue;
           const rg = c.createRadialGradient(cx, cy, 0, cx, cy, rad);
           const rgb = rp.side === 'right' ? '244,114,182' : rp.side === 'space' ? '129,140,248' : '56,189,248';
           rg.addColorStop(0, `rgba(${rgb},${alpha.toFixed(3)})`);
-          rg.addColorStop(0.65, `rgba(${rgb},${(alpha * 0.4).toFixed(3)})`);
           rg.addColorStop(1, `rgba(${rgb},0)`);
           c.fillStyle = rg;
           c.beginPath(); c.arc(cx, cy, rad, 0, Math.PI * 2); c.fill();
@@ -170,9 +307,21 @@
         c.fillStyle = '#ef4444'; c.beginPath(); c.ellipse(bx, by, bw * 0.5, bh * 0.5, 0, 0, Math.PI * 2); c.fill(); c.stroke();
       } else if (ctx.sim.bugPhase === 'slap') {
         const rad = (12 + ctx.sim.bugProgress * 22) * uiS;
-        c.strokeStyle = '#f59e0b'; c.lineWidth = 2.2 * uiS; c.beginPath(); c.ellipse(bx, by, rad, rad * 0.72, 0, 0, Math.PI * 2); c.stroke();
-        c.fillStyle = 'rgba(244,114,182,.88)'; c.beginPath(); c.ellipse(bx, by, 7.5 * uiS, 5.8 * uiS, 0, 0, Math.PI * 2); c.fill();
-        for (const [dx, dy] of [[-7.5, -5.5], [-2.6, -8.5], [2.6, -8.5], [7.5, -5.5]]) { c.beginPath(); c.arc(bx + dx * uiS, by + dy * uiS, 2.6 * uiS, 0, Math.PI * 2); c.fill(); }
+        c.strokeStyle = 'rgba(245, 158, 11, 0.85)';
+        c.lineWidth = 2.0 * uiS;
+        c.beginPath(); c.ellipse(bx, by, rad, rad * 0.72, 0, 0, Math.PI * 2); c.stroke();
+        if (ctx.fxPouncePawProp && ctx.fxPouncePawProp.isLoaded()) {
+          const pImg = ctx.fxPouncePawProp.img;
+          const pw = 48 * uiS;
+          const ph = pw * (pImg.naturalHeight / Math.max(1, pImg.naturalWidth));
+          c.save();
+          c.translate(bx, by);
+          c.rotate(-0.18);
+          c.drawImage(pImg, -pw * 0.5, -ph * 0.5, pw, ph);
+          c.restore();
+        } else if (ctx.drawCrystalStar) {
+          ctx.drawCrystalStar(c, bx, by, 14 * uiS, t * 6, 1, 0.92);
+        }
       }
       c.restore();
     }
@@ -186,10 +335,14 @@
       ctx.drawBox(c, lx - 6.5 * uiS, ly - 8.5 * uiS, 13 * uiS, 16 * uiS, 4 * uiS, '#fef08a', '#b45309', 1.4 * uiS);
       if (ctx.sim.goodnightPhase === 'lantern_wave' || ctx.sim.goodnightPhase === 'fade_out') {
         c.translate(px(wx0), py(wy0)); c.rotate((Math.sin(t * 8.5) * 12 * Math.PI) / 180);
-        c.fillStyle = 'rgba(255,245,252,.96)'; c.strokeStyle = 'rgba(236,72,153,.92)'; c.lineWidth = 1.8 * uiS;
-        c.beginPath(); c.ellipse(0, 0, 17 * uiS, 19 * uiS, 0, 0, Math.PI * 2); c.fill(); c.stroke();
-        c.fillStyle = '#f472b6'; c.beginPath(); c.ellipse(0, 4 * uiS, 9 * uiS, 7 * uiS, 0, 0, Math.PI * 2); c.fill();
-        for (const [dx, dy] of [[-9.5, -5], [-3.5, -9.5], [3.5, -9.5], [9.5, -5]]) { c.beginPath(); c.ellipse(dx * uiS, dy * uiS, 3 * uiS, 3.8 * uiS, 0, 0, Math.PI * 2); c.fill(); }
+        if (ctx.fxPouncePawProp && ctx.fxPouncePawProp.isLoaded()) {
+          const pImg = ctx.fxPouncePawProp.img;
+          const pw = 52 * uiS;
+          const ph = pw * (pImg.naturalHeight / Math.max(1, pImg.naturalWidth));
+          c.drawImage(pImg, -pw * 0.5, -ph * 0.5, pw, ph);
+        } else if (ctx.drawCrystalStar) {
+          ctx.drawCrystalStar(c, 0, 0, 14 * uiS, Math.sin(t * 4) * 0.3, 2, 0.92);
+        }
       }
       c.restore();
     }
@@ -451,8 +604,13 @@
     function drawSqueezedPeek(c, dims) {
       const s = ctx.state.scale, t = ctx.sim.t;
       if (!ctx.atlasLoaded || !ctx.activeLayers) return;
-      const cx = dims.w * 0.55, peekTop = 2 * s, ph = dims.h - peekTop;
-      const peekCx = ctx.PEEK_CENTER_X, peekTopY = ctx.PEEK_ORIGIN_Y, scale = ph / ctx.PEEK_SPAN;
+      const isV6 = ctx.isHybridV6Manifest(ctx.activeManifest);
+      const ledgeY = dims.h - 2.5 * s;
+      const cx = dims.w * 0.55, peekTop = 2 * s, ph = Math.max(20, ledgeY - peekTop);
+      const peekCx = ctx.PEEK_CENTER_X, peekTopY = ctx.PEEK_ORIGIN_Y;
+      // Stop v6 peek cleanly above the hollow neck arch (y=401+) in head_base so zero gray gap shows through chest/neck
+      const effSpan = isV6 ? Math.min(ctx.PEEK_SPAN, Math.max(220, 396 - peekTopY)) : ctx.PEEK_SPAN;
+      const scale = ph / Math.max(1, effSpan);
       const px = (kx) => cx + (kx - peekCx) * scale, py = (ky) => peekTop + (ky - peekTopY) * scale;
       const drawPeekLayer = (name, rotDeg = 0, piv = null, tx = 0, ty = 0, alpha = 1) => {
         const meta = ctx.activeLayers[name];
@@ -463,9 +621,9 @@
         c.drawImage(ctx.atlasImg, ...meta.atlas, px(meta.orig[0] + tx), py(meta.orig[1] + ty), meta.orig[2] * scale, meta.orig[3] * scale);
         c.restore();
       };
-      const isV6 = ctx.isHybridV6Manifest(ctx.activeManifest);
       const earWag = Math.sin(t * 4.5) * 4.2;
       c.save(); c.beginPath(); c.rect(0, peekTop, dims.w, ph); c.clip();
+      if (isV6) drawPeekLayer('torso_body');
       drawPeekLayer('ear_left', -earWag, ctx.PIVOTS.ear_left || [412, 178]);
       drawPeekLayer('ear_right', earWag, ctx.PIVOTS.ear_right || [612, 176]);
       drawPeekLayer('head_base');
@@ -510,6 +668,18 @@
         const pvR = ctx.PIVOTS.peek_hand_R || [mR.orig[0] + mR.orig[2] * 0.5, mR.orig[1] + mR.orig[3] * 0.6];
         drawPeekLayer('peek_hand_R', -Math.cos(t * 3.8) * 2.5, pvR, -Math.sin(t * 2.8) * 1.2, Math.cos(t * 4.2) * 3.0);
       }
+      c.restore();
+      const lg = c.createLinearGradient(cx - 86 * s, ledgeY, cx + 86 * s, ledgeY);
+      lg.addColorStop(0.0, 'rgba(129,140,248,0)');
+      lg.addColorStop(0.2, 'rgba(129,140,248,.78)');
+      lg.addColorStop(0.5, 'rgba(244,114,182,.88)');
+      lg.addColorStop(0.8, 'rgba(56,189,248,.78)');
+      lg.addColorStop(1.0, 'rgba(56,189,248,0)');
+      c.save();
+      c.strokeStyle = lg;
+      c.lineWidth = Math.max(1.8, 2.6 * s);
+      c.lineCap = 'round';
+      c.beginPath(); c.moveTo(cx - 88 * s, ledgeY); c.lineTo(cx + 88 * s, ledgeY); c.stroke();
       c.restore();
     }
     return {

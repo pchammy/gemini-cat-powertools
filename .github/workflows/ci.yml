@@ -1,10 +1,12 @@
+# Note: If this project is hosted as a monorepo subdirectory, the root
+# `.github/workflows/` must forward to this directory.
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
-    branches: [main]
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -24,14 +26,46 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
+      - run: npm run check:static
+      - name: Check asset & SSOT integrity
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+          const sr = JSON.parse(fs.readFileSync('media/sharedRules.json', 'utf8'));
+          const pt = JSON.parse(fs.readFileSync('media/pricingTable.json', 'utf8'));
+          const om = JSON.parse(fs.readFileSync('media/outfitManifest.json', 'utf8'));
+          if (!Array.isArray(sr.atlasSize) || sr.atlasSize[0] !== 2048 || sr.atlasSize[1] !== 1776) {
+            throw new Error('sharedRules.atlasSize mismatch: ' + JSON.stringify(sr.atlasSize));
+          }
+          if (!Array.isArray(sr.deniedProcesses) || !sr.sensitiveTitlePattern || !Array.isArray(sr.redactionPatterns)) {
+            throw new Error('sharedRules security keys missing');
+          }
+          if (!Array.isArray(pt.presets) || pt.presets.length < 15) {
+            throw new Error('pricingTable.presets incomplete');
+          }
+          for (const o of (om.outfits || [])) {
+            for (const [k, val] of Object.entries({ ...(o.seatedActions || {}), ...(o.roamFrames || {}) })) {
+              const rel = typeof val === 'string' ? val : (val && typeof val.path === 'string' ? val.path : '');
+              const p = rel ? 'media/' + rel.replace(/^\.?\//, '') : '';
+              if (p && !fs.existsSync(p)) throw new Error('Missing outfit asset: ' + k + ' -> ' + p);
+            }
+          }
+          console.log('SSOT & asset integrity OK:', { presets: pt.presets.length, outfits: (om.outfits || []).length });
+          EOF
+      - run: npx tsc --noEmit
       - run: npm run compile
       - run: npm test
+      # Optional overlay visual regression (requires Chromium / Playwright in runner):
+      #   node scripts/qa_capture_overlay.mjs --mode baseline --out /tmp/gcp-qa-b
+      #   node scripts/qa_capture_overlay.mjs --mode delta --out /tmp/gcp-qa-d
+      #   node scripts/qa_capture_overlay.mjs --mode matrix --out /tmp/gcp-qa-m
 
   python-desktop:
     name: Test Desktop Pet (Python / PyQt6)
     runs-on: windows-latest
     env:
       QT_QPA_PLATFORM: offscreen
+      PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -40,12 +74,15 @@ jobs:
           cache: pip
           cache-dependency-path: desktop/requirements.txt
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -r desktop/requirements.txt
-      - run: python -m pip install opencv-python-headless
+      - run: python -m pip install -r desktop/requirements.txt ruff
+      - name: Lint Python sources with ruff
+        run: ruff check desktop tests --select E9,F
       - name: Compile Python sources
         shell: pwsh
         run: |
-          $files = Get-ChildItem desktop/*.py | ForEach-Object { $_.FullName }
+          $files = Get-ChildItem desktop/*.py, tests/*.py | Sort-Object FullName | ForEach-Object { $_.FullName }
           python -m py_compile $files
-      - name: Run desktop pet unit tests
-        run: python -m unittest tests.desktop_pet_test
+      - name: Run Python unit tests
+        run: python -m unittest tests.desktop_pet_test tests.roadmap_test tests.security_audit_test
+      - name: Offscreen desktop QA capture smoke
+        run: python desktop/qa_capture_pet.py --allow-software --out "${{ runner.temp }}\gcp-desk-sheet.png"

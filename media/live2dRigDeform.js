@@ -28,7 +28,7 @@
       const cosH = Math.cos(headRot);
       const sinH = Math.sin(headRot);
 
-      const breathWave = p.breathWave != null ? Number(p.breathWave) : ((Number(p.ParamBreath ?? 0.5) - 0.5) * 2);
+      const breathWave = rm ? 0 : (p.breathWave != null ? Number(p.breathWave) : ((Number(p.ParamBreath ?? 0.5) - 0.5) * 2));
       const breathPhase = Number(p.breathPhase ?? t * 1.85);
       const delayedHeadBreath = rm ? 0 : Math.sin(breathPhase - 0.55);
       const tapEnergy = Math.max(Number(p.leftTapPulse) || 0, Number(p.rightTapPulse) || 0);
@@ -68,6 +68,31 @@
       const squashY = ctx.clamp(Number(p.ParamSquashY ?? p.squashY ?? 1) || 1, 0.78, 1.32);
       const squashAnchorY = compactPerch ? deskCutY : Number(geom.squashAnchorY ?? geom.squashBottomY ?? geom.deskCutY ?? 920);
 
+      const hairGeom = p.hairGeometry || geom.hairGeometry || ctx.manifest.hairGeometry || null;
+      const yBands = hairGeom?.yBands || null;
+      const hairRootY = Number(hairGeom?.rootY ?? yBands?.crown ?? (headPivot[1] - 4));
+      const hairMidY = Number(hairGeom?.midY ?? yBands?.mid ?? (neckAnchor[1] + 95));
+      const hairTipY = Number(hairGeom?.tipY ?? yBands?.tip ?? (neckAnchor[1] + 290));
+      const hairTotalSpan = Math.max(120, hairTipY - hairRootY);
+      const tuckCurve = Array.isArray(hairGeom?.tuckEnvelopeHalfW) && hairGeom.tuckEnvelopeHalfW.length >= 2 ? hairGeom.tuckEnvelopeHalfW : null;
+      const hairMidX = Number(hairGeom?.centerX ?? hairGeom?.crownPivot?.[0] ?? hairGeom?.neckPivot?.[0] ?? ((ctx.eyeL[0] + ctx.eyeR[0]) * 0.5));
+      const evalTuckHalfW = (yVal) => {
+        if (!tuckCurve) return null;
+        if (yVal <= tuckCurve[0][0]) return Number(tuckCurve[0][1]);
+        const last = tuckCurve[tuckCurve.length - 1];
+        if (yVal >= last[0]) return Number(last[1]);
+        for (let k = 0; k < tuckCurve.length - 1; k++) {
+          const [y0, w0] = tuckCurve[k];
+          const [y1, w1] = tuckCurve[k + 1];
+          if (yVal >= y0 && yVal <= y1) {
+            return ctx.lerp(Number(w0), Number(w1), (yVal - y0) / Math.max(1, y1 - y0));
+          }
+        }
+        return null;
+      };
+      const hairEnvLeft = Array.isArray(hairGeom?.tuckedBoundsX) ? Number(hairGeom.tuckedBoundsX[0]) : null;
+      const hairEnvRight = Array.isArray(hairGeom?.tuckedBoundsX) ? Number(hairGeom.tuckedBoundsX[1]) : null;
+
       function applyBodyScaleAndSquash(x, y, mode) {
         let px = x;
         let py = y;
@@ -75,8 +100,8 @@
           px = hipAnchor[0] + (px - hipAnchor[0]) * bodyScale;
           py = hipAnchor[1] + (py - hipAnchor[1]) * bodyScale;
         } else if (mode === 'hair_back' && (Math.abs(headScale - 1) > 0.001 || Math.abs(bodyScale - 1) > 0.001)) {
-          // Smoothly blend hair_back from headScale at neck top to bodyScale below shoulders to prevent horizontal hair tearing
-          const blend = ctx.smoothStep(ctx.clamp((neckAnchor[1] + 55 - py) / 65, 0, 1));
+          // Root hair_back 1:1 to headScale at skull/crown pivot, blending cleanly across midY into bodyScale
+          const blend = ctx.smoothStep(ctx.clamp((hairMidY - py) / Math.max(60, hairMidY - hairRootY), 0, 1));
           const sxH = neckAnchor[0] + (px - neckAnchor[0]) * headScale;
           const syH = neckAnchor[1] + (py - neckAnchor[1]) * headScale + neckShiftY;
           const sxB = hipAnchor[0] + (px - hipAnchor[0]) * bodyScale;
@@ -187,28 +212,93 @@
       const eyeCyHair = (ctx.eyeL[1] + ctx.eyeR[1]) * 0.5;
       const eyeSpanHair = Math.max(40, Math.abs(ctx.eyeR[0] - ctx.eyeL[0]));
       const faceMidXHair = (ctx.eyeL[0] + ctx.eyeR[0]) * 0.5;
-      // Continuous shared world-space flowL/flowR + lockL/lockR wave field (soft-saturated for zero triangle flips)
-      function evalFlowHairOffset(bx, by) {
-        const sideMix = ctx.smoothStep(ctx.clamp((bx - (faceMidXHair - 36)) / 72, 0, 1));
-        const uFlow = ctx.clamp((by - (neckAnchor[1] - 46)) / 340, 0, 1);
-        const flowGain = 0.14 + 0.76 * Math.pow(uFlow, 1.15);
-        const [flx, fly] = sampleChain(hc.flowL, uFlow);
-        const [frx, fry] = sampleChain(hc.flowR, uFlow);
-        let dx = ctx.lerp(flx, frx, sideMix) * flowGain;
-        let dy = ctx.lerp(fly, fry, sideMix) * flowGain;
-        const uLock = ctx.clamp((by - (eyeCyHair + eyeSpanHair * 0.15)) / 240, 0, 1);
-        if (uLock > 0.01) {
-          const distFromMid = Math.abs(bx - faceMidXHair);
-          const lockBand = ctx.smoothStep(ctx.clamp((distFromMid - eyeSpanHair * 0.48) / 28, 0, 1)) * (1 - ctx.smoothStep(ctx.clamp((distFromMid - eyeSpanHair * 1.48) / 38, 0, 1)));
-          if (lockBand > 0.01) {
-            const [llx, lly] = sampleChain(hc.lockL, uLock);
-            const [lrx, lry] = sampleChain(hc.lockR, uLock);
-            const lockGain = lockBand * (0.20 + 0.65 * Math.pow(uLock, 1.12)) * 0.42;
-            dx += ctx.lerp(llx, lrx, sideMix) * lockGain;
-            dy += ctx.lerp(lly, lry, sideMix) * lockGain;
+      // Unified hierarchical multi-segment hair spring field: 5 coupled strands (L, ML, C, MR, R) x 5 nodes (node 0 pinned 1:1 to head!)
+      if (!ctx.rigState.hairCurtain) {
+        ctx.rigState.hairCurtain = Array.from({ length: 5 }, () =>
+          Array.from({ length: 5 }, () => ({ x: 0, y: 0, vx: 0, vy: 0 }))
+        );
+      }
+      const curtain = ctx.rigState.hairCurtain;
+      if (rm || safeHairDt <= 0.0001) {
+        if (rm) {
+          for (let s = 0; s < 5; s++) {
+            for (let j = 0; j < 5; j++) { curtain[s][j].x = 0; curtain[s][j].y = 0; curtain[s][j].vx = 0; curtain[s][j].vy = 0; }
           }
         }
-        return [9.5 * Math.tanh(dx / 9.5), 5.0 * Math.tanh(dy / 5.0)];
+      } else {
+        const cSubDt = safeHairDt * 0.5;
+        const headpatOn = Boolean(p.headpatActive);
+        for (let sub = 0; sub < 2; sub++) {
+          for (let s = 0; s < 5; s++) {
+            const sNorm = (s - 2) * 0.5; // -1, -0.5, 0, 0.5, 1
+            const phase = 0.65 + s * 0.52;
+            const nodes = curtain[s];
+            // Node 0 ALWAYS pinned 1:1 to skull/head pivot (zero seam / zero horizontal shear!)
+            nodes[0].x = 0; nodes[0].y = 0; nodes[0].vx = 0; nodes[0].vy = 0;
+            const breezeX = (Math.sin(t * 1.32 + phase) * 0.66 + Math.sin(t * 2.45 + phase * 1.4) * 0.34) * 2.9 * hairCalm;
+            const breezeY = Math.cos(t * 1.05 + phase) * 0.72 * hairCalm;
+            const patWave = headpatOn ? Math.sin(t * 10.5 + phase) * 3.2 : 0;
+            const baseDriveX = (-headVx * 0.048 - headVz * sNorm * 2.6 - dragVx * 0.0065 + breezeX + patWave) * hairCalm;
+            const baseDriveY = (-headVy * 0.020 + breathWave * 0.58 - dragVy * 0.0045 + breezeY) * hairCalm;
+            for (let j = 1; j < 5; j++) {
+              const nd = nodes[j];
+              const uSeg = j / 4;
+              const parent = nodes[j - 1];
+              // Coupled neighboring-strand wave propagation (fluffy cohesive sheet!)
+              let nbX = 0, nbY = 0, nbCnt = 0;
+              if (s > 0) { nbX += curtain[s - 1][j].x; nbY += curtain[s - 1][j].y; nbCnt++; }
+              if (s < 4) { nbX += curtain[s + 1][j].x; nbY += curtain[s + 1][j].y; nbCnt++; }
+              const avgNbX = nbCnt ? nbX / nbCnt : parent.x;
+              const avgNbY = nbCnt ? nbY / nbCnt : parent.y;
+              const kNode = 112 * (1.0 - 0.34 * uSeg);
+              const damp = 2.0 * 0.45 * Math.sqrt(kNode);
+              const maxX = 4.0 + uSeg * 5.8;
+              const maxY = 2.0 + uSeg * 3.2;
+              const lagTgtX = parent.x * 0.96 + baseDriveX * (0.28 + 0.44 * uSeg) * 0.52;
+              const lagTgtY = parent.y * 0.92 + baseDriveY * (0.24 + 0.46 * uSeg) * 0.46;
+              const tgtX = ctx.clamp(ctx.lerp(lagTgtX, avgNbX, 0.24), -maxX, maxX);
+              const tgtY = ctx.clamp(ctx.lerp(lagTgtY, avgNbY, 0.20), -maxY, maxY);
+              nd.vx += ((tgtX - nd.x) * kNode - nd.vx * damp) * cSubDt;
+              nd.vy += ((tgtY - nd.y) * kNode - nd.vy * damp) * cSubDt;
+              nd.x = ctx.clamp(nd.x + nd.vx * cSubDt, -maxX, maxX);
+              nd.y = ctx.clamp(nd.y + nd.vy * cSubDt, -maxY, maxY);
+            }
+          }
+        }
+      }
+      function sampleHairCurtain(bx, by) {
+        const halfW = Math.max(115, Number(hairGeom?.halfWidth ?? (evalTuckHalfW(hairMidY) || 165)));
+        const sF = ctx.clamp(((bx - hairMidX) / halfW) * 2 + 2, 0, 3.999);
+        const s0 = Math.floor(sF);
+        const sf = ctx.smoothStep(sF - s0);
+        const uF = ctx.clamp((by - hairRootY) / hairTotalSpan, 0, 1) * 4;
+        const j0 = Math.min(3, Math.floor(uF));
+        const jf = ctx.smoothStep(uF - j0);
+        const ax = ctx.lerp(curtain[s0][j0].x, curtain[s0][j0 + 1].x, jf);
+        const ay = ctx.lerp(curtain[s0][j0].y, curtain[s0][j0 + 1].y, jf);
+        const bx1 = ctx.lerp(curtain[s0 + 1][j0].x, curtain[s0 + 1][j0 + 1].x, jf);
+        const by1 = ctx.lerp(curtain[s0 + 1][j0].y, curtain[s0 + 1][j0 + 1].y, jf);
+        return [ctx.lerp(ax, bx1, sf), ctx.lerp(ay, by1, sf), ctx.clamp(uF / 4, 0, 1)];
+      }
+      // Continuous shared world-space unified curtain + soft lock detail (soft-saturated, zero seam)
+      function evalFlowHairOffset(bx, by) {
+        const [cdx, cdy, uCurt] = sampleHairCurtain(bx, by);
+        const sideMix = ctx.smoothStep(ctx.clamp((bx - (faceMidXHair - 36)) / 72, 0, 1));
+        const uFlow = ctx.clamp((by - hairRootY) / hairTotalSpan, 0, 1);
+        const [flx, fly] = sampleChain(hc.flowL, uFlow);
+        const [frx, fry] = sampleChain(hc.flowR, uFlow);
+        let dx = cdx * 0.78 + ctx.lerp(flx, frx, sideMix) * (0.28 * Math.pow(uCurt, 1.15));
+        let dy = cdy * 0.78 + ctx.lerp(fly, fry, sideMix) * (0.24 * Math.pow(uCurt, 1.15));
+        // Gentle tucked lateral envelope on lower strands so hair never flares over white chair bolsters
+        const maxOut = Number(hairGeom?.maxFlarePx ?? 5.5);
+        const curveHW = evalTuckHalfW(by);
+        const envL = curveHW != null ? (hairMidX - curveHW) : hairEnvLeft;
+        const envR = curveHW != null ? (hairMidX + curveHW) : hairEnvRight;
+        if (uCurt > 0.35 && envL != null && envR != null) {
+          if (bx + dx < envL - maxOut) dx = (envL - maxOut) - bx;
+          if (bx + dx > envR + maxOut) dx = (envR + maxOut) - bx;
+        }
+        return [9.0 * Math.tanh(dx / 9.0), 4.8 * Math.tanh(dy / 4.8)];
       }
       function evalHeadTopHairOffset(bx, by) {
         let dx = 0, dy = 0;
@@ -316,34 +406,82 @@
         }
       }
 
-      // 2. Back hair reverse Z-parallax + fluffy volume bloom + root-pinned flow sway (zero arm coupling)
+      // 2. Back hair shares ONE continuous hierarchical chain rooted at skull/head pivot (node 0 = 1:1 head!)
       if (ctx.meshes.hair_back) {
         const m = ctx.meshes.hair_back;
-        const hbSpring = Number(p.hairBackSpring) || 0;
         const hbDepth = ctx.layerDepths.hair_back ?? -0.18;
-        const yRoot = hasHybridV6 ? 415 : 220;
-        const ySpan = hasHybridV6 ? 265 : 420;
+        const hbSpring = Number(p.hairBackSpring) || 0;
         for (let i = 0; i < m.vxCount; i++) {
           const x = m.basePos[i * 2];
           const y = m.basePos[i * 2 + 1];
-          const u = ctx.clamp((y - yRoot) / ySpan, 0, 1);
-          const revX = yaw * (24.0 * (hbDepth - 0.24));
-          const revY = pitch * (14.0 * (hbDepth - 0.24));
-          const lockWave = rm ? 0 : Math.sin(t * 1.65 + y * 0.012 + x * 0.006) * 2.4 * u;
-          const [fdx, fdy] = hasHybridV6 ? evalFlowHairOffset(x, y) : [0, 0];
-          const fluffScale = 1 + (rm ? 0 : 0.018 * (0.5 + 0.5 * breathWave) * Math.sin(u * Math.PI));
-          const bloomX = (x - faceMidXHair) * fluffScale + faceMidXHair;
-          const swayX = 9.5 * Math.tanh((fdx + (hbSpring - dragVx * 0.006) * Math.pow(u, 1.25) + lockWave) / 9.5);
-          const swayY = 5.0 * Math.tanh((fdy + breathWave * 0.85 * (1 - u * 0.45) - dragVy * 0.004 * u) / 5.0);
-          const wx = bloomX + revX + headTx * (1 - u * 0.52) + swayX;
-          const wy = y + revY + headTy * (1 - u * 0.55) + swayY;
-          const [fx, fy] = applyBodyScaleAndSquash(wx, wy, 'hair_back');
-          m.curPos[i * 2] = fx;
-          m.curPos[i * 2 + 1] = fy;
+          const u = ctx.clamp((y - hairRootY) / hairTotalSpan, 0, 1);
+          // Node 0 pinned 1:1 to head warp transform (depth 0.24 at root, blending smoothly to hbDepth at lower tips!)
+          const effHairZ = ctx.lerp(0.24, hbDepth, ctx.smoothStep(ctx.clamp(u / 0.55, 0, 1)));
+          const [hwx, hwy] = warpHeadPoint(x, y, effHairZ);
+          const [fdx, fdy] = hasHybridV6 ? evalFlowHairOffset(x, y) : [hbSpring * Math.pow(u, 1.25), 0];
+          const fluffBreath = (rm ? 0 : 0.016 * (0.5 + 0.5 * breathWave) * Math.sin(u * Math.PI));
+          const bloomX = (x - hairMidX) * fluffBreath * (1 - Math.pow(u, 2.0) * 0.45);
+          const tipFollow = Math.pow(u, 1.35);
+          // Subtle soft pullback on lower half keeps silhouette cohesive with shoulders & inside chair bolsters
+          let wx = hwx + bloomX + fdx * (hasHybridV6 ? 1.0 : tipFollow);
+          let wy = hwy + fdy * (hasHybridV6 ? 1.0 : tipFollow) + (rm ? 0 : Math.sin(t * 1.45 + x * 0.008) * 0.55 * u);
+          const curveHW = evalTuckHalfW(y);
+          const envL = curveHW != null ? (hairMidX - curveHW) : hairEnvLeft;
+          const envR = curveHW != null ? (hairMidX + curveHW) : hairEnvRight;
+          if (u > 0.30 && envL != null && envR != null) {
+            const envPad = Number(hairGeom?.maxFlarePx ?? 5.5);
+            const lo = envL - envPad;
+            const hi = envR + envPad;
+            if (wx < lo) wx = ctx.lerp(wx, lo, ctx.smoothStep((u - 0.30) / 0.45));
+            if (wx > hi) wx = ctx.lerp(wx, hi, ctx.smoothStep((u - 0.30) / 0.45));
+          }
+          if (!hasHybridV6) {
+            const [fx, fy] = applyBodyScaleAndSquash(wx, wy, 'hair_back');
+            m.curPos[i * 2] = fx;
+            m.curPos[i * 2 + 1] = fy;
+          } else {
+            m.curPos[i * 2] = wx;
+            m.curPos[i * 2 + 1] = wy;
+          }
         }
       }
 
-      // 3. Torso body with composite radial chest breathing + shoulder lift
+      // 3. Torso body with composite radial chest breathing + shoulder lift + low-cost skirt/ribbon sway (3 nodes)
+      if (!ctx.rigState.skirtSway) {
+        ctx.rigState.skirtSway = [
+          { x: 0, vx: 0 },
+          { x: 0, vx: 0 },
+          { x: 0, vx: 0 },
+        ];
+      }
+      const skirtNodes = ctx.rigState.skirtSway;
+      if (rm || safeHairDt <= 0.0001) {
+        if (rm) {
+          for (let si = 0; si < 3; si++) { skirtNodes[si].x = 0; skirtNodes[si].vx = 0; }
+        }
+      } else {
+        const happyBoost = (Number(p.happyMix) || 0) > 0.4 ? 1.35 : 1.0;
+        const skirtStiff = [108, 84, 68];
+        const skirtZeta = [0.46, 0.44, 0.42];
+        for (let si = 0; si < 3; si++) {
+          const nd = skirtNodes[si];
+          const kS = skirtStiff[si];
+          const dS = 2.0 * skirtZeta[si] * Math.sqrt(kS);
+          const parentX = si > 0 ? skirtNodes[si - 1].x * 0.90 : 0;
+          const wave = Math.sin(t * (1.42 + si * 0.18) + si * 0.72) * (1.15 + si * 0.65) * happyBoost * hairCalm;
+          const drive = (-dragVx * (0.003 + si * 0.0022) - headVx * 0.015 + wave);
+          const tgt = ctx.clamp(parentX + drive * 0.55, -5.2, 5.2);
+          nd.vx += ((tgt - nd.x) * kS - nd.vx * dS) * safeHairDt;
+          nd.x = ctx.clamp(nd.x + nd.vx * safeHairDt, -5.2, 5.2);
+        }
+      }
+      function sampleSkirtRibbonSway(yVal, chestCyVal) {
+        const uS = ctx.clamp((yVal - (chestCyVal + 42)) / 145, 0, 1);
+        if (uS <= 0.001) return 0;
+        const f = uS * 2;
+        const i0 = Math.min(1, Math.floor(f));
+        return ctx.lerp(skirtNodes[i0].x, skirtNodes[i0 + 1].x, ctx.smoothStep(f - i0)) * uS;
+      }
       if (ctx.meshes.torso_body) {
         const m = ctx.meshes.torso_body;
         const chestCx = torsoChestCenter ? torsoChestCenter[0] : 512;
@@ -358,7 +496,8 @@
           const sx = 1 + breathWave * 0.012 * chestW + bellySq * (1 - shW * 0.4);
           const sy = 1 + breathWave * 0.008 * chestW - bellySq * 0.85;
           const upperPin = y > pinStartY ? ctx.clamp((pinStartY + 140 - y) / 140, 0, 1) : 1;
-          let wx = chestCx + (x - chestCx) * sx + bodyTx * upperPin;
+          const ribbonSwayX = (!hideDeskProps || y < deskCutY - 6) ? sampleSkirtRibbonSway(y, chestCy) * (compactPerch ? 0.45 : 1.0) : 0;
+          let wx = chestCx + (x - chestCx) * sx + bodyTx * upperPin + ribbonSwayX;
           let wy = chestCy + (y - chestCy) * sy + bodyTy * upperPin + shoulderLiftY * shW * 0.65;
           if (hasHybridV6 && m.hairWeight && m.hairWeight[i] > 0.01) {
             const hw = m.hairWeight[i];
@@ -573,7 +712,7 @@
         }
       }
 
-      // 12. Side hair locks (pendulum spring swing + drag lag)
+      // 12. Side hair locks (share unified hierarchical curtain rooted at head pivot — zero shear seam!)
       for (const [layerName, pivotKey, springVal] of [
         ['hair_lock_left', 'hair_lock_left', Number(p.lockLSpring) || 0],
         ['hair_lock_right', 'hair_lock_right', Number(p.lockRSpring) || 0],
@@ -587,9 +726,9 @@
           const by = m.basePos[i * 2 + 1];
           const [wx, wy] = warpHeadPoint(bx, by, z);
           const u = ctx.clamp((by - pv[1]) / 260, 0, 1);
-          const [bwx, bwy] = applyBodyScaleAndSquash(bx + bodyTx, by + bodyTy, 'body');
-          m.curPos[i * 2] = ctx.lerp(wx, bwx, u * 0.45) + (springVal - dragVx * 0.01) * Math.pow(u, 1.45);
-          m.curPos[i * 2 + 1] = ctx.lerp(wy, bwy, u * 0.45) - dragVy * 0.006 * u;
+          const [cdx, cdy] = evalFlowHairOffset(bx, by);
+          m.curPos[i * 2] = wx + cdx * 0.72 + (springVal - dragVx * 0.006) * Math.pow(u, 1.45) * 0.45;
+          m.curPos[i * 2 + 1] = wy + cdy * 0.72 - dragVy * 0.004 * u;
         }
       }
 
@@ -619,15 +758,20 @@
         return x - Math.PI;
       }
 
+      const hasPaintedMousePose = Boolean(
+        ctx.manifest?.materialProfile?.paintedMouse !== false &&
+        ctx.meshes.pose_left_tap &&
+        (Number(ctx.meshes.pose_left_tap.orig?.[0]) + Number(ctx.meshes.pose_left_tap.orig?.[2])) >= 800
+      );
       if (hasHybridV6) {
         const chestCx = torsoChestCenter ? torsoChestCenter[0] : 512;
         const chestCy = torsoChestCenter ? torsoChestCenter[1] : 560;
         const dualReachMix = ctx.clamp(Math.max(Number(armsSpec.left?.reachMix) || 0, Number(armsSpec.right?.reachMix) || 0, Number(p.reachMix) || 0), 0, 1);
         const mouseGrabMix = ctx.clamp(Number(p.mouseGrabMix) || 0, 0, 1);
         const leftTypingBusy = Boolean(p.leftTypingBusy);
-        const mouseWaveDx = ctx.clamp(Number(p.mouseWaveDx) || 0, -28, 30);
-        const mouseWaveDy = ctx.clamp(Number(p.mouseWaveDy) || 0, -14, 14);
-        const mouseWaveTilt = ctx.clamp(Number(p.mouseWaveTilt) || 0, -0.14, 0.14);
+        const mouseWaveDx = ctx.clamp(Number(p.mouseWaveDx) || 0, -32, 32);
+        const mouseWaveDy = ctx.clamp(Number(p.mouseWaveDy) || 0, -16, 16);
+        const mouseWaveTilt = ctx.clamp(Number(p.mouseWaveTilt) || 0, -0.16, 0.16);
         const mouseClickPulse = ctx.clamp(Number(p.mouseClickPulse) || 0, 0, 1);
         const curBx = p.cursorTargetBx != null ? Number(p.cursorTargetBx) : 512;
         const curBy = p.cursorTargetBy != null ? Number(p.cursorTargetBy) : 360;
@@ -638,7 +782,7 @@
           const m = ctx.meshes[poseName];
           if (!m) continue;
           const isFists = poseName === 'pose_cute_fists';
-          // Confirmed in atlas pixels: pose_left_tap = viewer-RIGHT arm + white mouse (mouse center ~753.4, 784.4);
+          // Confirmed in atlas pixels: pose_left_tap = viewer-RIGHT arm + white mouse (mouse center ~878.0, 804.0);
           // pose_right_tap = viewer-LEFT poised arm.
           const isRightGrab = poseName === 'pose_left_tap';
           const isLeftPoised = poseName === 'pose_right_tap';
@@ -648,20 +792,25 @@
               ? (leftTypingBusy ? 0 : Math.max(dualReachMix, mouseGrabMix * 0.92))
               : 0;
           const activeMouseGrab = !compactPerch && poseActiveMix > 0.01 && (isRightGrab || isLeftPoised);
-          let grabDx = 0, grabDy = 0, grabAng = 0;
+          let grabDx = 0, grabDy = 0, grabAng = 0, jkStretch = 1.0, jkRestAng = 0;
+          const hasPaintedMouse = isRightGrab && (Number(m.orig?.[0]) + Number(m.orig?.[2])) >= 800;
+          const jkMouseReach = isRightGrab && !hasPaintedMouse && activeMouseGrab && mouseGrabMix > 0.01;
           // Anchor rotation at shoulder [604, 468] for seamless continuous sweep across the full arm length (ZERO shear/kink!)
-          const grabPivotX = isRightGrab ? 604.0 : (rWrist[0] + 28);
-          const grabPivotY = isRightGrab ? 468.0 : (rWrist[1] + 28);
-          const pinStartPoseY = isRightGrab ? 468.0 : Math.max(shYAvg + 8, m.orig[1] + 8);
+          const grabPivotX = isRightGrab ? (jkMouseReach ? 606.0 : 604.0) : (rWrist[0] + 28);
+          const grabPivotY = isRightGrab ? (jkMouseReach ? 454.0 : 468.0) : (rWrist[1] + 28);
+          const pinStartPoseY = isRightGrab ? (jkMouseReach ? 454.0 : 468.0) : Math.max(shYAvg + 8, m.orig[1] + 8);
           if (activeMouseGrab) {
             if (isRightGrab) {
-              const reachAng = ctx.clamp(-((curBx - 512) / 340) * 0.045, -0.048, 0.048) * dualReachMix;
+              const reachAng = ctx.clamp(-((curBx - 512) / 340) * 0.048, -0.052, 0.052) * dualReachMix;
               const wMouse = ctx.clamp(mouseGrabMix, 0, 1);
-              // Negative angle rotates vector (dx=149, dy=316) rightward (~+-16px X, +-7.5px Y)
-              const waveAng = ctx.clamp(-(mouseWaveDx / 24) * 0.052 + mouseWaveTilt * 0.18, -0.058, 0.058);
-              grabDx = 0;
-              grabDy = 0;
-              grabAng = ctx.lerp(reachAng, waveAng, wMouse);
+              if (hasPaintedMouse) {
+                // Keep painted mouse clearly visible while staying inside the desk mat gold right bevel (~922)
+                const effWaveDx = ctx.clamp(mouseWaveDx, -28, 22);
+                const waveAng = ctx.clamp(-(effWaveDx / 28) * 0.068 + mouseWaveTilt * 0.16, -0.072, 0.078);
+                grabDx = ctx.clamp(effWaveDx * 0.18, -6, 4) * wMouse;
+                grabDy = ctx.clamp(mouseWaveDy * 0.35, -5, 5) * wMouse;
+                grabAng = ctx.lerp(reachAng, waveAng, wMouse);
+              }
             } else {
               grabDx = (rm ? 0 : Math.sin(t * 1.85) * 1.0) * poseActiveMix;
               grabDy = (rm ? 0 : Math.sin(t * 2.4 + 0.6) * 1.6) * poseActiveMix;
@@ -677,7 +826,7 @@
             const sx = 1 + breathWave * 0.012 * chestW * armW;
             const sy = 1 + breathWave * 0.008 * chestW * armW;
             const upperPin = y > deskCutY ? ctx.clamp((deskCutY + 110 - y) / 110, 0, 1) : 1;
-            let wx = chestCx + (x - chestCx) * sx + bodyTx * upperPin;
+            let wx = chestCx + (x - chestCx) * sx + bodyTx * upperPin + (isFists ? sampleSkirtRibbonSway(y, chestCy) * 0.85 * armW : 0);
             let wy = chestCy + (y - chestCy) * sy + bodyTy * upperPin + (isFists ? 0 : kbDrop * (1 - upperPin * 0.6) * armW);
             if (activeMouseGrab && armW > 0.01) {
               const shoulderPin = isRightGrab ? ctx.smoothStep(ctx.clamp((y - pinStartPoseY) / 140, 0, 1)) : ctx.smoothStep(ctx.clamp((y - pinStartPoseY) / 56, 0, 1));
@@ -685,7 +834,20 @@
               let dxG = grabDx;
               let dyG = grabDy;
               if (isRightGrab) {
-                if (Math.abs(grabAng) > 1e-4) {
+                if (jkMouseReach) {
+                  // Axial reach along the sleeve direction (preserves natural arm thickness) + shoulder-pivoted rotation onto standalone mouse
+                  const pxG = x - grabPivotX, pyG = y - grabPivotY;
+                  const cR = Math.cos(jkRestAng), sR = Math.sin(jkRestAng);
+                  const along = pxG * cR + pyG * sR;
+                  const across = -pxG * sR + pyG * cR;
+                  const sAlong = along * jkStretch;
+                  const rx0 = sAlong * cR - across * sR;
+                  const ry0 = sAlong * sR + across * cR;
+                  const rx1 = rx0 * cG - ry0 * sG;
+                  const ry1 = rx0 * sG + ry0 * cG;
+                  dxG += rx1 - pxG;
+                  dyG += ry1 - pyG;
+                } else if (Math.abs(grabAng) > 1e-4) {
                   const pxG = x - grabPivotX, pyG = y - grabPivotY;
                   dxG += pxG * cG - pyG * sG - pxG;
                   dyG += pxG * sG + pyG * cG - pyG;
@@ -693,8 +855,8 @@
                 const clickDip = mouseClickPulse * 2.8 * ctx.smoothStep(ctx.clamp((y - 620) / 100, 0, 1));
                 dyG += clickDip;
               }
-              wx += dxG * wM;
-              wy += dyG * wM;
+              wx += dxG * (jkMouseReach ? armW : wM);
+              wy += dyG * (jkMouseReach ? armW : wM);
             }
             if (hw > 0.01) {
               const [hdx, hdy] = evalFlowHairOffset(x, y);
@@ -708,7 +870,6 @@
         }
 
         const midX = Number(ctx.pivots.torso_body?.[0] ?? geom.hipAnchor?.[0] ?? (ctx.BASE_W * 0.5));
-        const isChibi = Boolean(ctx.manifest.skin === 'small-chibi' || (typeof ctx.manifest.rigRevision === 'string' && ctx.manifest.rigRevision.includes('chibi')));
         const typingPostureMix = ctx.clamp(Number(p.typingMix) || 0, 0, 1);
 
         function deformV6SleeveIK(sideKey, bendSign, spec) {
@@ -727,8 +888,9 @@
 
           const reachMix = ctx.clamp(Number(spec?.reachMix) || 0, 0, 1);
           const idleGestureEnv = ctx.clamp(Number(spec?.idleGestureEnv ?? p.idleGestureEnv) || 0, 0, 1);
-          // Do NOT stretch upper/forearm lengths during typing or un-raised idle gestures; that shoves native hands below the keyboard.
-          const reachBlend = ctx.clamp(reachMix, 0, 1);
+          // Do NOT stretch upper/forearm lengths during typing; keep draped sleeves crisp inside comfort zone.
+          const keyDxRaw = Number(sideKey === 'L' ? p.activeKeyDxL : p.activeKeyDxR) || 0;
+          const reachBlend = reachMix;
 
           const defTarget = compactPerch ? [sideKey === 'L' ? 355 : 669, Math.min(710, deskCutY - 14)] : kin.idleTarget;
           const tx = spec && spec.targetX != null ? Number(spec.targetX) : defTarget[0];
@@ -737,7 +899,7 @@
           const sideSign = sideKey === 'L' ? -1 : 1;
           const shNow = [
             sh0[0] + bodyTx + (tx - midX) * 0.04 * typingPostureMix,
-            sh0[1] + bodyTy + shoulderLiftY + (isChibi ? 6.0 : 4.0) * typingPostureMix,
+            sh0[1] + bodyTy + shoulderLiftY + 4.0 * typingPostureMix,
           ];
           const l1 = ctx.lerp(l1_rest, l1_reach, reachBlend);
           const l2 = ctx.lerp(l2_rest, l2_reach, reachBlend);
@@ -766,20 +928,22 @@
           const ang2 = Math.atan2(wrNow[1] - elNow[1], wrNow[0] - elNow[0]);
           let dAng1 = wrapRad(ang1 - baseAng1);
           let dAng2 = wrapRad(ang2 - baseAng2 - dAng1);
-          // Keep draped v6 sleeves + hanging tassels from inverting while letting center keys (G/H/T/Y/B/N) reach visibly inward
-          dAng1 = ctx.clamp(dAng1, -0.44, 0.44);
-          dAng2 = ctx.clamp(dAng2, -0.48, 0.48);
+          // Keep draped sleeves calm and natural (matching desktop comfort-zone bounds; zero cross-body wrench)
+          dAng1 = ctx.clamp(dAng1, -0.34, 0.34);
+          dAng2 = ctx.clamp(dAng2, -0.38, 0.38);
           const totAng = dAng1 + dAng2;
-          if (Math.abs(totAng) > 0.62) dAng2 = ctx.clamp(totAng, -0.62, 0.62) - dAng1;
-          const tapP = ctx.clamp(Number(spec?.tapPulse) || 0, 0, 1);
-          const centerReach = ctx.clamp(Number(sideKey === 'L' ? p.centerReachL : p.centerReachR) || 0, 0, 1);
-          const keyDx = ctx.clamp(Number(sideKey === 'L' ? p.activeKeyDxL : p.activeKeyDxR) || 0, sideKey === 'L' ? -22 : -48, sideKey === 'L' ? 48 : 22);
-          const tapTilt = tapP * (0.14 + centerReach * 0.14) * -bendSign;
+          if (Math.abs(totAng) > 0.50) dAng2 = ctx.clamp(totAng, -0.50, 0.50) - dAng1;
+          const tapP = ctx.clamp(Number(spec?.tapDepth ?? spec?.tapPulse) || 0, 0, 1);
+          const tapTilt = tapP * 0.045 * -bendSign;
           const dAng3 = tiltRad + tapTilt;
-          const tapPushY = tapP * (p.useArticulatedHands ? 2.2 : (8.5 + centerReach * 2.8));
-          const tapPushX = p.useArticulatedHands ? 0 : keyDx * (0.34 + tapP * 0.44);
-          const tapScaleY = p.useArticulatedHands ? 1 : (1 - tapP * (0.036 + centerReach * 0.022));
-          const wrWithTap = [wrNow[0] + tapPushX, wrNow[1] + tapPushY];
+          const tapPushY = tapP * (p.useArticulatedHands ? 2.2 : 3.5);
+          const tapPushX = 0;
+          const tapScaleY = p.useArticulatedHands ? 1 : (1 - tapP * 0.018);
+          // Smooth forward desk reach when idleTarget/keyboard shifts downward past rest tipRest (e.g. +32px shift)
+          const tipRestX = Number(kin.tipRest?.[0] ?? (sideKey === 'L' ? 366 : 620));
+          const tipRestY = Number(kin.tipRest?.[1] ?? (sideKey === 'L' ? 789 : 788));
+          const kbReachDy = (!compactPerch && reachBlend < 0.1) ? ctx.clamp(ty - tipRestY, -14, 76) : 0;
+          const wrWithTap = [wrNow[0] + tapPushX, wrNow[1] + tapPushY + kbReachDy];
 
           const u1x = (el0[0] - sh0[0]) / Math.max(1, l1_rest);
           const u1y = (el0[1] - sh0[1]) / Math.max(1, l1_rest);
@@ -797,8 +961,61 @@
           const c1 = Math.cos(dAng1), s1 = Math.sin(dAng1);
           const angTot = dAng1 + dAng2;
           const c2 = Math.cos(angTot), s2 = Math.sin(angTot);
+          // Outfits without a painted mouse in pose_left_tap (starry-jk): curve idle_hand_R along a soft
+          // shoulder-pinned quadratic Bezier elbow arc onto the standalone white mouse while keeping
+          // torso_body 100% opaque (zero blouse hole, zero ruler-straight stick overhang!).
+          const jkIdleMouseReach = sideKey === 'R' && !hasPaintedMousePose && !compactPerch && mouseGrabMix > 0.01 && dualReachMix < 0.50;
+          const jkMPivX = 616.0;
+          const jkMPivY = 492.0;
+          let jkP0x = jkMPivX, jkP0y = jkMPivY, jkP1x = jkMPivX, jkP1y = 650.0, jkP2x = 621.4, jkP2y = 789.5;
+          let jkRestTipX = 621.4, jkRestTipY = 789.5, jkWm = 0;
+          if (jkIdleMouseReach) {
+            const mxRest = Math.min(Number(geom.deskMouse?.[0] ?? 788), 788);
+            const myRest = Number(geom.deskMouse?.[1] ?? 804) - 4;
+            const tgtMx = ctx.clamp(mxRest + mouseWaveDx, 752, 824);
+            const tgtMy = ctx.clamp(myRest + mouseWaveDy, 782, 818);
+            jkRestTipX = Number(m.orig?.[0] ?? 566) + Number(m.orig?.[2] ?? 105) * 0.53;
+            jkRestTipY = Number(m.orig?.[1] ?? 466) + Number(m.orig?.[3] ?? 326) - 2.5;
+            jkWm = ctx.clamp(mouseGrabMix, 0, 1);
+            // Blend from relaxed rest arm through a soft inward-and-lower elbow bend (~y=660) onto the mouse crown
+            const tgtP1x = ctx.lerp(jkRestTipX, tgtMx, 0.30);
+            const tgtP1y = ctx.lerp(jkMPivY, tgtMy, 0.56);
+            jkP1x = ctx.lerp(ctx.lerp(jkMPivX, jkRestTipX, 0.5), tgtP1x, jkWm);
+            jkP1y = ctx.lerp(ctx.lerp(jkMPivY, jkRestTipY, 0.5), tgtP1y, jkWm);
+            jkP2x = ctx.lerp(jkRestTipX, tgtMx, jkWm);
+            jkP2y = ctx.lerp(jkRestTipY, tgtMy, jkWm);
+          }
           const band = 38.0;
           const stretchL2 = l2 - l2_rest;
+          const sideFingers = (p.fingers && Array.isArray(p.fingers[sideKey === 'L' ? 'left' : 'right']))
+            ? p.fingers[sideKey === 'L' ? 'left' : 'right']
+            : null;
+          // Screen-order finger columns across painted hand bottom (thumb inner near Space, pinky outer)
+          const fingerColsU = sideKey === 'L' ? [0.86, 0.68, 0.50, 0.32, 0.15] : [0.14, 0.32, 0.50, 0.68, 0.85];
+          const fingerWeights = [0, 0, 0, 0, 0];
+          const fingerLeanX = [0, 0, 0, 0, 0];
+          let totalFingerPress = 0;
+          if (sideFingers && !compactPerch && !rm) {
+            for (let fi = 0; fi < Math.min(5, sideFingers.length); fi++) {
+              const f = sideFingers[fi];
+              if (!f) continue;
+              const fw = ctx.clamp((Number(f.press) || 0) + (Number(f.impulse) || 0) * 0.55, 0, 1.35);
+              fingerWeights[fi] = fw;
+              if (fw > totalFingerPress) totalFingerPress = fw;
+              if (typeof f.x === 'number' && Number.isFinite(f.x)) {
+                const colBaseX = m.orig[0] + m.orig[2] * fingerColsU[fi];
+                fingerLeanX[fi] = ctx.clamp((f.x - colBaseX) * 0.08, -4.0, 4.0);
+              }
+            }
+          }
+          const handZoneStart = wr0[1] - 16.0;
+          const handZoneSpan = Math.max(28.0, (m.orig[1] + m.orig[3]) - handZoneStart);
+          const handSpanW = Math.max(24.0, m.orig[2]);
+          // Exact shoulder-pinned Hermite reach for desk/typing (keeps shoulder pinned at blouse seam, lands fingertips within <=4px of glowing keys)
+          const useHermiteDeskReach = !jkIdleMouseReach && !compactPerch && reachBlend < 0.1;
+          const hPinY = Math.max(Number(sh0[1]) + 18.0, Number(m.orig[1]) + 26.0);
+          const hGoalDx = useHermiteDeskReach ? ctx.clamp(tx - tipRestX, -136.0, sideKey === 'L' ? 208.0 : 136.0) : 0;
+          const hGoalDy = useHermiteDeskReach ? ctx.clamp(ty - tipRestY, -14.0, 76.0) : 0;
 
           for (let i = 0; i < m.vxCount; i++) {
             const px0 = m.basePos[i * 2];
@@ -808,15 +1025,68 @@
             const uFore = ctx.clamp(((px0 - el0[0]) * u2x + (py0 - el0[1]) * u2y) / Math.max(1.0, l2_rest), 0.0, 1.15);
 
             const dx1 = px0 - sh0[0], dy1 = py0 - sh0[1];
+            const upReachW = ctx.smoothStep(ctx.clamp((py0 - sh0[1]) / Math.max(40, l1_rest), 0, 1));
             const upX = shNow[0] + dx1 * c1 - dy1 * s1;
-            const upY = shNow[1] + dx1 * s1 + dy1 * c1;
+            const upY = shNow[1] + dx1 * s1 + dy1 * c1 + kbReachDy * 0.18 * upReachW;
 
             const dx2 = px0 - el0[0], dy2 = (py0 - el0[1]) * (1 + (tapScaleY - 1) * uFore);
             const foX = elNow[0] + dx2 * c2 - dy2 * s2 + u2CurX * (stretchL2 * uFore) + tapPushX * Math.pow(uFore, 0.72);
-            const foY = elNow[1] + dx2 * s2 + dy2 * c2 + u2CurY * (stretchL2 * uFore) + tapPushY * Math.pow(uFore, 0.8);
+            const foY = elNow[1] + dx2 * s2 + dy2 * c2 + u2CurY * (stretchL2 * uFore) + tapPushY * Math.pow(uFore, 0.8) + kbReachDy * (0.18 + 0.82 * Math.pow(uFore, 0.85));
 
             let wx = ctx.lerp(upX, foX, wFore);
             let wy = ctx.lerp(upY, foY, wFore);
+            if (jkIdleMouseReach) {
+              // Pin shoulder seam (py0 <= 492) snugly inside blouse/hair; bend softly through elbow (~y=660) onto standalone mouse crown
+              const restSpanY = Math.max(80, jkRestTipY - jkP0y);
+              const uArm = ctx.clamp((py0 - jkP0y) / restSpanY, 0, 1);
+              const wTop = ctx.smoothStep(ctx.clamp((py0 - 472.0) / 50.0, 0, 1));
+              const cRestX = ctx.lerp(jkP0x, jkRestTipX, uArm);
+              const offX = px0 - cRestX;
+              const inv = 1.0 - uArm;
+              const bx = inv * inv * jkP0x + 2.0 * inv * uArm * jkP1x + uArm * uArm * jkP2x;
+              const by = inv * inv * jkP0y + 2.0 * inv * uArm * jkP1y + uArm * uArm * jkP2y;
+              let tx = 2.0 * inv * (jkP1x - jkP0x) + 2.0 * uArm * (jkP2x - jkP1x);
+              let ty = 2.0 * inv * (jkP1y - jkP0y) + 2.0 * uArm * (jkP2y - jkP1y);
+              const tLen = Math.max(1.0, Math.hypot(tx, ty));
+              tx /= tLen; ty /= tLen;
+              // Right-hand normal perpendicular to downward arm tangent; soften toward horizontal at shoulder & fingertips
+              const handFlat = ctx.smoothStep(ctx.clamp((py0 - 725.0) / 52.0, 0, 1));
+              const nBlend = wTop * (1.0 - 0.35 * handFlat);
+              let nx = ctx.lerp(1.0, ty, nBlend);
+              let ny = ctx.lerp(0.0, -tx, nBlend);
+              const nLen = Math.max(1e-4, Math.hypot(nx, ny));
+              nx /= nLen; ny /= nLen;
+              const arcX = bx + offX * nx + bodyTx;
+              const arcY = by + offX * ny + bodyTy + mouseClickPulse * 2.6 * ctx.smoothStep(ctx.clamp((py0 - 620) / 100, 0, 1));
+              wx = ctx.lerp(px0 + bodyTx, arcX, wTop);
+              wy = ctx.lerp(py0 + bodyTy, arcY, wTop);
+            } else if (useHermiteDeskReach) {
+              const uReach = ctx.clamp((py0 - hPinY) / Math.max(40.0, tipRestY - hPinY), 0.0, 1.0);
+              const wReach = uReach * uReach * (3.0 - 2.0 * uReach);
+              wx = px0 + bodyTx + hGoalDx * wReach;
+              wy = py0 + bodyTy + shoulderLiftY * (1.0 - wReach) + hGoalDy * wReach;
+            }
+            // Localized fingertip-zone downward deflection + subtle wrist arch rebound during typing
+            if (!jkIdleMouseReach && totalFingerPress > 0.02) {
+              const uTip = ctx.smoothStep(ctx.clamp((py0 - handZoneStart) / handZoneSpan, 0, 1));
+              if (uTip > 0.01) {
+                const uX = ctx.clamp((px0 - m.orig[0]) / handSpanW, 0, 1);
+                let fDrop = 0;
+                let fDriftX = 0;
+                for (let fi = 0; fi < 5; fi++) {
+                  const fw = fingerWeights[fi];
+                  if (fw <= 0.02) continue;
+                  const distU = uX - fingerColsU[fi];
+                  const gW = Math.exp(-(distU * distU) / (2 * 0.14 * 0.14));
+                  fDrop += fw * gW * 8.5;
+                  fDriftX += fw * gW * fingerLeanX[fi];
+                }
+                wx += fDriftX * uTip;
+                wy += ctx.clamp(fDrop, 0, 11.5) * uTip;
+              }
+              const wBand = Math.exp(-((py0 - (wr0[1] - 10)) * (py0 - (wr0[1] - 10))) / (2 * 28 * 28));
+              wy -= Math.min(1.0, totalFingerPress) * 2.2 * wBand;
+            }
             const hw = (!ctx.meshes.hair_back && m.hairWeight) ? m.hairWeight[i] : 0;
             if (hw > 0.01) {
               const [hdx, hdy] = evalFlowHairOffset(px0, py0);
@@ -977,7 +1247,7 @@
       deformLegacyArm('arm_right_tap', true, Number(p.rightTapPulse) || 0, 1, null);
       deformLegacyArm('arm_right_reach', false, 0, 1, armsSpec.right);
 
-      // Compute v6 active expressions & poses
+      // Compute v6 active expressions & poses (strict binary swaps — zero double-exposure alpha crossfades!)
       const activeExprs = [];
       const activePoses = [];
       if (hasHybridV6) {
@@ -985,92 +1255,92 @@
         const scMode = String(p.sceneMode || 'casual');
         const cozyMixVal = ctx.clamp(Number(p.cozyMix) || 0, 0, 1);
         const typingMixVal = ctx.clamp(Number(p.typingMix) || 0, 0, 1);
-        const blinkAmt = ctx.clamp(Math.max(blinkMixVal, winkRVal), 0, 1);
-        let baseExpr = null;
-        if (ctx.meshes.expr_happy_purr && happyMix > 0.15) {
-          baseExpr = ['expr_happy_purr', happyMix];
-        } else if (ctx.meshes.expr_sleepy && (ia === 'desk_doze' || scMode === 'night' || cozyMixVal > 0.45)) {
-          baseExpr = ['expr_sleepy', ia === 'desk_doze' ? 1 : Math.max(cozyMixVal, 0.85)];
+        const blinkAmt = ctx.clamp(blinkMixVal, 0, 1);
+        let baseExprName = null;
+        if (p.activeBaseExpr !== undefined) {
+          baseExprName = (p.activeBaseExpr && ctx.meshes[p.activeBaseExpr]) ? p.activeBaseExpr : null;
+        } else if (ctx.meshes.expr_happy_purr && happyMix > 0.5) {
+          baseExprName = 'expr_happy_purr';
+        } else if (ctx.meshes.expr_sleepy && (ia === 'desk_doze' || scMode === 'night' || cozyMixVal > 0.5)) {
+          baseExprName = 'expr_sleepy';
         } else if (ctx.meshes.expr_comfort && (scMode === 'comfort' || ia === 'sip_milk_tea' || ia === 'warm_paws')) {
-          baseExpr = ['expr_comfort', 0.92];
+          baseExprName = 'expr_comfort';
         } else if (ctx.meshes.expr_curious && (ia === 'ear_radar' || ia === 'look_around' || ia === 'count_stars' || p.chaseActive)) {
-          baseExpr = ['expr_curious', 0.92];
-        } else if (ctx.meshes.expr_focus && (typingMixVal > 0.35 || scMode === 'academic')) {
-          baseExpr = ['expr_focus', Math.max(typingMixVal, scMode === 'academic' ? 0.85 : 0)];
+          baseExprName = 'expr_curious';
+        } else if (ctx.meshes.expr_focus && (typingMixVal > 0.5 || scMode === 'academic')) {
+          baseExprName = 'expr_focus';
         }
-        if (ctx.meshes.expr_blink && blinkAmt > 0.05) {
-          if (baseExpr && blinkAmt < 0.95) activeExprs.push([baseExpr[0], baseExpr[1] * (1 - blinkAmt)]);
-          activeExprs.push(['expr_blink', blinkAmt]);
-        } else if (baseExpr) {
-          activeExprs.push(baseExpr);
+        // Single-winner binary swap: closed eye replaces base expr cleanly at blink peak (no overlapping full-face alpha).
+        if (ctx.meshes.expr_blink && blinkAmt >= 0.5) {
+          activeExprs.push(['expr_blink', 1.0]);
+        } else if (baseExprName) {
+          activeExprs.push([baseExprName, 1.0]);
         }
 
         const cuteFistsMix = ctx.clamp(Number(p.cuteFistsMix) || 0, 0, 1);
+        const cuteFistsBinary = p.cuteFistsActive != null ? Boolean(p.cuteFistsActive) : cuteFistsMix >= 0.50;
         const dualReachMix = ctx.clamp(Math.max(Number(armsSpec.left?.reachMix) || 0, Number(armsSpec.right?.reachMix) || 0, Number(p.reachMix) || 0), 0, 1);
         const mouseGrabMix = ctx.clamp(Number(p.mouseGrabMix) || 0, 0, 1);
+        const mouseGrabBinary = p.mouseGrabActive != null ? Boolean(p.mouseGrabActive) : mouseGrabMix >= 0.50;
+        const dualReachBinary = dualReachMix >= 0.50;
         const leftTypingBusy = Boolean(p.leftTypingBusy);
-        const leftPoseMix = leftTypingBusy ? 0 : Math.max(dualReachMix, mouseGrabMix * 0.92);
-        const rightPoseMix = Math.max(dualReachMix, mouseGrabMix);
+        // Outfits without a painted mouse in pose_left_tap (starry-jk) keep pose_left_tap suppressed & torso_body 100% opaque,
+        // pivoting idle_hand_R directly onto the standalone white mouse instead.
+        const usePoseSwapForMouse = hasPaintedMousePose;
+        const leftPoseActive = !leftTypingBusy && (dualReachBinary || (usePoseSwapForMouse && mouseGrabBinary));
+        const rightPoseActive = dualReachBinary || (usePoseSwapForMouse && mouseGrabBinary);
         if (compactPerch) {
-          if (cuteFistsMix > 0.01 && ctx.meshes.pose_cute_fists) {
+          if (cuteFistsBinary && ctx.meshes.pose_cute_fists) {
             const pm = ctx.meshes.pose_cute_fists;
             const hy = Number(hipAnchor[1]) || 745;
             const preCutY = hy + (deskCutY - hy) / Math.max(0.25, bodyScale);
             const frac = ctx.clamp((preCutY - pm.orig[1]) / Math.max(1, pm.orig[3]), 0, 1);
             const clipMaxV = (pm.atlas[1] + frac * pm.atlas[3]) / Math.max(1, ctx.atlasSize[1]);
-            activePoses.push(['pose_cute_fists', cuteFistsMix, clipMaxV, [0, 0, ctx.BASE_W, deskCutY]]);
+            activePoses.push(['pose_cute_fists', 1.0, clipMaxV, [0, 0, ctx.BASE_W, deskCutY]]);
           }
-        } else if (cuteFistsMix > 0.01 && ctx.meshes.pose_cute_fists) {
-          activePoses.push(['pose_cute_fists', cuteFistsMix, 2.0, null]);
-        } else if (leftPoseMix > 0.01 || rightPoseMix > 0.01) {
-          if (leftPoseMix > 0.01 && ctx.meshes.pose_right_tap) activePoses.push(['pose_right_tap', leftPoseMix, 2.0, null]);
-          if (rightPoseMix > 0.01 && ctx.meshes.pose_left_tap) activePoses.push(['pose_left_tap', rightPoseMix, 2.0, null]);
+        } else if (cuteFistsBinary && ctx.meshes.pose_cute_fists) {
+          activePoses.push(['pose_cute_fists', 1.0, 2.0, null]);
+        } else if (leftPoseActive || rightPoseActive) {
+          if (leftPoseActive && ctx.meshes.pose_right_tap) activePoses.push(['pose_right_tap', 1.0, 2.0, null]);
+          if (rightPoseActive && ctx.meshes.pose_left_tap) activePoses.push(['pose_left_tap', 1.0, 2.0, null]);
         }
       }
 
       const hybridOverlay = ctx.manifest && ctx.manifest.posePatchMode === 'hybrid-overlay';
       const replaceTorsoSet = new Set(Array.isArray(ctx.manifest?.poseReplaceTorso) ? ctx.manifest.poseReplaceTorso : ['pose_cute_fists']);
-      let maxPoseA = 0;
-      let replacePoseA = 0;
-      let hideIdleLA = 0;
-      let hideIdleRA = 0;
+      let hasAnyPose = false;
+      let hasReplaceTorso = false;
+      let hideIdleL = false;
+      let hideIdleR = false;
       for (let i = 0; i < activePoses.length; i++) {
         const pname = activePoses[i][0];
-        const rawA = activePoses[i][1];
-        if (rawA > maxPoseA) maxPoseA = rawA;
-        if (replaceTorsoSet.has(pname) && rawA > replacePoseA) replacePoseA = rawA;
-        if ((pname === 'pose_right_tap' || pname === 'pose_both_tap' || pname === 'pose_knead_kb' || pname === 'pose_cute_fists') && rawA > hideIdleLA) {
-          hideIdleLA = rawA;
+        hasAnyPose = true;
+        if (replaceTorsoSet.has(pname)) hasReplaceTorso = true;
+        if (pname === 'pose_right_tap' || pname === 'pose_both_tap' || pname === 'pose_knead_kb' || pname === 'pose_cute_fists') {
+          hideIdleL = true;
         }
-        if ((pname === 'pose_left_tap' || pname === 'pose_both_tap' || pname === 'pose_knead_kb' || pname === 'pose_cute_fists') && rawA > hideIdleRA) {
-          hideIdleRA = rawA;
+        if (pname === 'pose_left_tap' || pname === 'pose_both_tap' || pname === 'pose_knead_kb' || pname === 'pose_cute_fists') {
+          hideIdleR = true;
         }
-        activePoses[i][1] = Math.min(1.0, rawA * 1.18);
+        activePoses[i][1] = 1.0;
       }
-      const torsoDriverA = hybridOverlay ? replacePoseA : maxPoseA;
-      const torsoAlpha = torsoDriverA < 0.35 ? 1.0 : Math.max(0.0, (0.85 - torsoDriverA) / 0.50);
-      const isChibiRig = Boolean(ctx.manifest.skin === 'small-chibi' || (typeof ctx.manifest.rigRevision === 'string' && ctx.manifest.rigRevision.includes('chibi')));
-      const dualReachForMask = (!compactPerch && hasHybridV6 && !isChibiRig)
-        ? ctx.clamp(Math.max(Number(armsSpec.left?.reachMix) || 0, Number(armsSpec.right?.reachMix) || 0, Number(p.reachMix) || 0, Number(p.mouseGrabMix) || 0), 0, 1)
-        : 0;
-      const cuteForMask = ctx.clamp(Number(p.cuteFistsMix) || 0, 0, 1);
-      const useArmCurlMask = dualReachForMask > 0.01 && cuteForMask <= 0.01;
-      // Preserve adult idle_hand_L/R outer hair curls + white shoulder ruffles (covers chair_back navy slabs) while crossfading lower sleeves.
-      const idleCurlMaskL = useArmCurlMask ? ctx.clamp(hideIdleLA * 1.18, 0, 1) : 0;
-      const idleCurlMaskR = useArmCurlMask ? ctx.clamp(hideIdleRA * 1.18, 0, 1) : 0;
-      const mgFade = ctx.clamp(Number(p.mouseGrabMix) || 0, 0, 1);
-      const idleHandLAlpha = useArmCurlMask ? 1.0 : (1.0 - ctx.smoothStep(ctx.clamp((hideIdleLA - 0.12) / 0.60, 0, 1)));
-      // Fade idle_hand_R cleanly away when pose_left_tap grabs the mouse (zero double-forearm/elbow!)
-      const idleHandRAlpha = (useArmCurlMask ? 1.0 : (1.0 - ctx.smoothStep(ctx.clamp((hideIdleRA - 0.12) / 0.60, 0, 1)))) * (1.0 - mgFade);
-      // Fade torso_body baked outer sleeves whenever moving/pose sleeves replace them (eliminates double-elbow ghosting!)
-      const activeDxL = Math.abs(Number(p.activeKeyDxL) || 0);
-      const activeDxR = Math.abs(Number(p.activeKeyDxR) || 0);
-      const torsoFadeL = hasHybridV6 && !compactPerch
-        ? ctx.clamp(Math.max(hideIdleLA, Number(p.leftTapPulse) || 0, activeDxL > 8 ? (activeDxL - 8) / 20 : 0), 0, 1)
-        : 0;
-      const torsoFadeR = hasHybridV6 && !compactPerch
-        ? ctx.clamp(Math.max(hideIdleRA, Number(p.mouseGrabMix) || 0, Number(p.rightTapPulse) || 0, activeDxR > 8 ? (activeDxR - 8) / 20 : 0), 0, 1)
-        : 0;
+      const torsoReplaced = hybridOverlay ? hasReplaceTorso : hasAnyPose;
+      const torsoAlpha = torsoReplaced ? 0.0 : 1.0;
+      const dualReachBinaryForMask = (!compactPerch && hasHybridV6) && (
+        Math.max(Number(armsSpec.left?.reachMix) || 0, Number(armsSpec.right?.reachMix) || 0, Number(p.reachMix) || 0) >= 0.50 ||
+        (hasPaintedMousePose && (p.mouseGrabActive != null ? Boolean(p.mouseGrabActive) : (Number(p.mouseGrabMix) || 0) >= 0.50))
+      );
+      const cuteBinaryForMask = p.cuteFistsActive != null ? Boolean(p.cuteFistsActive) : (Number(p.cuteFistsMix) || 0) >= 0.50;
+      const useArmCurlMask = dualReachBinaryForMask && !cuteBinaryForMask;
+      // Preserve adult idle_hand_L/R outer hair curls + white shoulder ruffles (covers chair_back navy slabs) with binary cut on sleeves.
+      const idleCurlMaskL = useArmCurlMask && hideIdleL ? 1.0 : 0.0;
+      const idleCurlMaskR = useArmCurlMask && hideIdleR ? 1.0 : 0.0;
+      const mgBinary = p.mouseGrabActive != null ? Boolean(p.mouseGrabActive) : (Number(p.mouseGrabMix) || 0) >= 0.50;
+      const mgSwap = hasPaintedMousePose && mgBinary;
+      const idleHandLAlpha = useArmCurlMask ? 1.0 : (hideIdleL ? 0.0 : 1.0);
+      const idleHandRAlpha = mgSwap ? 0.0 : (useArmCurlMask ? 1.0 : (hideIdleR ? 0.0 : 1.0));
+      const torsoFadeL = (hasHybridV6 && !compactPerch && hideIdleL) ? 1.0 : 0.0;
+      const torsoFadeR = (hasHybridV6 && !compactPerch && (hideIdleR || mgSwap || (mgBinary && ctx.manifest?.outfit !== 'starry-jk'))) ? 1.0 : 0.0;
 
       // Compute viseme weights
       const activeViseme = ctx.MOUTH_VISEMES.includes(p.mouthViseme)

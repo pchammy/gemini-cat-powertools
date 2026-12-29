@@ -3,91 +3,28 @@
 from __future__ import annotations
 
 import math
-import time
-from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import (
     QColor,
-    QConicalGradient,
     QFont,
-    QIcon,
     QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
-    QPolygonF,
     QRadialGradient,
     QTransform,
 )
-from PyQt6.QtWidgets import (
-    QCheckBox,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMessageBox,
-    QPushButton,
-    QSpinBox,
-    QVBoxLayout,
-    QWidget,
-)
 
 from pet_core import (
-    CENTER_HIGHLIGHT_CODES,
     DESK_KEY_BY_CODE,
-    EXTENDED_KEYS,
-    I18N_BUNDLE,
-    KEY_ROWS,
-    SHARED_RULES,
-    compute_event_total_tokens,
-    compute_mouse_arm_transform,
-    format_combo_label,
-    format_compact_tokens,
-    format_duration_ms,
-    format_usd,
     is_hybrid_v6_manifest,
-    pick_cost_mood,
-    resolve_language,
 )
 
-DEFAULT_DESK_KB_QUAD: tuple[tuple[float, float], ...] = (
-    (292.0, 796.0),
-    (732.0, 796.0),
-    (758.0, 894.0),
-    (266.0, 894.0),
-)
-_DESK_KEY_BY_LABEL: dict[str, dict[str, Any]] = {}
-for _k in EXTENDED_KEYS:
-    _DESK_KEY_BY_LABEL.setdefault(_k["label"], _k)
-
-STAR_PALETTES = (
-    (QColor(122, 222, 250), QColor(191, 181, 252), QColor(245, 173, 224), QColor(252, 232, 166)),
-    (QColor(250, 166, 219), QColor(209, 173, 252), QColor(133, 217, 252), QColor(252, 219, 184)),
-    (QColor(252, 232, 158), QColor(250, 181, 224), QColor(173, 186, 252), QColor(125, 224, 252)),
-)
-
-# Light-starry palette tokens shared across HUD & speech cards
-LS_INK = QColor(15, 23, 42)
-LS_TITLE = QColor(30, 41, 59)
-LS_MUTED = QColor(51, 65, 85)
-LS_INDIGO = QColor(79, 70, 229)
-LS_PINK = QColor(219, 39, 119)
-LS_GOLD_INK = QColor(180, 83, 9)
-LS_LAVENDER_BORDER = QColor(255, 255, 255, 192)
-LS_HAPPY_BORDER = QColor(255, 255, 255, 206)
-LS_COZY_BORDER = QColor(255, 255, 255, 206)
-
-_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-_FINGER_MAX_LEN = (34.0, 40.0, 42.0, 40.0, 35.0)
-_FINGER_BASE_R = (5.1, 4.5, 4.6, 4.3, 3.9)
-_FINGER_TIP_R = (4.1, 3.7, 3.8, 3.5, 3.2)
-_SKIN_INK = QColor("#6d4d6d")
-
-from pet_overlays_stage import (_StageProj, _bilerp_quad, _catch_star_stage_pos, _draw_comfort_milk_tea, _draw_lace_cuff_collar, _draw_starry_card, _lerp_pt, _make_starry_gradient, _pt_tuple, _resolve_hand_style, draw_crystal_star)
+from pet_overlays_stage import (_DESK_KEY_BY_LABEL, LS_INK, _FINGER_MAX_LEN, _FINGER_BASE_R, _FINGER_TIP_R, _StageProj, _bilerp_quad, _catch_star_stage_pos, _draw_comfort_milk_tea, _draw_fx_sprite, _draw_lace_cuff_collar, _draw_starry_card, _lerp_pt, _make_starry_gradient, _pt_tuple, _resolve_hand_style, draw_crystal_star)
 
 
 def _fallback_arm_joints(proj: _StageProj, manifest: dict[str, Any], side: str) -> dict[str, Any]:
@@ -255,41 +192,62 @@ def _paint_articulated_hand(
             painter.restore()
             return
         wr = joint["wrist"]
+        sh_base = joint.get("shoulder") or (386.0 if side_sign < 0 else 606.0, 454.0)
         ang = float(joint.get("forearm_angle", math.pi * 0.5))
         fx, fy = math.cos(ang), math.sin(ang)
         wx0, wy0 = float(wr[0]) - fx * 3.5, float(wr[1]) - fy * 3.5
         f_cx = sum(float(f["x"]) for f in fingers) / 5.0
         f_cy = sum(float(f["y"]) for f in fingers) / 5.0
-        idle_px, idle_py = wx0 + fx * 15.0 * fs, wy0 + fy * 15.0 * fs
-        desk_px = wx0 + (f_cx - wx0) * 0.56
-        desk_py = max(wy0 + 10.0, min(f_cy - 10.0, wy0 + 16.0))
+        kb_ys = [float(p[1]) for p in proj.desk_kb_quad] or [780.0, 864.0]
+        kb_min_y, kb_max_y = min(kb_ys), max(kb_ys)
+        avg_depth_v = max(0.0, min(1.0, (f_cy - kb_min_y) / max(1.0, kb_max_y - kb_min_y)))
+        is_flipped_kb = any(str(k.get("code")) == "KeyA" and str(k.get("side")) == "right" for k in (getattr(proj, "desk_keys", ()) or ()))
+        persp_scale = 0.93 + (1.05 - 0.93) * avg_depth_v
+        hand_s = fs * persp_scale
+        k_layout = (
+            (side_sign * -18.5 * hand_s, 2.0 * hand_s),
+            (side_sign * -11.5 * hand_s, 7.2 * hand_s),
+            (side_sign * -3.2 * hand_s, 8.8 * hand_s),
+            (side_sign * 5.2 * hand_s, 8.0 * hand_s),
+            (side_sign * 13.5 * hand_s, 5.4 * hand_s),
+        )
+        avg_kx = sum(pt[0] for pt in k_layout) / 5.0
+        palm_lead_y = (25.0 + 7.0 * avg_depth_v if is_flipped_kb else 22.0 + 8.0 * (1.0 - avg_depth_v)) * hand_s
+        idle_px, idle_py = wx0 + fx * 15.0 * hand_s, wy0 + fy * 15.0 * hand_s
+        desk_px = f_cx - avg_kx
+        desk_py = f_cy - palm_lead_y
         palm_x = idle_px + (desk_px - idle_px) * posture_mix
         palm_y = idle_py + (desk_py - idle_py) * posture_mix
-        tilt_rad = (ang - math.pi * 0.5) * (1.0 - posture_mix) + max(-0.20, min(0.20, (f_cx - wx0) * 0.008)) * posture_mix
+        sh_eff_x = float(sh_base[0]) + max(-26.0, min(26.0, (desk_px - float(sh_base[0])) * 0.14))
+        desk_tilt_rad = max(-0.34, min(0.34, -(desk_px - sh_eff_x) * 0.0020))
+        tilt_rad = (ang - math.pi * 0.5) * (1.0 - posture_mix) + desk_tilt_rad * posture_mix
         cr, sr = math.cos(tilt_rad), math.sin(tilt_rad)
+        wrist_dist = (18.0 - avg_depth_v * 2.5) * hand_s
+        wx_desk = desk_px + sr * wrist_dist
+        wy_desk = desk_py - cr * wrist_dist
+        wx_eff = wx0 + (wx_desk - wx0) * posture_mix
+        wy_eff = wy0 + (wy_desk - wy0) * posture_mix
 
         def rot_pt(lx: float, ly: float) -> tuple[float, float]:
             return (palm_x + lx * cr - ly * sr, palm_y + lx * sr + ly * cr)
 
         if posture_mix > 0.15:
             painter.save()
-            painter.translate(proj.pt(palm_x, palm_y + 14.0 * fs + kb_drop))
+            painter.translate(proj.pt(palm_x, palm_y + 14.0 * hand_s + kb_drop))
             painter.rotate(math.degrees(tilt_rad))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(79, 70, 229, round(20 * posture_mix)))
-            painter.drawEllipse(QPointF(0.0, 0.0), 24.0 * sc * fs, 10.0 * sc * fs)
+            painter.drawEllipse(QPointF(0.0, 0.0), 24.0 * sc * hand_s, 10.0 * sc * hand_s)
             painter.restore()
 
-        wpx, wpy = -fy, fx
-        if wpx * cr + wpy * sr < 0.0:
-            wpx, wpy = -wpx, -wpy
-        w_l = (wx0 - wpx * 16.0 * fs, wy0 - wpy * 16.0 * fs)
-        w_r = (wx0 + wpx * 16.0 * fs, wy0 + wpy * 16.0 * fs)
-        p_rl = rot_pt(-22.5 * fs, 2.0 * fs)
-        p_rr = rot_pt(22.5 * fs, 2.0 * fs)
-        p_bl = rot_pt(-20.0 * fs, 11.0 * fs)
-        p_br = rot_pt(20.0 * fs, 11.0 * fs)
-        p_mb = rot_pt(0.0, 14.0 * fs)
+        # Wrist width aligned with palm local axis (zero bowtie twist)
+        w_l = (wx_eff - cr * 16.0 * hand_s, wy_eff - sr * 16.0 * hand_s)
+        w_r = (wx_eff + cr * 16.0 * hand_s, wy_eff + sr * 16.0 * hand_s)
+        p_rl = rot_pt(-22.5 * hand_s, 2.0 * hand_s)
+        p_rr = rot_pt(22.5 * hand_s, 2.0 * hand_s)
+        p_bl = rot_pt(-20.0 * hand_s, 11.0 * hand_s)
+        p_br = rot_pt(20.0 * hand_s, 11.0 * hand_s)
+        p_mb = rot_pt(0.0, 14.0 * hand_s)
 
         p_path = QPainterPath(proj.pt(*w_l))
         p_path.quadTo(proj.pt(*p_rl), proj.pt(*p_bl))
@@ -297,71 +255,72 @@ def _paint_articulated_hand(
         p_path.quadTo(proj.pt(*p_rr), proj.pt(*w_r))
         p_path.closeSubpath()
 
-        p_grad = QLinearGradient(proj.pt(wx0, wy0), proj.pt(*p_mb))
+        p_grad = QLinearGradient(proj.pt(wx_eff, wy_eff), proj.pt(*p_mb))
         p_grad.setColorAt(0.0, QColor(stops[0]))
         p_grad.setColorAt(0.58, QColor(stops[1]))
         p_grad.setColorAt(1.0, QColor(stops[2]))
 
         def blush_desk() -> None:
             painter.save()
-            painter.translate(proj.pt(palm_x, palm_y + 6.0 * fs))
+            painter.translate(proj.pt(palm_x, palm_y + 6.0 * hand_s))
             painter.rotate(math.degrees(tilt_rad))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(blush_rgb[0], blush_rgb[1], blush_rgb[2], 36))
-            painter.drawEllipse(QPointF(0.0, 0.0), 11.0 * sc * fs, 5.0 * sc * fs)
+            painter.drawEllipse(QPointF(0.0, 0.0), 11.0 * sc * hand_s, 5.0 * sc * hand_s)
             painter.restore()
 
-        k_layout = (
-            (side_sign * -18.5 * fs, 2.0 * fs),
-            (side_sign * -11.5 * fs, 7.2 * fs),
-            (side_sign * -3.2 * fs, 8.8 * fs),
-            (side_sign * 5.2 * fs, 8.0 * fs),
-            (side_sign * 13.5 * fs, 5.4 * fs),
-        )
         rest_off = (
-            (side_sign * -5.5 * fs, 13.5 * fs),
-            (side_sign * -1.8 * fs, 19.0 * fs),
-            (side_sign * 0.8 * fs, 20.5 * fs),
-            (side_sign * 2.8 * fs, 19.0 * fs),
-            (side_sign * 4.5 * fs, 15.5 * fs),
+            (side_sign * -5.5 * hand_s, 13.5 * hand_s),
+            (side_sign * -1.8 * hand_s, 19.0 * hand_s),
+            (side_sign * 0.8 * hand_s, 20.5 * hand_s),
+            (side_sign * 2.8 * hand_s, 19.0 * hand_s),
+            (side_sign * 4.5 * hand_s, 15.5 * hand_s),
         )
         fingers_raw: list[dict[str, Any]] = []
         for fi in range(5):
             f = fingers[fi]
             press = float(f.get("press", 0.0))
             lift = float(f.get("lift", 0.0))
+            imp = float(f.get("impulse", 0.0))
+            is_act = bool(f.get("active", False))
+            f_depth_v = max(0.0, min(1.0, (float(f["y"]) - kb_min_y) / max(1.0, kb_max_y - kb_min_y)))
             kx, ky = rot_pt(*k_layout[fi])
             rx, ry = rot_pt(k_layout[fi][0] + rest_off[fi][0], k_layout[fi][1] + rest_off[fi][1])
-            hover_lift = (1.0 - press) * 7.5 + lift * 3.0
-            dx, dy = float(f["x"]), float(f["y"]) + kb_drop - hover_lift
+            hover_lift = (1.0 - press) * (8.5 + (6.2 - 8.5) * f_depth_v) + lift * 3.0
+            dx, dy = float(f["x"]), float(f["y"]) + kb_drop - hover_lift + imp * 1.8
             tx = rx + (dx - rx) * posture_mix
             ty = ry + (dy - ry) * posture_mix
-            vdx, vdy = tx - kx, ty - ky
-            v_len = math.hypot(vdx, vdy) or 1.0
-            max_l = _FINGER_MAX_LEN[fi] * fs
-            if v_len > max_l:
-                tx = kx + (vdx / v_len) * max_l
-                ty = ky + (vdy / v_len) * max_l
-            arch_up = (1.0 - 0.58 * press) * (4.0 if fi == 0 else 6.8) * fs
-            mx, my = kx + (tx - kx) * 0.52, ky + (ty - ky) * 0.52 - arch_up
+            # Shared IK contract (#13): NEVER truncate active/pressing fingertips; soft cap idle only
+            if not (is_act or press > 0.20):
+                vdx, vdy = tx - kx, ty - ky
+                v_len = math.hypot(vdx, vdy) or 1.0
+                soft_max = max(_FINGER_MAX_LEN[fi] * 1.85, 68.0) * hand_s
+                if v_len > soft_max:
+                    tx = kx + (vdx / v_len) * soft_max
+                    ty = ky + (vdy / v_len) * soft_max
+            hover_arch = (5.2 if fi == 0 else 8.4) * (1.18 + (0.82 - 1.18) * f_depth_v)
+            press_arch = (2.4 if fi == 0 else 4.2) * (1.12 + (0.72 - 1.12) * f_depth_v)
+            arch_up = (hover_arch + (press_arch - hover_arch) * press) * hand_s
+            thumb_bow_x = (-side_sign * (1.0 - press * 0.45) * 2.2 * hand_s) if fi == 0 else 0.0
+            mx, my = kx + (tx - kx) * 0.52 + thumb_bow_x, ky + (ty - ky) * 0.52 - arch_up
             fingers_raw.append({"fi": fi, "press": press, "kx": kx, "ky": ky, "mx": mx, "my": my, "tx": tx, "ty": ty, "blush": max(press, tap_pulse * 0.45)})
 
             if posture_mix > 0.12:
-                surf_y = float(f["y"]) + kb_drop
+                surf_x, surf_y = float(f["x"]), float(f["y"]) + kb_drop
                 sh_a = round((0.08 + press * 0.22) * posture_mix * 255)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(49, 46, 129, sh_a))
-                painter.drawEllipse(proj.pt(tx, surf_y + 1.5), (7.8 + (5.4 - 7.8) * press) * sc, (3.4 + (2.4 - 3.4) * press) * sc)
+                painter.drawEllipse(proj.pt(surf_x, surf_y + 1.5), (7.8 + (5.4 - 7.8) * press) * sc, (3.4 + (2.4 - 3.4) * press) * sc)
                 if press > 0.45:
                     col = QColor(56, 189, 248, round(press * 184)) if side_sign < 0 else QColor(244, 114, 182, round(press * 184))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     painter.setPen(QPen(col, max(0.8, 1.2 * sc)))
-                    painter.drawEllipse(proj.pt(tx, surf_y), 7.5 * sc, 3.6 * sc)
+                    painter.drawEllipse(proj.pt(surf_x, surf_y), 7.5 * sc, 3.6 * sc)
 
         fingers_raw.sort(key=lambda item: (item["press"], -item["fi"]))
         _render_unified_hand(painter, proj, p_path, p_grad, fingers_raw, blush_fn=blush_desk)
         if is_v6:
-            _draw_lace_cuff_collar(painter, proj, wx0, wy0, fx, fy, hs, half_span=15.0)
+            _draw_lace_cuff_collar(painter, proj, wx_eff, wy_eff, -sr, cr, hs, half_span=15.0)
     elif mode == "grasp" and wrist_pt is not None:
         wx, wy = wrist_pt
         ux, uy = math.cos(aim_ang), math.sin(aim_ang)
@@ -490,52 +449,6 @@ def _paint_articulated_hand(
     painter.restore()
 
 
-def _paint_cel_anime_arm(
-    painter: QPainter,
-    proj: _StageProj,
-    skin: str,
-    sh: tuple[float, float],
-    el: tuple[float, float],
-    wr: tuple[float, float],
-    alpha: float = 1.0,
-) -> None:
-    if alpha <= 0.02 or is_hybrid_v6_manifest(proj.sim.manifest):
-        return
-    sc = proj.sc
-    ink_w = max(1.1, 1.9 * sc)
-    ink_col = QColor("#352754")
-    is_aca = skin == "starry-academy"
-    painter.save()
-    painter.setOpacity(painter.opacity() * max(0.0, min(1.0, alpha)))
-
-    up_start = (sh[0] + (el[0] - sh[0]) * 0.14, sh[1] + (el[1] - sh[1]) * 0.14)
-    up_a, up_b = ("#eef2ff", "#dce3ff") if is_aca else ("#1e2246", "#31376e")
-    _paint_sleeve_segment(painter, proj.to_px_x(up_start[0]), proj.to_px_y(up_start[1]), proj.to_px_x(el[0]), proj.to_px_y(el[1]), 10.5 * sc, 18.5 * sc, up_a, up_b, ink_col, ink_w)
-
-    fdx, fdy = wr[0] - el[0], wr[1] - el[1]
-    f_len = max(1.0, math.hypot(fdx, fdy))
-    cuff_st = (el[0] + fdx * 0.62, el[1] + fdy * 0.62)
-    fa_a, fa_b = ("#ffffff", "#e2e8ff") if is_aca else ("#31376e", "#242956")
-    _paint_sleeve_segment(painter, proj.to_px_x(el[0]), proj.to_px_y(el[1]), proj.to_px_x(cuff_st[0]), proj.to_px_y(cuff_st[1]), 18.5 * sc, 22.0 * sc, fa_a, fa_b, ink_col, ink_w)
-
-    cux, cuy = fdx / f_len, fdy / f_len
-    cnx, cny = -cuy, cux
-    painter.setBrush(QColor("#ffffff"))
-    painter.setPen(QPen(QColor("#56416c"), max(0.75, 1.15 * sc)))
-    for li in range(-2, 3):
-        painter.drawEllipse(proj.pt(wr[0] + cnx * li * 7.8 + cux * 2.5, wr[1] + cny * li * 7.8 + cuy * 2.5), 4.6 * sc, 4.6 * sc)
-
-    _paint_sleeve_segment(painter, proj.to_px_x(cuff_st[0]), proj.to_px_y(cuff_st[1]), proj.to_px_x(wr[0]), proj.to_px_y(wr[1]), 22.2 * sc, 25.0 * sc, "#232952", "#1e2246", ink_col, ink_w)
-    for frac in (0.24, 0.45):
-        bx = cuff_st[0] + (wr[0] - cuff_st[0]) * frac
-        by = cuff_st[1] + (wr[1] - cuff_st[1]) * frac
-        painter.setPen(QPen(QColor("#fbbf24"), max(1.1, 2.3 * sc)))
-        painter.drawLine(proj.pt(bx - cnx * 20.0, by - cny * 20.0), proj.pt(bx + cnx * 20.0, by + cny * 20.0))
-    aim_ang = math.atan2(cuy, cux)
-    draw_crystal_star(painter, proj.to_px_x(cuff_st[0] + fdx * 0.70), proj.to_px_y(cuff_st[1] + fdy * 0.70), 5.8 * sc, aim_ang, 2, 0.92)
-    painter.restore()
-
-
 def _paint_idle_gesture_arms(
     painter: QPainter, proj: _StageProj, manifest: dict[str, Any], arm_joints: dict[str, Any], compact_perch: bool
 ) -> None:
@@ -606,14 +519,30 @@ def _paint_idle_gesture_arms(
                         (6.5 + bp * 4.2) * proj.sc,
                     )
                 painter.restore()
-        elif ia == "peek_master" and gr > 0.005:
+        elif ia == "peek_master" and gr > 0.005 and p >= 0.45:
+            hp = math.sin(min(1.0, (p - 0.45) / 0.42) * math.pi)
             hx = proj.to_px_x(proj.sim.anchor_head[0] + 108.0)
-            hy = proj.to_px_y(proj.sim.anchor_head[1] - 12.0 - math.sin(p * math.pi) * 14.0)
+            hy = proj.to_px_y(proj.sim.anchor_head[1] - 12.0 - hp * 14.0)
             painter.save()
             painter.setFont(QFont("Microsoft YaHei UI", max(9, round(18.0 * proj.sc)), QFont.Weight.Bold))
-            painter.setPen(QColor(244, 114, 182, round(242 * ease_r)))
+            painter.setPen(QColor(244, 114, 182, round(242 * hp)))
             painter.drawText(QRectF(hx - 14.0 * proj.sc, hy - 14.0 * proj.sc, 28.0 * proj.sc, 28.0 * proj.sc), Qt.AlignmentFlag.AlignCenter, "♡")
             painter.restore()
+        elif ia == "play_tail" and gr > 0.005:
+            tail_cx = float(getattr(proj.sim, "anchor_tail", (825.0, 600.0))[0])
+            tail_cy = float(getattr(proj.sim, "anchor_tail", (825.0, 600.0))[1])
+            if p < 0.48:
+                hp = math.sin((p / 0.48) * math.pi)
+                hx, hy = proj.to_px_x(tail_cx + 12.0), proj.to_px_y(tail_cy - 54.0 - hp * 16.0)
+                painter.save()
+                painter.setFont(QFont("Microsoft YaHei UI", max(10, round(16.0 * proj.sc)), QFont.Weight.Bold))
+                painter.setPen(QColor(244, 114, 182, round(235 * hp)))
+                painter.drawText(QRectF(hx - 14.0 * proj.sc, hy - 14.0 * proj.sc, 28.0 * proj.sc, 28.0 * proj.sc), Qt.AlignmentFlag.AlignCenter, "♡")
+                painter.restore()
+            else:
+                wp = (p - 0.48) / 0.52
+                w_env = math.sin(wp * math.pi)
+                draw_crystal_star(painter, proj.to_px_x(tail_cx + 38.0 + math.sin(t * 11.0) * 12.0), proj.to_px_y(tail_cy - 68.0), 11.5 * proj.sc * w_env, t * 5.0, 1, 0.96 * w_env)
         elif ia == "count_stars" and gr > 0.005:
             for bx, by, th, pal in ((nx + 134.0, ny - 214.0, 0.10, 0), (nx + 192.0, ny - 250.0, 0.35, 1), (nx + 246.0, ny - 222.0, 0.58, 2)):
                 if p >= th:
@@ -628,12 +557,10 @@ def _paint_idle_gesture_arms(
                         0.98 * pop,
                     )
         return
-    skin = str(proj.frame.get("skin") or manifest.get("skin") or "starry-modest")
-    is_aca = skin == "starry-academy"
     jl = arm_joints.get("L") or {}
     jr = arm_joints.get("R") or {}
-    bsh_l = tuple(jl.get("shoulder") or ([412.0, 514.0] if is_aca else [398.0, 530.0]))
-    bsh_r = tuple(jr.get("shoulder") or ([612.0, 514.0] if is_aca else [626.0, 530.0]))
+    bsh_l = tuple(jl.get("shoulder") or (398.0, 530.0))
+    bsh_r = tuple(jr.get("shoulder") or (626.0, 530.0))
     bel_l = tuple(jl.get("elbow") or (328.0, 646.0))
     bel_r = tuple(jr.get("elbow") or (696.0, 646.0))
     bwr_l = tuple(jl.get("wrist") or (356.0, 764.0))
@@ -646,7 +573,6 @@ def _paint_idle_gesture_arms(
     if ia == "chin_rest" and gr > 0.005:
         el = _lerp_pt(bel_r, (658.0, 762.0), ease_r)
         wr = _lerp_pt(bwr_r, (568.0, 434.0), ease_r)
-        _paint_cel_anime_arm(painter, proj, skin, sh_r, el, wr, 1.0)
         _paint_articulated_hand(painter, proj, mode="chin_cup", side_sign=-1, wrist_pt=wr, aim_ang=math.atan2(396.0 - wr[1], 544.0 - wr[0]), alpha=1.0)
         draw_crystal_star(painter, proj.to_px_x(612.0 + math.sin(t * 2.8) * 6.0), proj.to_px_y(328.0 + math.cos(t * 2.2) * 5.0), 9.5 * proj.sc * (0.7 + 0.3 * ease_r), t * 2.1, 2, 0.92 * ease_r)
     elif ia == "sip_milk_tea" and gr > 0.005 and not compact_perch:
@@ -654,7 +580,6 @@ def _paint_idle_gesture_arms(
         el = _lerp_pt(bel_r, (684.0, 650.0), ease_r)
         wr = _lerp_pt(bwr_r, (576.0, 494.0 + bob_y), ease_r)
         cup_x, cup_y = 542.0, 462.0 + bob_y
-        _paint_cel_anime_arm(painter, proj, skin, sh_r, el, wr, 1.0)
         if ease_r <= 0.35:
             _paint_articulated_hand(painter, proj, mode="grasp", side_sign=-1, wrist_pt=wr, aim_ang=math.atan2(cup_y - wr[1], cup_x - wr[0]), grab_curl=0.55, alpha=1.0)
         else:
@@ -691,15 +616,12 @@ def _paint_idle_gesture_arms(
             el_r = _lerp_pt(bel_r, (732.0 + lift_x, 378.0), m)
             wr_r = _lerp_pt(bwr_r, (786.0 + lift_x, 218.0), m)
             curl = 0.24 + 0.16 * (0.5 + 0.5 * math.sin(t * 3.5))
-            _paint_cel_anime_arm(painter, proj, skin, sh_l, el_l, wr_l, 1.0)
             _paint_articulated_hand(painter, proj, mode="grasp", side_sign=-1, wrist_pt=wr_l, aim_ang=-2.08, grab_curl=curl, alpha=1.0)
-            _paint_cel_anime_arm(painter, proj, skin, sh_r, el_r, wr_r, 1.0)
             _paint_articulated_hand(painter, proj, mode="grasp", side_sign=1, wrist_pt=wr_r, aim_ang=-1.06, grab_curl=curl, alpha=1.0)
     elif ia == "groom_paw" and gr > 0.005:
         rub_y, rub_x = math.sin(t * 7.8) * 9.0, math.cos(t * 7.8) * 5.0
         el = _lerp_pt(bel_r, (674.0, 628.0), ease_r)
         wr = _lerp_pt(bwr_r, (566.0 + rub_x, 444.0 + rub_y), ease_r)
-        _paint_cel_anime_arm(painter, proj, skin, sh_r, el, wr, 1.0)
         _paint_articulated_hand(painter, proj, mode="paw_curl", side_sign=-1, wrist_pt=wr, aim_ang=math.atan2(395.0 - wr[1], 534.0 - wr[0]), alpha=1.0)
     elif ia == "warm_paws":
         m = max(ease_l, ease_r)
@@ -709,8 +631,6 @@ def _paint_idle_gesture_arms(
             wr_l = _lerp_pt(bwr_l, (476.0, 444.0 + wig), m)
             el_r = _lerp_pt(bel_r, (656.0, 668.0), m)
             wr_r = _lerp_pt(bwr_r, (548.0, 444.0 - wig), m)
-            _paint_cel_anime_arm(painter, proj, skin, sh_l, el_l, wr_l, 1.0)
-            _paint_cel_anime_arm(painter, proj, skin, sh_r, el_r, wr_r, 1.0)
             _paint_articulated_hand(painter, proj, mode="palm_warm", side_sign=1, wrist_pt=wr_l, aim_ang=math.atan2(392.0 - wr_l[1], 494.0 - wr_l[0]), alpha=1.0)
             _paint_articulated_hand(painter, proj, mode="palm_warm", side_sign=-1, wrist_pt=wr_r, aim_ang=math.atan2(392.0 - wr_r[1], 530.0 - wr_r[0]), alpha=1.0)
             painter.save()
@@ -728,8 +648,6 @@ def _paint_idle_gesture_arms(
             wr_l = _lerp_pt(bwr_l, (438.0, 742.0), m)
             el_r = _lerp_pt(bel_r, (718.0, 718.0), m)
             wr_r = _lerp_pt(bwr_r, (586.0, 742.0), m)
-            _paint_cel_anime_arm(painter, proj, skin, sh_l, el_l, wr_l, 1.0)
-            _paint_cel_anime_arm(painter, proj, skin, sh_r, el_r, wr_r, 1.0)
             _paint_articulated_hand(painter, proj, mode="desk_fold", side_sign=1, wrist_pt=wr_l, aim_ang=0.14, alpha=1.0)
             _paint_articulated_hand(painter, proj, mode="desk_fold", side_sign=-1, wrist_pt=wr_r, aim_ang=math.pi - 0.14, alpha=1.0)
     elif ia == "play_tail" and gr > 0.005:
@@ -737,7 +655,6 @@ def _paint_idle_gesture_arms(
         el = _lerp_pt(bel_r, (704.0, 658.0), ease_r)
         wr = _lerp_pt(bwr_r, (776.0 + sw, 608.0 + sw_y), ease_r)
         curl = 0.42 + 0.42 * (0.5 + 0.5 * math.sin(t * 8.0))
-        _paint_cel_anime_arm(painter, proj, skin, sh_r, el, wr, 1.0)
         _paint_articulated_hand(painter, proj, mode="grasp", side_sign=1, wrist_pt=wr, aim_ang=math.atan2(592.0 - wr[1], 842.0 - wr[0]), grab_curl=curl, alpha=1.0)
     elif ia == "catch_star" and gl > 0.005:
         sx0, sy0 = _catch_star_stage_pos(p)
@@ -756,12 +673,10 @@ def _paint_idle_gesture_arms(
         wr = _lerp_pt(bwr_l, wr_g, ease_l)
         sm = lambda x: max(0.0, min(1.0, x)) ** 2 * (3.0 - 2.0 * max(0.0, min(1.0, x)))
         catch_open = sm((p - 0.36) / 0.24) * (1.0 - sm((p - 0.72) / 0.24) * 0.55)
-        _paint_cel_anime_arm(painter, proj, skin, sh_l, el, wr, 1.0)
         _paint_articulated_hand(painter, proj, mode="grasp", side_sign=-1, wrist_pt=wr, aim_ang=math.atan2(sy0 - wr[1], sx0 - wr[0]), grab_curl=catch_open * 0.92, alpha=1.0)
     elif ia == "peek_master" and gr > 0.005:
         el = _lerp_pt(bel_r, (684.0, 656.0), ease_r)
         wr = _lerp_pt(bwr_r, (616.0, 486.0 + math.sin(t * 6.0) * 5.0), ease_r)
-        _paint_cel_anime_arm(painter, proj, skin, sh_r, el, wr, 1.0)
         _paint_articulated_hand(painter, proj, mode="paw_curl", side_sign=1, wrist_pt=wr, aim_ang=-math.pi * 0.44, alpha=1.0)
         hx, hy = proj.to_px_x(proj.sim.anchor_head[0] + 108.0), proj.to_px_y(proj.sim.anchor_head[1] - 12.0 - math.sin(p * math.pi) * 14.0)
         painter.save()
@@ -773,7 +688,6 @@ def _paint_idle_gesture_arms(
         tgt_x = 646.0 + (758.0 - 646.0) * p
         el = _lerp_pt(bel_r, (684.0, 620.0), ease_r)
         wr = _lerp_pt(bwr_r, (632.0, 452.0), ease_r)
-        _paint_cel_anime_arm(painter, proj, skin, sh_r, el, wr, 1.0)
         _paint_articulated_hand(painter, proj, mode="point_up", side_sign=-1, wrist_pt=wr, aim_ang=math.atan2(176.0 - wr[1], tgt_x - wr[0]), alpha=1.0)
         for bx, by, th, pal in ((646.0, 194.0, 0.10, 0), (704.0, 158.0, 0.35, 1), (758.0, 186.0, 0.58, 2)):
             if p >= th:
@@ -789,12 +703,10 @@ def _paint_cute_fists(
         return
     t = float(proj.frame["t"])
     m = cf * cf * (3.0 - 2.0 * cf)
-    skin = str(proj.frame.get("skin") or manifest.get("skin") or "starry-modest")
-    is_aca = skin == "starry-academy"
     jl = arm_joints.get("L") or {}
     jr = arm_joints.get("R") or {}
-    bsh_l = tuple(jl.get("shoulder") or ([412.0, 514.0] if is_aca else [398.0, 530.0]))
-    bsh_r = tuple(jr.get("shoulder") or ([612.0, 514.0] if is_aca else [626.0, 530.0]))
+    bsh_l = tuple(jl.get("shoulder") or (398.0, 530.0))
+    bsh_r = tuple(jr.get("shoulder") or (626.0, 530.0))
     bel_l = tuple(jl.get("elbow") or (328.0, 646.0))
     bel_r = tuple(jr.get("elbow") or (696.0, 646.0))
     bwr_l = tuple(jl.get("wrist") or (356.0, 764.0))
@@ -806,8 +718,6 @@ def _paint_cute_fists(
     wr_l = _lerp_pt(bwr_l, (426.0, 444.0 + bob), m)
     el_r = _lerp_pt(bel_r, (658.0, 616.0), m)
     wr_r = _lerp_pt(bwr_r, (598.0, 444.0 - bob), m)
-    _paint_cel_anime_arm(painter, proj, skin, sh_l, el_l, wr_l, 1.0)
-    _paint_cel_anime_arm(painter, proj, skin, sh_r, el_r, wr_r, 1.0)
     _paint_articulated_hand(painter, proj, mode="fist", side_sign=-1, wrist_pt=wr_l, aim_ang=-math.pi * 0.42, alpha=1.0)
     _paint_articulated_hand(painter, proj, mode="fist", side_sign=1, wrist_pt=wr_r, aim_ang=-math.pi * 0.58, alpha=1.0)
     draw_crystal_star(painter, proj.to_px_x(392.0), proj.to_px_y(400.0 + bob), 9.0 * proj.sc * m, t * 2.5, 1, 0.92 * m)
@@ -898,18 +808,17 @@ def _paint_extended_grasp_arm(
     sc = proj.sc
     ink_w = max(1.2, 2.0 * sc)
     ink_col = QColor("#352754")
-    is_academy = str(proj.frame.get("skin") or "starry-modest") == "starry-academy"
     painter.save()
     painter.setOpacity(painter.opacity() * min(1.0, mix * 1.15))
 
     up_start = (sh[0] + (el[0] - sh[0]) * 0.16, sh[1] + (el[1] - sh[1]) * 0.16)
-    up_a, up_b = ("#eef2ff", "#dce3ff") if is_academy else ("#1e2246", "#31376e")
+    up_a, up_b = "#1e2246", "#31376e"
     _paint_sleeve_segment(painter, proj.to_px_x(up_start[0]), proj.to_px_y(up_start[1]), proj.to_px_x(el[0]), proj.to_px_y(el[1]), 10.0 * sc, 20.0 * sc, up_a, up_b, ink_col, ink_w)
 
     fdx, fdy = wr[0] - el[0], wr[1] - el[1]
     f_len = max(1.0, math.hypot(fdx, fdy))
     cuff_st = (el[0] + fdx * 0.62, el[1] + fdy * 0.62)
-    fa_a, fa_b = ("#ffffff", "#e2e8ff") if is_academy else ("#31376e", "#242956")
+    fa_a, fa_b = "#31376e", "#242956"
     _paint_sleeve_segment(painter, proj.to_px_x(el[0]), proj.to_px_y(el[1]), proj.to_px_x(cuff_st[0]), proj.to_px_y(cuff_st[1]), 20.0 * sc, 24.0 * sc, fa_a, fa_b, ink_col, ink_w)
     _paint_sleeve_segment(painter, proj.to_px_x(cuff_st[0]), proj.to_px_y(cuff_st[1]), proj.to_px_x(wr[0]), proj.to_px_y(wr[1]), 24.5 * sc, 28.0 * sc, "#232952", "#1e2246", ink_col, ink_w)
 
@@ -920,7 +829,7 @@ def _paint_extended_grasp_arm(
         by = cuff_st[1] + (wr[1] - cuff_st[1]) * frac
         painter.setPen(QPen(QColor("#fbbf24"), max(1.2, 2.5 * sc)))
         painter.drawLine(proj.pt(bx - cnx * 22.0, by - cny * 22.0), proj.pt(bx + cnx * 22.0, by + cny * 22.0))
-    painter.setBrush(QColor("#ffffff" if is_academy else "#e0e7ff"))
+    painter.setBrush(QColor("#e0e7ff"))
     painter.setPen(QPen(ink_col, max(0.9, 1.3 * sc)))
     for li in range(-2, 3):
         painter.drawEllipse(proj.pt(wr[0] + cnx * li * 8.5 + cux * 3.0, wr[1] + cny * li * 8.5 + cuy * 3.0), 5.2 * sc, 5.2 * sc)
@@ -937,20 +846,30 @@ def _paint_desk_key_popups(painter: QPainter, proj: _StageProj, kb_drop: float) 
     sc = proj.ui_s
     items: list[tuple[str, str, float, float]] = []
     seen: set[str] = set()
+    _alias = {"ESC": "ESCAPE", "CTL": "CTRL", "CONTROL": "CTRL", "UP": "↑", "DN": "↓", "LT": "←", "RT": "→", "EN": "NUM↵", "ENTER": "↵", "SPACE": "SPACE", "": "SPACE"}
+    def _canon(lbl: str) -> str:
+        u = str(lbl or "").strip().upper()
+        return _alias.get(u, u)
+    sim_dk = getattr(proj.sim, "_desk_key_by_code", None) or {}
     for b in reversed(proj.sim.key_bubbles):
-        if b.label not in seen:
+        blbl = str(b.label or "").strip() or "Space"
+        ck = _canon(blbl)
+        if ck not in seen:
             age = max(0.0, t - b.start_t)
             rem = max(0.0, b.dur - age)
             p = max(0.0, min(1.0, age / max(0.05, b.dur)))
             # Hold crisp opacity across 1.4s TTL, fading smoothly only in the last 0.35s
             fade = 1.0 if rem >= 0.35 else (rem / 0.35)
-            items.append((b.label, b.side, p, max(0.0, min(1.0, fade))))
-            seen.add(b.label)
+            items.append((blbl, b.side, p, max(0.0, min(1.0, fade))))
+            seen.add(ck)
     for code in proj.frame.get("desk_active_keys") or []:
-        meta = DESK_KEY_BY_CODE.get(code)
-        if meta and meta["label"] not in seen:
-            items.append((meta["label"], meta["side"], 0.12, 1.0))
-            seen.add(meta["label"])
+        meta = sim_dk.get(code) or DESK_KEY_BY_CODE.get(code)
+        if meta:
+            mlbl = str(meta.get("label") or "").strip() or ("Space" if code == "Space" else code)
+            ck = _canon(mlbl)
+            if ck not in seen:
+                items.append((mlbl, meta["side"], 0.12, 1.0))
+                seen.add(ck)
     if not items:
         return
 
@@ -959,7 +878,7 @@ def _paint_desk_key_popups(painter: QPainter, proj: _StageProj, kb_drop: float) 
     fm = painter.fontMetrics()
     is_v6 = is_hybrid_v6_manifest(proj.sim.manifest)
     if is_v6:
-        # Dedicated Row 2 directly beneath Row 1 status/WPM/listener/quota bar (never clipped mid-pill)
+        # Dedicated Row 2 directly beneath Row 1 status/CPM/listener/quota bar (never clipped mid-pill)
         whisper_on = bool(proj.frame.get("whisper_active") and proj.frame.get("whisper_text"))
         bh = 16.0 * sc
         if proj.stage_top >= 52.0 * sc and proj.stage_top < 110.0 * sc:
@@ -1005,8 +924,9 @@ def _paint_desk_key_popups(painter: QPainter, proj: _StageProj, kb_drop: float) 
     base_bezel_y = proj.to_px_y(bezel_y + kb_drop)
 
     candidates: list[tuple[float, float, float, str, str, float, float]] = []
+    sim_dk_by_label = {str(v.get("label") or "").strip().upper(): v for v in sim_dk.values() if isinstance(v, dict)}
     for label, side, p, alpha in items[:6]:
-        km = _DESK_KEY_BY_LABEL.get(label)
+        km = sim_dk_by_label.get(str(label or "").strip().upper()) or _DESK_KEY_BY_LABEL.get(label)
         ku = (float(km["u"]) + float(km["uw"]) * 0.5) if km else 0.45
         kv = (float(km["v"]) + float(km["vh"]) * 0.5) if km else 0.5
         bx, _ = _bilerp_quad(proj.desk_kb_quad, ku, kv)
@@ -1017,6 +937,7 @@ def _paint_desk_key_popups(painter: QPainter, proj: _StageProj, kb_drop: float) 
     bh = (14.5 if is_v6 else 16.0) * sc
     placed_rows: list[list[tuple[float, float]]] = [[], []]
     margin_x = 12.0 * sc
+    base_opacity = painter.opacity()
     for _ku, anchor_x, bw, label, side, p, alpha in candidates:
         min_x = margin_x + bw * 0.5
         max_x = max(min_x, proj.sw - margin_x - bw * 0.5)
@@ -1042,12 +963,14 @@ def _paint_desk_key_popups(painter: QPainter, proj: _StageProj, kb_drop: float) 
         b_col = QColor(244, 114, 182, round(230 * alpha)) if side == "right" else QColor(147, 197, 253, round(230 * alpha)) if side == "space" else QColor(196, 181, 253, round(230 * alpha))
         t_col = QColor(190, 24, 93, round(250 * alpha)) if side == "right" else QColor(29, 78, 216, round(250 * alpha)) if side == "space" else QColor(30, 27, 75, round(250 * alpha))
         grad = _make_starry_gradient(r)
-        painter.setOpacity(painter.opacity() * max(0.0, min(1.0, alpha)))
+        painter.save()
+        painter.setOpacity(base_opacity * max(0.0, min(1.0, alpha)))
         painter.setBrush(grad)
         painter.setPen(QPen(b_col, 1.2))
         painter.drawRoundedRect(r, 6.0 * sc, 6.0 * sc)
         painter.setPen(t_col)
         painter.drawText(r, Qt.AlignmentFlag.AlignCenter, label)
+        painter.restore()
     painter.restore()
 
 
@@ -1075,14 +998,27 @@ def _paint_stage_sparkles(painter: QPainter, proj: _StageProj, t: float) -> None
 
     if proj.frame.get("headpat_active"):
         hc = proj.sim.anchor_head
-        for dx, dy, rad, ph, pal in ((-158.0, -72.0, 13.0, 0.4, 2), (6.0, -148.0, 15.0, 1.8, 1), (158.0, -72.0, 13.0, 3.1, 2)):
+        # Keep hearts & sparkles inside visible upper sky flanking her ears (anchor_head.y can be ~118 near crown!)
+        hp_y0 = max(220.0, float(hc[1]))
+        for idx_hp, (dx, dy, rad, ph, pal) in enumerate(((-178.0, -48.0, 14.0, 0.4, 2), (0.0, -142.0, 16.0, 1.8, 1), (178.0, -48.0, 14.0, 3.1, 2))):
             bx, by = _clamp_peripheral_sparkle(
                 hc[0] + ent_x + dx + math.cos(t * 3.1 + ph) * 5.0,
-                hc[1] + ent_y + dy + math.sin(t * 4.2 + ph) * 7.0,
+                max(52.0, hp_y0 + ent_y + dy + math.sin(t * 4.2 + ph) * 7.0),
                 proj,
             )
             fx, fy = proj.to_px_x(bx), proj.to_px_y(by)
-            draw_crystal_star(painter, fx, fy, rad * (0.92 + 0.15 * math.sin(t * 5.0 + ph)) * proj.sc, 0.18 * math.sin(t * 2.5 + ph), pal, 0.78)
+            sz_hp = rad * (0.94 + 0.14 * math.sin(t * 5.0 + ph)) * proj.sc
+            if idx_hp == 1 and _draw_fx_sprite(painter, "fx-heart", fx, fy, sz_hp * 2.35, rot_deg=math.sin(t * 3.2) * 8.0, alpha=0.95):
+                continue
+            draw_crystal_star(painter, fx, fy, sz_hp, 0.18 * math.sin(t * 2.5 + ph), pal, 0.88)
+        for h_dx, h_dy, h_ph in ((-178.0, -28.0, 0.0), (178.0, -42.0, 1.9)):
+            u_h = (t * 0.75 + h_ph * 0.3) % 1.0
+            hbx, hby = _clamp_peripheral_sparkle(
+                hc[0] + ent_x + h_dx + math.sin(t * 3.0 + h_ph) * 8.0,
+                max(48.0, hp_y0 + ent_y + h_dy - u_h * 52.0),
+                proj,
+            )
+            _draw_fx_sprite(painter, "fx-heart", proj.to_px_x(hbx), proj.to_px_y(hby), (26.0 + 6.0 * u_h) * proj.sc, rot_deg=math.sin(t * 4.0 + h_ph) * 10.0, alpha=math.sin(u_h * math.pi) * 0.96)
 
     for sp in proj.sim.sparkles:
         p = sp.age / max(0.01, sp.dur)
@@ -1123,9 +1059,10 @@ def paint_squeezed_peek(
         or str(frame.get("whisper_text") or "").strip()
         or default_sq
     )
-    if len(quote) > 18 and not is_en:
-        quote = default_sq
-    card = QRectF(rect.left() + 6 * sc, rect.top() + 2 * sc, rect.width() - 12 * sc, 37 * sc)
+    if len(quote) > 34:
+        quote = quote[:33].rstrip() + "…"
+    card_h = (42.0 if len(quote) > 14 else 37.0) * sc
+    card = QRectF(rect.left() + 6 * sc, rect.top() + 2 * sc, rect.width() - 12 * sc, card_h)
     border_col = _draw_starry_card(painter, card, 11.0 * sc, kind="happy", border_width=1.2)
 
     tail_cx = rect.left() + rect.width() * 0.54
@@ -1143,11 +1080,14 @@ def paint_squeezed_peek(
     painter.setPen(LS_INK)
     painter.drawText(card.adjusted(5 * sc, 2 * sc, -5 * sc, -2 * sc), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, quote)
 
+    is_v6 = is_hybrid_v6_manifest(sim.manifest)
     ledge_y = rect.bottom() - 4.0 * sc
     peek_top = card.bottom() + 4.0 * sc
     peek_span = float(geom.get("peekSpan", 345.0))
     peek_cx = float(geom.get("peekCenterX", 512.0))
     peek_oy = float(geom.get("peekOriginY", 42.0))
+    if is_v6:
+        peek_span = min(peek_span, max(220.0, 396.0 - peek_oy))
     peek_scale = max(0.05, (ledge_y - peek_top) / max(1.0, peek_span))
     center_x = rect.left() + rect.width() * 0.54
 
@@ -1171,13 +1111,24 @@ def paint_squeezed_peek(
         painter.drawPixmap(QRectF(to_px_x(ox + tx), to_px_y(oy + ty), ow * peek_scale, oh * peek_scale), pix, QRectF(0, 0, pix.width(), pix.height()))
         painter.restore()
 
-    is_v6 = is_hybrid_v6_manifest(sim.manifest)
     painter.save()
     painter.setClipRect(QRectF(rect.left(), peek_top - 4 * sc, rect.width(), ledge_y - (peek_top - 4 * sc)))
+    if is_v6:
+        draw_peek_layer("torso_body")
     p_ear_l = _pt_tuple(pivots.get("ear_left"), (416.0, 178.0) if is_v6 else (418.0, 165.0))
     p_ear_r = _pt_tuple(pivots.get("ear_right"), (578.0, 178.0) if is_v6 else (606.0, 165.0))
     p_ahoge = _pt_tuple(pivots.get("ahoge"), (496.0, 128.0) if is_v6 else (506.0, 106.0))
     ear_wag = math.sin(t * 4.5) * 4.2
+    head_rot = float(frame.get("head_rot_deg", 0.0)) if is_v6 else 0.0
+    head_tx = max(-6.0, min(6.0, float(frame.get("look_x", 0.0)) * 4.2)) if is_v6 else 0.0
+    head_ty = max(-4.0, min(4.0, float(frame.get("look_y", 0.0)) * 3.0)) if is_v6 else 0.0
+    head_pv = _pt_tuple(pivots.get("head_base"), (peek_cx, peek_oy + peek_span * 0.85))
+    painter.save()
+    if is_v6 and (abs(head_rot) > 1e-3 or abs(head_tx) > 1e-3 or abs(head_ty) > 1e-3):
+        hx, hy = to_px_x(head_pv[0] + head_tx), to_px_y(head_pv[1] + head_ty)
+        painter.translate(hx, hy)
+        painter.rotate(max(-8.0, min(8.0, head_rot * 0.65)))
+        painter.translate(-to_px_x(head_pv[0]), -to_px_y(head_pv[1]))
     draw_peek_layer("ear_left", rot_deg=float(frame.get("ear_l_deg", 0.0)) - ear_wag, piv=p_ear_l)
     draw_peek_layer("ear_right", rot_deg=float(frame.get("ear_r_deg", 0.0)) + ear_wag, piv=p_ear_r)
     draw_peek_layer("head_base")
@@ -1188,6 +1139,7 @@ def paint_squeezed_peek(
         if "expr_blink" not in layer_pixmaps and "head_base" in layer_pixmaps and (blink_mix > 0.05 or wink_r > 0.05):
             eye_ap = sim.manifest.get("eyeAperture") or {}
             hpix, (hox, hoy, how, hoh) = layer_pixmaps["head_base"]
+            himg = hpix.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
             for side in ("L", "R"):
                 b_eye = blink_mix if side == "L" else max(blink_mix, wink_r)
                 if b_eye <= 0.05:
@@ -1195,19 +1147,31 @@ def paint_squeezed_peek(
                 ap = eye_ap.get(side) or {}
                 ecx = float(ap.get("cx", 440.0 if side == "L" else 551.0))
                 ecy = float(ap.get("cy", 300.0 if side == "L" else 294.0))
-                erx = max(18.0, float(ap.get("rx", 24.0))) * 1.15
-                sx0, sy0 = max(0.0, ecx - erx - hox), max(0.0, ecy - 16.0 - hoy)
-                sx1, sy1 = min(float(how), ecx + erx - hox), min(float(hoh), ecy + 16.0 - hoy)
-                if sx1 > sx0 and sy1 > sy0:
-                    half_dh = (sy1 - sy0) * 0.5 * (1.0 - 0.55 * b_eye)
-                    src_r = QRectF(
-                        sx0 * (hpix.width() / max(1.0, float(how))),
-                        sy0 * (hpix.height() / max(1.0, float(hoh))),
-                        (sx1 - sx0) * (hpix.width() / max(1.0, float(how))),
-                        (sy1 - sy0) * (hpix.height() / max(1.0, float(hoh))),
+                erx = max(16.0, float(ap.get("rx", 20.0))) * 1.18
+                ery = max(12.0, float(ap.get("ry", 15.0))) * 1.18
+                # Sample skin color below eye aperture to prevent open-eye double ghosting
+                sx_px = max(0, min(himg.width() - 1, round((ecx - hox) * (himg.width() / max(1.0, float(how))))))
+                sy_px = max(0, min(himg.height() - 1, round((ecy + ery * 1.4 - hoy) * (himg.height() / max(1.0, float(hoh))))))
+                scol = himg.pixelColor(sx_px, sy_px)
+                lid_col = scol if (scol.alpha() > 200 and scol.red() > 175) else QColor(253, 232, 224)
+                lid_col.setAlpha(round(255 * max(0.0, min(1.0, (b_eye - 0.05) / 0.55))))
+                painter.save()
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(lid_col)
+                painter.drawEllipse(QPointF(to_px_x(ecx), to_px_y(ecy + 1.0)), erx * peek_scale, ery * peek_scale * (0.65 + 0.45 * b_eye))
+                lash_a = max(0.0, min(1.0, (b_eye - 0.25) / 0.55))
+                if lash_a > 0.02:
+                    ly = ecy + ery * 0.22 * b_eye
+                    lp = QPainterPath(QPointF(to_px_x(ecx - erx * 0.78), to_px_y(ly - 1.5)))
+                    lp.cubicTo(
+                        QPointF(to_px_x(ecx - erx * 0.25), to_px_y(ly + 4.5 * b_eye)),
+                        QPointF(to_px_x(ecx + erx * 0.25), to_px_y(ly + 4.5 * b_eye)),
+                        QPointF(to_px_x(ecx + erx * 0.78), to_px_y(ly - 1.5)),
                     )
-                    dst_r = QRectF(to_px_x(hox + sx0), to_px_y(ecy - half_dh), (sx1 - sx0) * peek_scale, half_dh * 2.0 * peek_scale)
-                    painter.drawPixmap(dst_r, hpix, src_r)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor(68, 48, 86, round(240 * lash_a)), max(1.2, 2.4 * peek_scale), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    painter.drawPath(lp)
+                painter.restore()
         picked_expr: list[tuple[str, float]] = []
         rem = 1.0
         for ename in ("expr_happy_purr", "expr_sleepy", "expr_comfort", "expr_curious", "expr_focus"):
@@ -1240,6 +1204,7 @@ def paint_squeezed_peek(
         if "peek_hand_R" in layer_pixmaps:
             draw_peek_layer("peek_hand_R", rot_deg=-math.cos(t * 3.8) * 2.5, piv=_pt_tuple(pivots.get("peek_hand_R"), (704.0, 380.0)), tx=-math.sin(t * 2.8) * 1.2, ty=math.cos(t * 4.2) * 3.0)
     painter.restore()
+    painter.restore()
 
     ledge_grad = QLinearGradient(center_x - 86 * sc, ledge_y, center_x + 86 * sc, ledge_y)
     ledge_grad.setColorAt(0.0, QColor(129, 140, 248, 0))
@@ -1250,16 +1215,18 @@ def paint_squeezed_peek(
     painter.setPen(QPen(ledge_grad, max(1.5, 2.5 * sc), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
     painter.drawLine(QPointF(center_x - 88 * sc, ledge_y), QPointF(center_x + 88 * sc, ledge_y))
 
-    if (not is_v6) and ("peek_hand_L" not in layer_pixmaps or "peek_hand_R" not in layer_pixmaps):
+    if is_v6 or ("peek_hand_L" not in layer_pixmaps or "peek_hand_R" not in layer_pixmaps):
         bob = math.sin(t * 4.2) * 1.2 * sc
         for side_sign in (-1.0, 1.0):
             painter.save()
-            painter.translate(center_x + side_sign * 56.0 * sc, ledge_y - 4.0 * sc + bob * side_sign)
-            painter.setBrush(QColor(255, 234, 232))
-            painter.setPen(QPen(QColor(72, 42, 74), 1.1))
-            painter.drawRoundedRect(QRectF(-11 * sc, -8 * sc, 22 * sc, 13 * sc), 6.5 * sc, 6.5 * sc)
+            painter.translate(center_x + side_sign * 52.0 * sc, ledge_y - 3.5 * sc + bob * side_sign)
+            painter.setBrush(QColor(255, 241, 236))
+            painter.setPen(QPen(QColor(92, 61, 94), max(0.9, 1.15 * sc)))
+            painter.drawRoundedRect(QRectF(-12 * sc, -8.5 * sc, 24 * sc, 13.5 * sc), 6.5 * sc, 6.5 * sc)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(244, 114, 182, 165))
             painter.drawEllipse(QPointF(0, 0.5 * sc), 4.2 * sc, 2.6 * sc)
+            for td in (-4.8, 0.0, 4.8):
+                painter.drawEllipse(QPointF(td * sc, -3.2 * sc), 1.8 * sc, 1.5 * sc)
             painter.restore()
     painter.restore()

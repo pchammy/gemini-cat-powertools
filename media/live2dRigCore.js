@@ -100,7 +100,7 @@
   const MESH_RES = {
     chair_back: [8, 10],
     tail: [8, 16],
-    hair_back: [12, 12],
+    hair_back: [14, 16],
     torso_body: [18, 22],
     head_base: [24, 24],
     expr_blink: [8, 8],

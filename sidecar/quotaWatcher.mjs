@@ -7,7 +7,9 @@ import { withFileLockSync, writeJsonAtomicSync } from './atomicFs.mjs';
 import { resolvePluginDataDir } from './telemetry.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const DEFAULT_POLL_INTERVAL_MS = 5_400_000;
+export const DEFAULT_POLL_INTERVAL_MS = 300_000;
+export const MISSING_DIR_RETRY_BASE_MS = 30_000;
+export const MISSING_DIR_RETRY_MAX_MS = 300_000;
 const EARLY_BONUS_WINDOW_MS = 10 * 60 * 1000;
 const STALE_STARTUP_GRACE_MS = 5 * 60 * 1000;
 const MAX_EMITTED_KEYS = 64;
@@ -142,43 +144,63 @@ function buildBonusAlert(pool, resetTimeMs, locale = detectLocale()) {
   };
 }
 
-function buildFiveHourAlert(pool, label, resetTimeMs, locale = detectLocale()) {
+function buildFiveHourAlert(pool, label, resetTimeMs, locale = detectLocale(), { isOfflineEstimate = false } = {}) {
   const lang = detectLocale(locale);
   if (lang === 'en') {
     return {
       pool,
       kind: 'normal',
+      estimated: Boolean(isOfflineEstimate),
       dedupKey: `${pool}:5h:${resetTimeMs}`,
-      title: `✦ ${label} 5h Quota Refreshed!`,
-      message: 'Your 7-day weekly pool is still healthy and your 5h quota is full again ✨',
+      title: isOfflineEstimate
+        ? `✦ ${label} 5h Quota Refreshed? (Pending Confirm)`
+        : `✦ ${label} 5h Quota Refreshed!`,
+      message: isOfflineEstimate
+        ? 'Reset window passed offline; actual refill is pending confirmation from the next sample.'
+        : 'Your 7-day weekly pool is still healthy and your 5h quota is full again ✨',
     };
   }
   return {
     pool,
     kind: 'normal',
+    estimated: Boolean(isOfflineEstimate),
     dedupKey: `${pool}:5h:${resetTimeMs}`,
-    title: `✦ ${label} 5小时额度刷新啦喵！`,
-    message: '7天大池子还很充足，5小时额度已经补满可以继续 Vibe Coding 啦喵 ✨',
+    title: isOfflineEstimate
+      ? `✦ ${label} 5小时额度预计已重置（待确认）`
+      : `✦ ${label} 5小时额度刷新啦喵！`,
+    message: isOfflineEstimate
+      ? '已过预计刷新时间，但暂未收到新采样，待下次联网采样确认回满喵'
+      : '7天大池子还很充足，5小时额度已经补满可以继续 Vibe Coding 啦喵 ✨',
   };
 }
 
-function buildWeeklyAlert(pool, label, resetTimeMs, locale = detectLocale()) {
+function buildWeeklyAlert(pool, label, resetTimeMs, locale = detectLocale(), { isOfflineEstimate = false } = {}) {
   const lang = detectLocale(locale);
   if (lang === 'en') {
     return {
       pool,
       kind: 'normal',
+      estimated: Boolean(isOfflineEstimate),
       dedupKey: `${pool}:weekly:${resetTimeMs}`,
-      title: `✦ ${label} 7-Day Pool Restored!`,
-      message: 'Your weekly quota pool has recovered—ready for full-speed Vibe Coding~',
+      title: isOfflineEstimate
+        ? `✦ ${label} 7-Day Pool Restored? (Pending Confirm)`
+        : `✦ ${label} 7-Day Pool Restored!`,
+      message: isOfflineEstimate
+        ? 'Weekly reset time passed offline; awaiting next sample to confirm refill.'
+        : 'Your weekly quota pool has recovered—ready for full-speed Vibe Coding~',
     };
   }
   return {
     pool,
     kind: 'normal',
+    estimated: Boolean(isOfflineEstimate),
     dedupKey: `${pool}:weekly:${resetTimeMs}`,
-    title: `✦ ${label} 7天总池子复活啦喵！`,
-    message: '周额度已经解封回血，终于可以放开手脚继续 Vibe Coding 喵~',
+    title: isOfflineEstimate
+      ? `✦ ${label} 7天总池子预计已重置（待确认）`
+      : `✦ ${label} 7天总池子复活啦喵！`,
+    message: isOfflineEstimate
+      ? '已过周额度预计刷新时间，但暂未收到新采样，待下次联网采样确认喵'
+      : '周额度已经解封回血，终于可以放开手脚继续 Vibe Coding 喵~',
   };
 }
 
@@ -268,7 +290,7 @@ export function evaluateQuotaTransitions(prevState, curPools, nowMs = Date.now()
         const keyTs = fiveHOfflineReset
           ? prevFiveH.resetTimeMs
           : (curFiveH && curFiveH.resetTimeMs) || prevFiveH.resetTimeMs;
-        pushAlert(buildFiveHourAlert(pool, label, keyTs, locale));
+        pushAlert(buildFiveHourAlert(pool, label, keyTs, locale, { isOfflineEstimate: fiveHOfflineReset }));
       }
     }
 
@@ -302,7 +324,7 @@ export function evaluateQuotaTransitions(prevState, curPools, nowMs = Date.now()
       const keyTs = weeklyOfflineReset
         ? prevWeekly.resetTimeMs
         : (curWeekly && curWeekly.resetTimeMs) || prevWeekly.resetTimeMs;
-      pushAlert(buildWeeklyAlert(pool, label, keyTs, locale));
+      pushAlert(buildWeeklyAlert(pool, label, keyTs, locale, { isOfflineEstimate: weeklyOfflineReset }));
     }
   }
 
@@ -344,9 +366,9 @@ export function resolveLogoPath() {
     join(__dirname, 'gemini-cat-avatar.png'),
     resolve(__dirname, '..', 'media', 'gemini-cat-avatar.png'),
     resolve(__dirname, '..', '..', 'media', 'gemini-cat-avatar.png'),
-    join(__dirname, 'logo.svg'),
-    resolve(__dirname, '..', 'assets', 'logo.svg'),
-    resolve(__dirname, '..', '..', 'assets', 'logo.svg'),
+    join(__dirname, 'icon-128.png'),
+    resolve(__dirname, '..', 'assets', 'icon-128.png'),
+    resolve(__dirname, '..', '..', 'assets', 'icon-128.png'),
   ];
   return candidates.find((p) => existsSync(p)) || '';
 }
@@ -361,7 +383,7 @@ function showPowerShellBalloon(alert) {
       '$n.Icon = [System.Drawing.SystemIcons]::Information',
       '$n.Visible = $true',
       '$n.ShowBalloonTip(8000, $env:GCP_NOTIFY_TITLE, $env:GCP_NOTIFY_MSG, [System.Windows.Forms.ToolTipIcon]::Info)',
-      'Start-Sleep -Milliseconds 2500',
+      'Start-Sleep -Milliseconds 8500',
       '$n.Dispose()',
     ].join('; ');
     const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', psScript], {
@@ -378,6 +400,25 @@ function showPowerShellBalloon(alert) {
   });
 }
 
+const pyQtProbeCache = new Map();
+
+function hasPyQt6(pyExe) {
+  if (pyQtProbeCache.has(pyExe)) return pyQtProbeCache.get(pyExe);
+  let ok = false;
+  try {
+    const res = spawnSync(pyExe, ['-c', 'import PyQt6'], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: 3000,
+    });
+    ok = res.status === 0;
+  } catch {
+    ok = false;
+  }
+  pyQtProbeCache.set(pyExe, ok);
+  return ok;
+}
+
 export function showQuotaPopup(
   alert,
   { captureOut = '', duration = 12, wait = false, pythonBin } = {},
@@ -388,6 +429,9 @@ export function showQuotaPopup(
   }
 
   const pyExe = pythonBin || (process.platform === 'win32' ? 'python' : 'python3');
+  if (!hasPyQt6(pyExe)) {
+    return showPowerShellBalloon(alert).then((ok) => ({ ok, mode: 'powershell-fallback', reason: 'pyqt6-unavailable' }));
+  }
   const args = [
     scriptPath,
     '--title',
@@ -449,7 +493,7 @@ export function showQuotaPopup(
           child.unref();
         } catch {}
         resolveDone({ ok: true, mode: 'pyqt6-detached' });
-      }, 900);
+      }, 2000);
       aliveTimer.unref?.();
     }
   });
@@ -468,9 +512,11 @@ function isPidAlive(pid) {
         encoding: 'utf8',
         windowsHide: true,
       });
-      const out = String(res.stdout || '').toLowerCase();
-      if (!out.includes(`"${pid}"`)) return false;
-      if (!out.includes('node')) return false;
+      const out = String(res.stdout || '').trim();
+      if (!out || /^INFO:/i.test(out)) return false;
+      const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const matched = lines.some((line) => line.toLowerCase().includes(`"${pid}"`));
+      if (!matched) return false;
     } catch {}
   }
   return true;
@@ -478,17 +524,18 @@ function isPidAlive(pid) {
 
 export function acquireDaemonLock(lockPath) {
   mkdirSync(dirname(lockPath), { recursive: true });
+  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const fd = openSync(lockPath, 'wx');
       try {
-        writeFileSync(fd, String(process.pid), 'utf8');
+        writeFileSync(fd, token, 'utf8');
       } finally {
         closeSync(fd);
       }
       const release = () => {
         try {
-          if (existsSync(lockPath) && readFileSync(lockPath, 'utf8').trim() === String(process.pid)) {
+          if (existsSync(lockPath) && readFileSync(lockPath, 'utf8').trim() === token) {
             unlinkSync(lockPath);
           }
         } catch {}
@@ -498,15 +545,19 @@ export function acquireDaemonLock(lockPath) {
       if (err?.code !== 'EEXIST') {
         throw err;
       }
+      let existingRaw = '';
       let existingPid = NaN;
       try {
-        existingPid = Number.parseInt(readFileSync(lockPath, 'utf8').trim(), 10);
+        existingRaw = readFileSync(lockPath, 'utf8').trim();
+        existingPid = Number.parseInt(existingRaw.split(':')[0] || '', 10);
       } catch {}
       if (isPidAlive(existingPid)) {
         return { acquired: false, existingPid };
       }
       try {
-        unlinkSync(lockPath);
+        if (!existingRaw || readFileSync(lockPath, 'utf8').trim() === existingRaw) {
+          unlinkSync(lockPath);
+        }
       } catch {}
     }
   }
@@ -520,18 +571,23 @@ export function pollQuotaStateShared({
   locale,
 } = {}) {
   const curPools = parseQuotaPools(readQuotaSamples(samplesPath));
-  const alerts = withFileLockSync(statePath, () => {
+  const result = withFileLockSync(statePath, () => {
     const prevState = readJsonSafe(statePath, null);
     if (!prevState || !prevState.pools) {
       const seeded = seedInitialQuotaState(curPools, nowMs);
       writeJsonAtomicSync(statePath, seeded);
-      return [];
+      return { alerts: [], changed: true };
     }
     const { alerts: newAlerts, nextState } = evaluateQuotaTransitions(prevState, curPools, nowMs, { locale });
-    writeJsonAtomicSync(statePath, nextState);
-    return newAlerts;
+    const poolsChanged = JSON.stringify(prevState.pools) !== JSON.stringify(nextState.pools);
+    const keysChanged = JSON.stringify(prevState.emittedKeys || []) !== JSON.stringify(nextState.emittedKeys || []);
+    const changed = poolsChanged || keysChanged || newAlerts.length > 0;
+    if (changed) {
+      writeJsonAtomicSync(statePath, nextState);
+    }
+    return { alerts: newAlerts, changed };
   });
-  return { pools: curPools, alerts };
+  return { pools: curPools, alerts: result.alerts, changed: result.changed };
 }
 
 export function startQuotaWatcherDaemon({
@@ -584,7 +640,10 @@ export function startQuotaWatcherDaemon({
   const timer = setInterval(() => void poll(), safeInterval);
 
   let watcher = null;
+  let watchedDirPath = '';
   let debounceTimer = null;
+  let missingDirRetryTimer = null;
+  let missingDirRetryDelayMs = MISSING_DIR_RETRY_BASE_MS;
   const scheduleDebouncedPoll = () => {
     if (stopped) return;
     if (debounceTimer) clearTimeout(debounceTimer);
@@ -596,32 +655,109 @@ export function startQuotaWatcherDaemon({
     debounceTimer.unref?.();
   };
 
-  try {
-    const samplesDir = dirname(samplesPath);
-    const targetName = basename(samplesPath).toLowerCase();
-    if (existsSync(samplesDir)) {
-      watcher = watch(samplesDir, { persistent: false }, (_eventType, filename) => {
-        if (stopped) return;
-        if (filename && String(filename).toLowerCase() !== targetName) return;
-        scheduleDebouncedPoll();
-      });
-      watcher.on('error', () => {});
-      watcher.unref?.();
+  const samplesDir = resolve(dirname(samplesPath));
+  const targetName = basename(samplesPath).toLowerCase();
+
+  function findNearestExistingParent(dirPath) {
+    let cur = resolve(dirPath);
+    while (cur) {
+      if (existsSync(cur)) return cur;
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
     }
-  } catch {}
+    return '';
+  }
+
+  function closeWatcher() {
+    try {
+      watcher?.close();
+    } catch {}
+    watcher = null;
+    watchedDirPath = '';
+  }
+
+  function clearMissingRetry() {
+    if (missingDirRetryTimer) {
+      clearTimeout(missingDirRetryTimer);
+      missingDirRetryTimer = null;
+    }
+  }
+
+  function ensureWatcher() {
+    if (stopped) return;
+    const targetExists = existsSync(samplesDir);
+    const desiredDir = targetExists ? samplesDir : findNearestExistingParent(samplesDir);
+    if (watcher && watchedDirPath === desiredDir) {
+      if (targetExists) {
+        clearMissingRetry();
+        missingDirRetryDelayMs = MISSING_DIR_RETRY_BASE_MS;
+      }
+      return;
+    }
+    closeWatcher();
+    if (desiredDir) {
+      try {
+        watcher = watch(desiredDir, { persistent: false }, (_eventType, filename) => {
+          if (stopped) return;
+          if (targetExists) {
+            if (filename && String(filename).toLowerCase() !== targetName) return;
+            scheduleDebouncedPoll();
+          } else if (existsSync(samplesDir)) {
+            clearMissingRetry();
+            missingDirRetryDelayMs = MISSING_DIR_RETRY_BASE_MS;
+            ensureWatcher();
+            scheduleDebouncedPoll();
+          }
+        });
+        watcher.on('error', () => {
+          closeWatcher();
+          scheduleMissingDirRetry();
+        });
+        watcher.unref?.();
+        watchedDirPath = desiredDir;
+      } catch {
+        closeWatcher();
+      }
+    }
+    if (targetExists) {
+      clearMissingRetry();
+      missingDirRetryDelayMs = MISSING_DIR_RETRY_BASE_MS;
+    } else {
+      scheduleMissingDirRetry();
+    }
+  }
+
+  function scheduleMissingDirRetry() {
+    if (stopped || missingDirRetryTimer) return;
+    const delay = Math.min(MISSING_DIR_RETRY_MAX_MS, Math.max(1000, missingDirRetryDelayMs));
+    missingDirRetryDelayMs = Math.min(MISSING_DIR_RETRY_MAX_MS, delay * 2);
+    missingDirRetryTimer = setTimeout(() => {
+      missingDirRetryTimer = null;
+      if (stopped) return;
+      if (existsSync(samplesDir)) {
+        missingDirRetryDelayMs = MISSING_DIR_RETRY_BASE_MS;
+        ensureWatcher();
+        void poll();
+      } else {
+        ensureWatcher();
+      }
+    }, delay);
+    missingDirRetryTimer.unref?.();
+  }
+
+  ensureWatcher();
 
   const stop = () => {
     if (stopped) return;
     stopped = true;
     clearInterval(timer);
+    clearMissingRetry();
     if (debounceTimer) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
-    try {
-      watcher?.close();
-    } catch {}
-    watcher = null;
+    closeWatcher();
     lock.release();
   };
 

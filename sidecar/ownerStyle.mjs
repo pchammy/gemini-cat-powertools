@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { withFileLockSync, writeFileAtomicSync, writeJsonAtomicSync } from './atomicFs.mjs';
+import { readSecretJsonSync, withFileLockSync, writeFileAtomicSync, writeJsonAtomicSync, writeSecretJsonAtomicSync } from './atomicFs.mjs';
 import { resolvePluginDataDir } from './telemetry.mjs';
+import { redactTextWithSharedRules } from './telemetryShared.mjs';
 
 export const OWNER_STYLE_FILENAME = 'owner-style.json';
 export const OWNER_STYLE_SECRET_FILENAME = 'owner-style-secret.json';
@@ -114,6 +115,11 @@ const ZH_STOP_PHRASES = [
 const ZH_STOP_CHARS_RE = /^[的了呢吗啊吧嘛哦噢呀嗯诶哎哇哈和与在是有就也都还要能会给把被让对从到为这那我你他她它很太挺真再先别]+|[的了呢吗啊吧嘛哦噢呀嗯诶哎哇哈和与在是有就也都还要能会给把被让对从到为这那我你他她它很太挺真再先别]+$/g;
 
 const SECRET_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+  /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|ftp(?:s)?|https?):\/\/)[^:\s/@"'`]+:[^@\s"'`]+@/gi,
+  /\b(export\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/g,
+  /(\$env:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi,
+  /(^|[\r\n;&]\s*)(set\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|\r\n]+)/gim,
   /AIza[0-9A-Za-z_-]{20,}/g,
   /\bsk-[0-9A-Za-z_-]{16,}/g,
   /\bgh[pousr]_[0-9A-Za-z]{20,}/g,
@@ -123,6 +129,12 @@ const SECRET_PATTERNS = [
   /\bya29\.[0-9A-Za-z._-]{16,}/g,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+  /(?<!\d)1[3-9]\d{9}(?!\d)/g,
+  /(?<!\d)\d{17}[\dXx](?!\d)/g,
+  /\b(?:\d{1,3}\.){3}\d{1,3}\b/g,
+  /\/(?:home|Users)\/[^/\s"'`]+(?:\/[^\s"'`]+)*/g,
+  /((?:密码|口令|密钥)\s*(?:是|为|:|：)\s*)[^\s，。；,;'"`]{4,}/g,
   /((?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password|passwd|pwd|token)\s*[:=]\s*["']?)[^\s"'&,;}{)]{6,}/gi,
 ];
 
@@ -192,17 +204,7 @@ function isSubagentHeadSteps(steps) {
 }
 
 export function redactSecrets(text) {
-  let out = String(text || '');
-  for (const re of SECRET_PATTERNS) {
-    out = out.replace(re, (...args) => {
-      // Preserve key prefix for key=value patterns so sentence stays readable.
-      if (args.length >= 4 && typeof args[1] === 'string' && /[:=]/.test(args[1])) {
-        return `${args[1]}[redacted]`;
-      }
-      return '[redacted]';
-    });
-  }
-  return out;
+  return redactTextWithSharedRules(text, { token: '[redacted]' });
 }
 
 export function sanitizeUserMessage(rawContent) {
@@ -579,10 +581,10 @@ function recomputeStatsFromTraces(state) {
 
 function readSecret(dataDir) {
   const secretPath = join(resolvePluginDataDir(dataDir), OWNER_STYLE_SECRET_FILENAME);
-  const raw = readJsonSafe(secretPath, {});
+  const raw = readSecretJsonSync(secretPath, {});
   return {
-    aiApiKey: typeof raw.aiApiKey === 'string' ? raw.aiApiKey.trim() : '',
-    aiEndpoint: typeof raw.aiEndpoint === 'string' ? raw.aiEndpoint.trim() : '',
+    aiApiKey: typeof raw?.aiApiKey === 'string' ? raw.aiApiKey.trim() : '',
+    aiEndpoint: typeof raw?.aiEndpoint === 'string' ? raw.aiEndpoint.trim() : '',
   };
 }
 
@@ -593,7 +595,7 @@ function writeSecret(dataDir, nextSecret) {
       aiApiKey: typeof nextSecret.aiApiKey === 'string' ? nextSecret.aiApiKey.trim() : '',
       aiEndpoint: typeof nextSecret.aiEndpoint === 'string' ? nextSecret.aiEndpoint.trim() : '',
     };
-    writeJsonAtomicSync(secretPath, clean);
+    writeSecretJsonAtomicSync(secretPath, clean);
   });
 }
 
@@ -606,6 +608,13 @@ const DEFAULT_PERSONA_RULES_BODY = [
   '- 对用户的称呼偏好：主人',
   '- 猫娘回应风格：自然贴合用户当下状态与语气，不要生硬拼贴「刚才聊了xxx」',
   '- 禁区/雷区：避免过度刷屏与生硬模板套话',
+].join('\n');
+
+const DEFAULT_MILESTONES_BODY = [
+  '> 纯本地 0 Token 记录；AI 刷新人设或台词时会自动保留本节手写条目。',
+  '- 初遇日: -',
+  '- 连续编码 Streak: 0 天',
+  '- 累计修复 Bug: 0',
 ].join('\n');
 
 function formatLocalTimestamp(ms) {
@@ -637,10 +646,13 @@ function buildHabitsBlockLines(state, aiResult = null) {
   ];
 }
 
-export function renderPersonaMarkdown(state = {}, { aiResult = null, personaRulesBody = null, sceneLinesMap = null, nowMs = Date.now() } = {}) {
+export function renderPersonaMarkdown(state = {}, { aiResult = null, personaRulesBody = null, milestonesBody = null, sceneLinesMap = null, nowMs = Date.now() } = {}) {
   const rulesText = typeof personaRulesBody === 'string' && personaRulesBody.trim()
     ? personaRulesBody.trim()
     : DEFAULT_PERSONA_RULES_BODY;
+  const milestonesText = typeof milestonesBody === 'string' && milestonesBody.trim()
+    ? milestonesBody.trim()
+    : DEFAULT_MILESTONES_BODY;
   const habitsLines = buildHabitsBlockLines(state, aiResult);
   const sceneBlocks = [];
   for (const scene of PERSONA_SCENES) {
@@ -676,6 +688,9 @@ export function renderPersonaMarkdown(state = {}, { aiResult = null, personaRule
     '## 专属猫娘互动人设与禁区',
     rulesText,
     '',
+    '## 里程碑与默契记录',
+    milestonesText,
+    '',
     '## 分场景专属台词池',
     '<!-- 每个分类下 `- ...` 为一条可用台词；带 `[AI]` 的行会在下次 AI 刷新时更新，不带 `[AI]` 的为你手写永久保留台词 -->',
     '',
@@ -698,6 +713,12 @@ export function parsePersonaMarkdown(mdText = '') {
   const rulesMatch = raw.match(/##\s*专属猫娘互动人设与禁区\s*\r?\n([\s\S]*?)(?=\r?\n##\s+|$)/);
   if (rulesMatch) {
     personaRulesText = rulesMatch[1].trim();
+  }
+
+  let milestonesText = '';
+  const milestonesMatch = raw.match(/##\s*里程碑与默契记录\s*\r?\n([\s\S]*?)(?=\r?\n##\s+|$)/);
+  if (milestonesMatch) {
+    milestonesText = milestonesMatch[1].trim();
   }
 
   let habitsText = '';
@@ -746,6 +767,7 @@ export function parsePersonaMarkdown(mdText = '') {
     habitsText,
     personaRulesText,
     personaRulesSummary: rulesSummary,
+    milestonesText,
     customLines: emptyScenes,
     manualLines: manualScenes,
     aiLines: aiScenes,
@@ -778,6 +800,7 @@ export function mergePersonaMarkdown(existingMd, { state = {}, aiResult = null, 
   return renderPersonaMarkdown(state, {
     aiResult: clearAi ? null : aiResult,
     personaRulesBody: parsedExisting?.personaRulesText || DEFAULT_PERSONA_RULES_BODY,
+    milestonesBody: parsedExisting?.milestonesText || DEFAULT_MILESTONES_BODY,
     sceneLinesMap,
     nowMs,
   });
@@ -959,7 +982,8 @@ export function updateOwnerStyleConfig(dataDir, patch = {}, nowMs = Date.now(), 
   }
   if (Object.hasOwn(patch, 'aiEndpoint') && typeof patch.aiEndpoint === 'string') {
     const ep = patch.aiEndpoint.trim();
-    if (!ep || isAllowedEndpointUrl(ep)) {
+    const allowLoopback = opts.allowLoopback === true || process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT === '1';
+    if (!ep || isAllowedEndpointUrl(ep, { blockedPorts: opts.blockedPorts || [], allowLoopback })) {
       secret = { ...secret, aiEndpoint: ep };
       secretChanged = true;
     }
@@ -1027,7 +1051,18 @@ function fastForwardCursors(dataDir, brainDir) {
   });
 }
 
-export function clearOwnerStyle(dataDir, { brainDir, resetEnabled = false, resetNotice = false, nowMs = Date.now() } = {}) {
+export function clearOwnerStyle(
+  dataDir,
+  {
+    brainDir,
+    resetEnabled = false,
+    resetNotice = false,
+    clearSecret = false,
+    clearPersonaManual = false,
+    clearCursors = false,
+    nowMs = Date.now(),
+  } = {},
+) {
   const dir = resolvePluginDataDir(dataDir);
   const filePath = join(dir, OWNER_STYLE_FILENAME);
   const updatedState = withFileLockSync(filePath, () => {
@@ -1035,7 +1070,8 @@ export function clearOwnerStyle(dataDir, { brainDir, resetEnabled = false, reset
     const next = createEmptyOwnerStyleState(nowMs, {
       enabled: resetEnabled ? DEFAULT_OWNER_STYLE_CONFIG.enabled : prev.enabled,
       noticeDismissed: resetNotice ? DEFAULT_OWNER_STYLE_CONFIG.noticeDismissed : prev.noticeDismissed,
-      aiDistillEnabled: prev.aiDistillEnabled,
+      aiDistillEnabled: clearSecret ? false : prev.aiDistillEnabled,
+      autoDistillEnabled: false,
       aiProtocol: prev.aiProtocol,
       aiModel: prev.aiModel,
       aiDailyCap: prev.aiDailyCap,
@@ -1047,8 +1083,19 @@ export function clearOwnerStyle(dataDir, { brainDir, resetEnabled = false, reset
     return next;
   });
 
+  if (clearSecret) {
+    const secretPath = join(dir, OWNER_STYLE_SECRET_FILENAME);
+    try {
+      rmSync(secretPath, { force: true });
+    } catch {}
+  }
+
   const personaPath = resolvePersonaMdPath(dir);
-  if (existsSync(personaPath)) {
+  if (clearPersonaManual) {
+    try {
+      rmSync(personaPath, { force: true });
+    } catch {}
+  } else if (existsSync(personaPath)) {
     withFileLockSync(personaPath, () => {
       const curMd = readFileSync(personaPath, 'utf8');
       const clearedMd = mergePersonaMarkdown(curMd, { state: updatedState, clearAi: true, nowMs });
@@ -1056,26 +1103,38 @@ export function clearOwnerStyle(dataDir, { brainDir, resetEnabled = false, reset
     });
   }
 
-  // Fast-forward existing transcript cursors so cleared history isn't immediately re-ingested.
-  if (brainDir !== null) {
+  if (clearCursors) {
+    const cursorPath = join(dir, OWNER_STYLE_CURSOR_FILENAME);
+    try {
+      rmSync(cursorPath, { force: true });
+    } catch {}
+  } else if (brainDir !== null) {
+    // Fast-forward existing transcript cursors so cleared history isn't immediately re-ingested.
     fastForwardCursors(dir, brainDir);
   }
   return buildPublicResponse(updatedState, readSecret(dir), DEFAULT_OWNER_STYLE_CONFIG.maxTraces, dir);
 }
 
-function readNewCompleteLines(filePath, startOffset, fileSize) {
-  const bytesToRead = fileSize - startOffset;
-  if (bytesToRead <= 0) return { lines: [], nextOffset: startOffset };
+export const MAX_OWNER_STYLE_READ_BYTES = 1024 * 1024;
+
+function readNewCompleteLines(filePath, startOffset, fileSize, maxChunkBytes = MAX_OWNER_STYLE_READ_BYTES) {
+  const rawBytesToRead = fileSize - startOffset;
+  if (rawBytesToRead <= 0) return { lines: [], nextOffset: startOffset };
+  const cappedBytes = Math.min(rawBytesToRead, Math.max(65536, maxChunkBytes));
+  const hitChunkCap = cappedBytes < rawBytesToRead;
   const fd = openSync(filePath, 'r');
   try {
-    const buf = Buffer.alloc(bytesToRead);
-    const bytesRead = readSync(fd, buf, 0, bytesToRead, startOffset);
+    const buf = Buffer.alloc(cappedBytes);
+    const bytesRead = readSync(fd, buf, 0, cappedBytes, startOffset);
     if (bytesRead <= 0) return { lines: [], nextOffset: startOffset };
     const slice = buf.subarray(0, bytesRead);
     const lastNl = slice.lastIndexOf(0x0a); // '\n'
-    let completeBuf;
     let nextOffset;
     if (lastNl === -1) {
+      if (hitChunkCap) {
+        // Single oversized line (>1MB): advance past this chunk to prevent wedging.
+        return { lines: [], nextOffset: startOffset + bytesRead };
+      }
       // Check if file likely contains a single complete JSON line with no trailing newline.
       const candidate = slice.toString('utf8').trim();
       if (candidate.startsWith('{') && candidate.endsWith('}')) {
@@ -1091,13 +1150,15 @@ function readNewCompleteLines(filePath, startOffset, fileSize) {
     const remBuf = slice.subarray(lastNl + 1);
     const lines = headBuf.toString('utf8').split(/\r?\n/).filter((l) => l.trim());
     nextOffset = startOffset + lastNl + 1;
-    const remStr = remBuf.toString('utf8').trim();
-    if (remStr.startsWith('{') && remStr.endsWith('}')) {
-      try {
-        JSON.parse(remStr);
-        lines.push(remStr);
-        nextOffset = startOffset + bytesRead;
-      } catch {}
+    if (!hitChunkCap) {
+      const remStr = remBuf.toString('utf8').trim();
+      if (remStr.startsWith('{') && remStr.endsWith('}')) {
+        try {
+          JSON.parse(remStr);
+          lines.push(remStr);
+          nextOffset = startOffset + bytesRead;
+        } catch {}
+      }
     }
     return { lines, nextOffset };
   } finally {
@@ -1305,10 +1366,47 @@ export function scanBrainForOwnerStyle({
   };
 }
 
+/**
+ * S1: Explicit HTTPS AI provider allowlist so saved API keys are never forwarded
+ * to arbitrary attacker-supplied or untrusted external domains.
+ */
+export const ALLOWED_AI_PROVIDER_HOSTS = Object.freeze([
+  'generativelanguage.googleapis.com',
+  'aiplatform.googleapis.com',
+  'api.openai.com',
+  'api.anthropic.com',
+  'openrouter.ai',
+  'api.deepseek.com',
+  'api.groq.com',
+  'api.mistral.ai',
+  'api.together.xyz',
+  'api.fireworks.ai',
+  'api.x.ai',
+  'dashscope.aliyuncs.com',
+  'ark.cn-beijing.volces.com',
+  'api.siliconflow.cn',
+  'api.moonshot.cn',
+  'open.bigmodel.cn',
+  'api.z.ai',
+]);
+
+const ALLOWED_AI_PROVIDER_SUFFIXES = Object.freeze([
+  '.googleapis.com',
+  '.openai.azure.com',
+]);
+
+export function isAllowlistedProviderHost(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return false;
+  if (ALLOWED_AI_PROVIDER_HOSTS.includes(host)) return true;
+  return ALLOWED_AI_PROVIDER_SUFFIXES.some((suf) => host.endsWith(suf) && host.length > suf.length);
+}
+
 export function isLoopbackEndpointUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
     const host = String(u.hostname || '').toLowerCase();
     return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
   } catch {
@@ -1316,14 +1414,27 @@ export function isLoopbackEndpointUrl(rawUrl) {
   }
 }
 
-export function isAllowedEndpointUrl(rawUrl) {
+export function isAllowedEndpointUrl(
+  rawUrl,
+  {
+    blockedPorts = [],
+    allowLoopback = process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT === '1',
+  } = {},
+) {
   try {
     const u = new URL(rawUrl);
-    if (u.protocol === 'https:') return true;
-    if (u.protocol === 'http:' && isLoopbackEndpointUrl(rawUrl)) {
-      return true;
+    if (u.username || u.password) return false;
+    const isLoop = isLoopbackEndpointUrl(rawUrl);
+    if (isLoop) {
+      if (!allowLoopback) return false;
+      const portNum = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
+      if (Array.isArray(blockedPorts) && blockedPorts.includes(portNum)) {
+        return false;
+      }
+      return u.protocol === 'http:' || u.protocol === 'https:';
     }
-    return false;
+    if (u.protocol !== 'https:') return false;
+    return isAllowlistedProviderHost(u.hostname);
   } catch {
     return false;
   }
@@ -1381,6 +1492,8 @@ export async function runAiDistill({
   model,
   endpoint,
   protocol,
+  selfPort,
+  allowLoopback = process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT === '1',
   fetchFn = globalThis.fetch,
   nowMs = Date.now(),
 } = {}) {
@@ -1405,6 +1518,15 @@ export async function runAiDistill({
       ok: false,
       error: 'owner_style_disabled',
       message: 'Personalized memory & persona is turned off. Enable it explicitly before distilling.',
+      estimatedTokens,
+    };
+  }
+  if (!state.noticeDismissed) {
+    return {
+      ...buildPublicResponse(state, secret, DEFAULT_OWNER_STYLE_CONFIG.maxTraces, dir),
+      ok: false,
+      error: 'notice_required',
+      message: 'Please acknowledge the privacy notice before running AI deep distill.',
       estimatedTokens,
     };
   }
@@ -1433,12 +1555,13 @@ export async function runAiDistill({
     secret.aiEndpoint ||
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(resolvedModel)}:generateContent`;
 
-  if (!isAllowedEndpointUrl(resolvedEndpoint)) {
+  const blockedPorts = Number.isInteger(selfPort) && selfPort > 0 ? [selfPort] : [];
+  if (!isAllowedEndpointUrl(resolvedEndpoint, { blockedPorts, allowLoopback })) {
     return {
       ...buildPublicResponse(state, secret, DEFAULT_OWNER_STYLE_CONFIG.maxTraces, dir),
       ok: false,
       error: 'invalid_endpoint',
-      message: 'Custom AI endpoint must use https:// (or local http://127.0.0.1 / localhost).',
+      message: 'AI endpoint must use an allowlisted HTTPS provider (or loopback only when GCP_ALLOW_LOOPBACK_TEST_ENDPOINT=1).',
       estimatedTokens,
     };
   }
@@ -1515,12 +1638,36 @@ export async function runAiDistill({
     };
   }
 
+  // Reserve daily quota slot before issuing outbound network call so repeated
+  // 4xx/5xx/invalid-JSON responses cannot bypass aiDailyCap.
+  const reserved = withFileLockSync(stylePath, () => {
+    const cur = loadOwnerStyleState(dir, nowMs);
+    rollDailyCounter(cur, nowMs);
+    if (cur.aiDailyCount >= cur.aiDailyCap) {
+      return { ok: false, state: cur };
+    }
+    cur.aiDailyCount += 1;
+    cur.lastAutoDistillAttemptAt = nowMs;
+    writeJsonAtomicSync(stylePath, cur);
+    return { ok: true, state: cur };
+  });
+  if (!reserved.ok) {
+    return {
+      ...buildPublicResponse(reserved.state, secret, DEFAULT_OWNER_STYLE_CONFIG.maxTraces, dir),
+      ok: false,
+      error: 'daily_cap_exceeded',
+      message: `Daily AI distill cap reached (${reserved.state.aiDailyCount}/${reserved.state.aiDailyCap}).`,
+      estimatedTokens,
+    };
+  }
+
   let res;
   try {
     res = await fetchFn(resolvedEndpoint, {
       method: 'POST',
       headers: reqHeaders,
       body: JSON.stringify(reqBody),
+      redirect: 'error',
       signal: AbortSignal.timeout(20000),
     });
   } catch (err) {
@@ -1589,7 +1736,6 @@ export async function runAiDistill({
     const cur = loadOwnerStyleState(dir, nowMs);
     rollDailyCounter(cur, nowMs);
     cur.aiModel = resolvedModel;
-    cur.aiDailyCount += 1;
     cur.lastAiTokensUsed = tokensUsed;
     cur.lastAiDistilledAt = nowMs;
     cur.lastAutoDistillAttemptAt = nowMs;
@@ -1621,6 +1767,7 @@ export async function maybeAutoDistillOwnerStyle({
   dataDir,
   minNewTraces = DEFAULT_OWNER_STYLE_CONFIG.autoDistillMinNewTraces,
   cooldownMs = DEFAULT_OWNER_STYLE_CONFIG.autoDistillCooldownMs,
+  allowLoopback = process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT === '1',
   fetchFn = globalThis.fetch,
   nowMs = Date.now(),
 } = {}) {
@@ -1659,6 +1806,7 @@ export async function maybeAutoDistillOwnerStyle({
   const res = await runAiDistill({
     dataDir: dir,
     confirmTokenCost: true,
+    allowLoopback,
     fetchFn,
     nowMs,
   });

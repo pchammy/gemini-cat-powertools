@@ -2,17 +2,26 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { withFileLockSync, writeJsonAtomicSync } from './atomicFs.mjs';
-import { readJsonSafe, resolvePluginDataDir } from './telemetryShared.mjs';
+import { readJsonSafe, redactTextWithSharedRules, resolvePluginDataDir } from './telemetryShared.mjs';
 
 export const MAX_INCOMPLETE_TASKS = 12;
 export const INCOMPLETE_TASKS_FILENAME = 'incomplete-tasks.json';
 export const SECRET_KV_RE = /\b(api[_-]?key|token|secret|password)\s*([:=])\s*(['"]?)[^\s'"]+\3/gi;
 export const SECRET_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
   /\bsk-[A-Za-z0-9_-]{8,}\b/g,
   /\bAIza[A-Za-z0-9_-]{10,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9]{10,}\b/g,
-  /\bBearer\s+[A-Za-z0-9._-]{8,}\b/gi,
+  /\bBearer\s+[A-Za-z0-9._-]{8,}/gi,
 ];
+export const URI_CRED_RE =
+  /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|ftp(?:s)?|https?):\/\/)[^:\s/@"'`]+:[^@\s"'`]+@/gi;
+export const ENV_EXPORT_RE =
+  /\b(export\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/g;
+export const PS_ENV_RE =
+  /(\$env:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi;
+export const CMD_SET_RE =
+  /(^|[\r\n;&]\s*)(set\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|\r\n]+)/gim;
 export const WIN_ABS_PATH_RE = /[A-Za-z]:\\(?:[^\\\s"'<>|]+[\\/])+([^\\\s"'<>|]+)/g;
 export const POSIX_ABS_PATH_RE = /(?:^|[\s"'(=])(\/(?:Users|home|var|opt|tmp|etc|mnt|srv)\/(?:[^/\s"']+\/)*([^/\s"']+))/g;
 export const PLANNER_BENIGN_FAIL_RE = /(?:\b0\s+failed\b|\b0\s+failures?\b|no\s+blocked|none\s+failed|without\s+fail|fixed\s+(?:the\s+)?failed|已修复|已解决|已完成|已通过|已清理|不再阻塞|无阻塞|没有未完成|全部通过|最高优先级红线|写入.*红线)/i;
@@ -34,10 +43,7 @@ export const MUTATING_OR_TEST_VERB_RE = /\b(?:unittest|pytest|vitest|jest|mocha|
 
 export function redactAndShorten(rawText) {
   let s = String(rawText || '').replace(/<!--[\s\S]*?-->/g, ' ');
-  for (const re of SECRET_PATTERNS) {
-    s = s.replace(re, '[REDACTED]');
-  }
-  s = s.replace(SECRET_KV_RE, (_m, key, sep) => `${key}${sep}[REDACTED]`);
+  s = redactTextWithSharedRules(s, { token: '[REDACTED]', skipIds: ['posix_home_path'] });
   s = s.replace(WIN_ABS_PATH_RE, (full) => {
     const parts = full.replace(/\\/g, '/').split('/').filter(Boolean);
     if (parts.length >= 2) {
@@ -52,6 +58,13 @@ export function redactAndShorten(rawText) {
   });
   s = s.replace(POSIX_ABS_PATH_RE, (m, full, base) => {
     const parts = full.split('/').filter(Boolean);
+    if (parts.length >= 2 && /^(?:home|Users)$/i.test(parts[0])) {
+      // S8: Never leak POSIX/macOS username segment (/home/<user>, /Users/<user>).
+      if (parts.length === 2) return m.replace(full, '[REDACTED]');
+      if (parts.length === 3) return m.replace(full, base);
+      const parent = parts[parts.length - 2];
+      return m.replace(full, `${parent}/${base}`);
+    }
     const parent = parts.length >= 2 ? parts[parts.length - 2] : '';
     const short = parent && !/^(?:Users|home|var|opt|tmp|etc|mnt|srv)$/i.test(parent)
       ? `${parent}/${base}`
@@ -138,12 +151,6 @@ function buildDefaultFollowUpPrompt({ category, title, detail, target }) {
     return [`请帮我继续完成这一步：${title}${tgt}。`, tail].filter(Boolean).join('');
   }
   return [`请帮我按这项需求修改：${title}${tgt}。`, tail].filter(Boolean).join('');
-}
-
-function sanitizeTaskSummary(rawText) {
-  const s = cleanMarkdownLine(rawText);
-  if (!s) return '';
-  return smartTruncate(s, 80);
 }
 
 export function normalizeTaskFingerprint(text, source = '') {

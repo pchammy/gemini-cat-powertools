@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 DESKTOP_DIR = PLUGIN_ROOT / "desktop"
@@ -111,8 +113,8 @@ class DesktopPetCoreTests(unittest.TestCase):
             VALID_KEY_HUD_MODES, ("desk", "compact", "full", "bubble", "hidden")
         )
         self.assertEqual(PetConfigStore.DEFAULTS["key_hud_mode"], "desk")
-        self.assertEqual(len(EXTENDED_KEYS), 45)
-        self.assertEqual(len(DESK_KEY_BY_CODE), 45)
+        self.assertEqual(len(EXTENDED_KEYS), 103)
+        self.assertEqual(len(DESK_KEY_BY_CODE), 103)
 
         for code_idx in range(0x41, 0x5B):
             code = f"Key{chr(code_idx)}"
@@ -125,13 +127,51 @@ class DesktopPetCoreTests(unittest.TestCase):
         for ctrl in (
             "Escape",
             "Tab",
+            "CapsLock",
             "ShiftLeft",
+            "ShiftRight",
             "ControlLeft",
+            "ControlRight",
             "AltLeft",
+            "AltRight",
+            "MetaLeft",
+            "MetaRight",
+            "ContextMenu",
             "Space",
             "Enter",
             "Backspace",
             "Slash",
+            "Backquote",
+            "Minus",
+            "Equal",
+            "BracketLeft",
+            "BracketRight",
+            "Backslash",
+            "Semicolon",
+            "Quote",
+            "Comma",
+            "Period",
+            "PrintScreen",
+            "ScrollLock",
+            "Pause",
+            "Insert",
+            "Home",
+            "PageUp",
+            "Delete",
+            "End",
+            "PageDown",
+            "ArrowUp",
+            "ArrowDown",
+            "ArrowLeft",
+            "ArrowRight",
+            "NumLock",
+            "NumpadDivide",
+            "NumpadMultiply",
+            "NumpadSubtract",
+            "NumpadAdd",
+            "NumpadDecimal",
+            *(f"F{i}" for i in range(1, 13)),
+            *(f"Numpad{i}" for i in range(10)),
         ):
             self.assertIn(ctrl, DESK_KEY_BY_CODE)
 
@@ -336,11 +376,11 @@ class DesktopPetCoreTests(unittest.TestCase):
         self.assertEqual(f_sit["entrance_phase"], "sit_bounce")
         self.assertLess(sim.chair_bounce_spring.pos, 0.0)
 
-        # Advance past 2.75s -> zoom_in -> camera switches to half
+        # Advance past 2.75s -> zoom_in -> default entrance keeps full-body framing
         for _ in range(14):
             f_zoom = sim.step(0.05)
         self.assertEqual(f_zoom["entrance_phase"], "zoom_in")
-        self.assertEqual(sim.camera_preset, "half")
+        self.assertEqual(sim.camera_preset, "full")
 
         # Advance past 3.65s -> live
         for _ in range(20):
@@ -354,12 +394,24 @@ class DesktopPetCoreTests(unittest.TestCase):
         sim.set_entrance_snapshot("walk_in", 0.125)
         self.assertEqual(sim.entrance_phase, "walk_in")
         self.assertTrue(sim.cat_visible)
-        self.assertAlmostEqual(sim.entrance_hop_y, -abs(math.sin(0.125 * math.pi * 4.0)) * 26.0, places=1)
+        p_eff = (0.125 * 1.49) / 1.50
+        ease_snap = 1.0 - (1.0 - p_eff) ** 3
+        stride_snap = ((360.0 * ease_snap) / 48.0) * math.pi
+        expected_hop = -(math.sin(stride_snap) ** 2) * 14.0 * math.sin(p_eff * math.pi)
+        self.assertAlmostEqual(sim.entrance_hop_y, expected_hop, places=1)
+        self.assertAlmostEqual(sim.walk_stride_phase, stride_snap, places=3)
         sim.set_entrance_snapshot("empty_chair", 0.5)
         self.assertFalse(sim.cat_visible)
         sim.skip_entrance()
         self.assertEqual(sim.entrance_phase, "live")
         self.assertTrue(sim.cat_visible)
+        # Explicit end_preset="half" still honors user's chosen framing on replay
+        sim.start_entrance(end_preset="half")
+        for _ in range(60):
+            sim.step(0.05)
+        self.assertEqual(sim.entrance_phase, "zoom_in")
+        self.assertEqual(sim.camera_preset, "half")
+        sim.skip_entrance()
 
     def test_milestone_stages_sync_and_evolution_flash(self) -> None:
         self.assertEqual([s["id"] for s in MILESTONE_STAGES], [4])
@@ -536,7 +588,8 @@ class DesktopPetCoreTests(unittest.TestCase):
         from pet_core import is_allowed_key_poll_foreground
         self.assertTrue(is_allowed_key_poll_foreground(1, "Workspace", 100, own_pid=999, proc_name="Antigravity.exe"))
         self.assertTrue(is_allowed_key_poll_foreground(1, "main.py", 101, own_pid=999, proc_name="Code"))
-        self.assertTrue(is_allowed_key_poll_foreground(1, "Antigravity - Editor", 102, own_pid=999, proc_name="electron"))
+        self.assertTrue(is_allowed_key_poll_foreground(1, "Editor - Antigravity", 102, own_pid=999, proc_name="electron"))
+        self.assertFalse(is_allowed_key_poll_foreground(1, "Antigravity - Editor", 102, own_pid=999, proc_name="electron"))
         self.assertFalse(is_allowed_key_poll_foreground(1, "Slack", 103, own_pid=999, proc_name="electron"))
         self.assertFalse(is_allowed_key_poll_foreground(1, "1Password - Antigravity", 104, own_pid=999, proc_name="chrome"))
         self.assertFalse(is_allowed_key_poll_foreground(1, "Notepad", 105, own_pid=999, proc_name="notepad"))
@@ -653,9 +706,10 @@ class DesktopPetCoreTests(unittest.TestCase):
         self.assertFalse(f_idle["right_down"])
 
         sim.apply_extended_pressed_codes({"KeyA"})
-        f_left = sim.step(0.016)
-        self.assertTrue(f_left["left_down"])
-        self.assertFalse(f_left["right_down"])
+        f_key_a = sim.step(0.016)
+        # On 180°-flipped starry-dress deck, KeyA sits on viewer-RIGHT (her anatomical left hand)
+        self.assertFalse(f_key_a["left_down"])
+        self.assertTrue(f_key_a["right_down"])
 
         sim.apply_extended_pressed_codes(set())
         for _ in range(5):
@@ -663,10 +717,25 @@ class DesktopPetCoreTests(unittest.TestCase):
         self.assertFalse(f_rel_left["left_down"])
         self.assertFalse(f_rel_left["right_down"])
 
+        sim.apply_extended_pressed_codes({"KeyL"})
+        f_key_l = sim.step(0.016)
+        # Standard touch-typing on 180°-flipped deck: J/K/L/H/Y/U/I/N/M/6/7/8 belong to character's RIGHT hand (viewer-LEFT)
+        self.assertTrue(f_key_l["left_down"])
+        self.assertFalse(f_key_l["right_down"])
+
         sim.apply_extended_pressed_codes({"KeyJ"})
-        f_right = sim.step(0.016)
-        self.assertFalse(f_right["left_down"])
-        self.assertTrue(f_right["right_down"])
+        f_key_j = sim.step(0.016)
+        self.assertTrue(f_key_j["left_down"])
+        self.assertFalse(f_key_j["right_down"])
+
+        sim.apply_extended_pressed_codes(set())
+        for _ in range(5):
+            sim.step(0.05)
+
+        sim.apply_extended_pressed_codes({"KeyF"})
+        f_key_f = sim.step(0.016)
+        self.assertFalse(f_key_f["left_down"])
+        self.assertTrue(f_key_f["right_down"])
 
         sim.apply_extended_pressed_codes(set())
         for _ in range(5):
@@ -782,7 +851,7 @@ class DesktopPetCoreTests(unittest.TestCase):
                 logo_path=str(avatar_path),
             )
             self.assertIsNotNone(popup._logo_pixmap)
-            self.assertIsNone(popup._svg_renderer)
+            self.assertFalse(hasattr(popup, "_svg_renderer"))
 
             png_out = tmp_dir / "bubble-avatar-qa.png"
             popup.render_to_file(png_out)
@@ -792,15 +861,18 @@ class DesktopPetCoreTests(unittest.TestCase):
                 # Badge center in 2x DPR (card.left=10 + 16 + 24 = 50 -> 100px, center y=68 -> 136px)
                 self.assertGreater(card_im.getpixel((100, 136))[3], 200)
 
-            svg_logo = PLUGIN_ROOT / "assets" / "logo.svg"
+            svg_logo = tmp_dir / "test-logo.svg"
+            svg_logo.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><circle cx="64" cy="64" r="56" fill="#F5F3FF"/></svg>',
+                encoding="utf-8",
+            )
             popup_svg = QuotaBubblePopup(
-                title="SVG fallback",
-                message="SVG check",
+                title="SVG rejected",
+                message="Zero SVG check",
                 kind="bonus",
                 logo_path=str(svg_logo),
             )
-            self.assertIsNone(popup_svg._logo_pixmap)
-            self.assertIsNotNone(popup_svg._svg_renderer)
+            self.assertFalse(hasattr(popup_svg, "_svg_renderer"))
 
     def test_v10_compact_perch_and_16_idle_micro_actions(self) -> None:
         self.assertNotIn("compact_perch", VALID_FRAMINGS)
@@ -811,6 +883,14 @@ class DesktopPetCoreTests(unittest.TestCase):
             cfg_path.write_text(json.dumps({"framing": "compact_perch", "scale": 1.1, "scale_110_migrated": True}), encoding="utf-8")
             migrated_store = PetConfigStore(cfg_path)
             self.assertEqual(migrated_store.state["framing"], "full")
+            # One-shot migration recovers configs poisoned to "half" by old entrance zoom_in
+            half_path = Path(tmp) / "legacy-half.json"
+            half_path.write_text(json.dumps({"framing": "half", "scale": 0.9, "scale_09_migrated": True}), encoding="utf-8")
+            half_migrated = PetConfigStore(half_path)
+            self.assertEqual(half_migrated.state["framing"], "full")
+            self.assertTrue(half_migrated.state["framing_full_migrated"])
+            half_migrated.update({"framing": "half"})
+            self.assertEqual(PetConfigStore(half_path).state["framing"], "half")
 
         expected_ids = (
             "stretch_yawn",
@@ -867,9 +947,26 @@ class DesktopPetCoreTests(unittest.TestCase):
         self.assertGreater(f_tea["idle_gesture_r"], 0.5)
         self.assertEqual(f_tea["idle_gesture_l"], 0.0)
 
-        f_peek = run_to_mid("peek_master", 3.2)
-        self.assertGreater(f_peek["wink_r"], 0.5)
-        self.assertGreater(f_peek["idle_gesture_r"], 0.5)
+        # peek_master is strictly sequential: head tilt first (p < 0.45), then wink + wink~~~ particle (p >= 0.45)
+        sim.trigger_idle_action("peek_master", whisper=False)
+        f_peek_tilt = {}
+        f_peek_wink = {}
+        saw_wink_particle = False
+        for _ in range(60):
+            fr_pm = sim.step(0.04)
+            if 0.20 <= fr_pm["idle_action_progress"] <= 0.36:
+                f_peek_tilt = fr_pm
+            if 0.58 <= fr_pm["idle_action_progress"] <= 0.72:
+                f_peek_wink = fr_pm
+            if any(tp.get("kind") == "wink_text" and tp.get("text") == "wink~~~" for tp in fr_pm.get("transition_particles") or []):
+                saw_wink_particle = True
+        self.assertTrue(f_peek_tilt)
+        self.assertEqual(f_peek_tilt["wink_r"], 0.0)
+        self.assertGreater(abs(f_peek_tilt["head_rot_deg"]), 2.0)
+        self.assertTrue(f_peek_wink)
+        self.assertGreater(f_peek_wink["wink_r"], 0.5)
+        self.assertGreater(f_peek_wink["idle_gesture_r"], 0.5)
+        self.assertTrue(saw_wink_particle)
 
         sim.set_compact_perch(True)
         f_perch = sim.step(0.05)
@@ -938,8 +1035,9 @@ class DesktopPetCoreTests(unittest.TestCase):
             f_walk = sim.step(0.05)
         self.assertEqual(f_walk["entrance_phase"], "walk_in")
         self.assertGreater(abs(f_walk["hip_sway"]) + abs(f_walk["arm_swing"]), 0.1)
-        self.assertGreaterEqual(f_walk["walk_stride_phase"], 0.0)
-        self.assertLess(f_walk["walk_stride_phase"], 1.0)
+        expected_dist = 360.0 - f_walk["entrance_offset_x"]
+        self.assertAlmostEqual(f_walk["walk_stride_phase"], (expected_dist / 48.0) * math.pi, places=2)
+        self.assertGreater(f_walk["walk_stride_phase"], 0.0)
         sim.skip_entrance()
 
         # 5-node tail_chain & 3-joint arms
@@ -1094,10 +1192,12 @@ class DesktopPetCoreTests(unittest.TestCase):
         self.assertFalse(frame["use_articulated_hands"])
         self.assertTrue(frame["is_hybrid_v6"])
 
-        # Synthetic pose_* layers verify compact_perch omits desk-resting poses and clips pose_cute_fists above deskCutY
+        # Synthetic pose_* layers verify mouse-covering pose_left_tap emits in full & omits in compact_perch,
+        # narrow JK-style pose_left_tap (xEnd < 800) is suppressed, and pose_cute_fists clips above deskCutY
         synth_manifest = copy.deepcopy(manifest)
+        synth_manifest["materialProfile"] = {"paintedMouse": True}
         desk_cut_y = float((synth_manifest.get("geometry") or {}).get("deskCutY", 720.0))
-        synth_manifest["layers"]["pose_left_tap"] = {"atlas": [0, 0, 120, 120], "orig": [260, 620, 200, 180]}
+        synth_manifest["layers"]["pose_left_tap"] = {"atlas": [0, 0, 120, 120], "orig": [600, 620, 260, 180]}
         synth_manifest["layers"]["pose_cute_fists"] = {"atlas": [0, 0, 120, 120], "orig": [340, 480, 320, 320]}
         synth_deformer = ArtMeshDeformer(synth_manifest)
 
@@ -1107,6 +1207,12 @@ class DesktopPetCoreTests(unittest.TestCase):
         self.assertIn("pose_left_tap", [m[0] for m in passes_tap_full["after_eyes_meshes"]])
         passes_tap_perch = synth_deformer.build_render_passes(frame_tap, compact_perch=True)
         self.assertNotIn("pose_left_tap", [m[0] for m in passes_tap_perch["after_eyes_meshes"]])
+
+        narrow_manifest = copy.deepcopy(synth_manifest)
+        narrow_manifest["layers"]["pose_left_tap"] = {"atlas": [0, 0, 120, 120], "orig": [559, 620, 111, 180]}
+        narrow_deformer = ArtMeshDeformer(narrow_manifest)
+        passes_narrow = narrow_deformer.build_render_passes(frame_tap, compact_perch=False)
+        self.assertNotIn("pose_left_tap", [m[0] for m in passes_narrow["after_eyes_meshes"]])
 
         frame_fists = dict(frame)
         self.assertAlmostEqual(float((frame_fists.get("milestone") or {}).get("body_scale", 0.0)), 1.0, places=4)
@@ -1135,7 +1241,6 @@ class DesktopPetCoreTests(unittest.TestCase):
 
         fake_hand_calls = 0
         orig_fns = (
-            pet_overlays._paint_cel_anime_arm,
             pet_overlays._paint_articulated_hand,
             pet_overlays._paint_cute_fists,
             pet_overlays._paint_extended_grasp_arm,
@@ -1146,7 +1251,6 @@ class DesktopPetCoreTests(unittest.TestCase):
             fake_hand_calls += 1
 
         try:
-            pet_overlays._paint_cel_anime_arm = _count_fake
             pet_overlays._paint_articulated_hand = _count_fake
             pet_overlays._paint_cute_fists = _count_fake
             pet_overlays._paint_extended_grasp_arm = _count_fake
@@ -1225,7 +1329,6 @@ class DesktopPetCoreTests(unittest.TestCase):
             self.assertEqual(fake_hand_calls, 0)
         finally:
             (
-                pet_overlays._paint_cel_anime_arm,
                 pet_overlays._paint_articulated_hand,
                 pet_overlays._paint_cute_fists,
                 pet_overlays._paint_extended_grasp_arm,
@@ -1300,12 +1403,17 @@ class DesktopPetCoreTests(unittest.TestCase):
             events_path = tmp_dir / "task-events.json"
             events_path.write_text("{corrupt", encoding="utf-8")
 
-            win = GeminiCatPetWindow(
-                config_store=cfg,
-                task_events_path=events_path,
-                enable_global_hooks=False,
-                skip_entrance=True,
-            )
+            with (
+                patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": str(tmp_dir)}),
+                self.assertLogs("gemini_cat.pet", level="WARNING") as init_logs,
+            ):
+                win = GeminiCatPetWindow(
+                    config_store=cfg,
+                    task_events_path=events_path,
+                    enable_global_hooks=False,
+                    skip_entrance=True,
+                )
+            self.assertTrue(any("Failed to load initial task event" in m for m in init_logs.output))
             try:
                 self.assertGreaterEqual(GeminiCatPetWindow.BASE_SQUEEZE_H, 136)
                 self.assertAlmostEqual(win.scale_factor, 1.18, places=2)
@@ -1379,7 +1487,7 @@ class DesktopPetCoreTests(unittest.TestCase):
             _ = app
 
     def test_v6_no_sleeve_swap_middle_reach_and_contact_gated_key_anim(self) -> None:
-        from pet_core import get_keycap_stage_pos
+        from pet_core import get_keycap_stage_pos, resolve_desk_keys
         import numpy as np
 
         manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
@@ -1402,42 +1510,89 @@ class DesktopPetCoreTests(unittest.TestCase):
         _, poses = deformer._compute_v6_active_layers(
             f_pnc, deformer._layer_grids, hide_desk_chair=False, walking_in=False, compact_perch=False
         )
-        self.assertEqual([pn for pn, _ in poses if pn in ("pose_left_tap", "pose_right_tap")], ["pose_left_tap"])
+        # Unified standalone mouse mode (paintedMouse=False) suppresses pose_left_tap & uses idle_hand_R -> standalone mouse
+        self.assertEqual([pn for pn, _ in poses if pn in ("pose_left_tap", "pose_right_tap")], [])
+        smx, smy = deformer._standalone_mouse_target(f_pnc)
+        self.assertTrue(752.0 <= smx <= 824.0 and 770.0 <= smy <= 842.0, f"Standalone mouse out of range: {(smx, smy)}")
 
-        # 2. Middle-key reach lands accurately across both hands + masks torso outer sleeve
-        for code in ("KeyG", "KeyT", "KeyB", "KeyH", "Space"):
+        # 2. Direct 1:1 keycap landing within ergonomic bounds (zero tanh mismatch or torn shoulder)
+        desk_keys = resolve_desk_keys(manifest)
+        for code in ("KeyA", "KeyW", "KeyE", "KeyF", "KeyG", "Digit5", "Digit6", "KeyY", "KeyH", "KeyJ", "KeyK", "KeyL", "Space", "Enter", "Backspace", "Backquote", "Equal", "Escape"):
             s = RigSimulation(manifest)
             s.skip_entrance()
             s.apply_extended_pressed_codes({code})
-            for _ in range(30):
+            for _ in range(35):
                 fk = s.step(0.02)
             side = "R" if fk["right_down"] else "L"
-            tip_rest = (365.0, 766.5) if side == "L" else (621.0, 767.0)
-            def_tip = deformer._deform_v6_sleeve(
-                side, np.array([tip_rest], dtype=np.float32), fk, layer_name=f"idle_hand_{side}"
+            raw_tr = (manifest.get("armKinematics") or {}).get(side, {}).get("tipRest")
+            tip_rest = (
+                (float(raw_tr[0]), float(raw_tr[1]))
+                if isinstance(raw_tr, (list, tuple)) and len(raw_tr) >= 2
+                else ((366.0, 789.0) if side == "L" else (620.0, 788.0))
             )
-            kx, ky = get_keycap_stage_pos(quad, code, "right" if side == "R" else "left")
-            self.assertLess(abs(float(def_tip[0, 0]) - kx), 3.0, f"{code} horizontal tip miss")
-            self.assertLess(abs(float(def_tip[0, 1]) - ky), 7.0, f"{code} vertical tip miss")
-            if code == "KeyG":
-                passes = deformer.build_render_passes(fk)
-                back_va = passes.get("back_v_alphas") or {}
-                torso_idx = next(i for i, row in enumerate(passes["back_meshes"]) if row[0] == "torso_body")
-                self.assertIn(torso_idx, back_va)
-                self.assertLess(float(np.min(back_va[torso_idx])), 0.25)
+            raw_grid = deformer._layer_grids[f"idle_hand_{side}"][0]
+            full_pts = np.vstack([raw_grid, np.array([tip_rest], dtype=np.float32)])
+            def_full = deformer._deform_v6_sleeve(side, full_pts, fk, layer_name=f"idle_hand_{side}")
+            def_tip = def_full[-1:]
+            lp, rp = fk["left_arm_pose"], fk["right_arm_pose"]
+            self.assertGreater(fk["key_press_anim"].get(code, 0.0), 0.9, f"{code} keycap must illuminate")
+            kx, ky = get_keycap_stage_pos(quad, code, "right" if side == "R" else "left", desk_keys=desk_keys)
+            exp_x = tip_rest[0] + max(-128.0 if side == "L" else -125.0, min(204.0 if side == "L" else 128.0, kx - tip_rest[0]))
+            exp_y = tip_rest[1] + max(-14.0, min(74.0, ky - tip_rest[1]))
+            err_px = ((float(def_tip[0, 0]) - exp_x) ** 2 + (float(def_tip[0, 1]) - exp_y) ** 2) ** 0.5
+            self.assertLessEqual(err_px, 6.0, f"{code} fingertip error {err_px:.2f}px > 6px")
+            # Shoulder top stays pinned cleanly relative to torso (zero tear on full mesh)
+            top_mask = full_pts[:, 1] <= float(manifest["layers"][f"idle_hand_{side}"]["orig"][1]) + 1.0
+            sh_pts = full_pts[top_mask]
+            def_sh = def_full[top_mask]
+            btx_e = float(fk.get("body_tx", 0.0)) * 0.65
+            bty_e = float(fk.get("body_ty", 0.0)) * 0.70
+            exp_sh = deformer._apply_body_scale_and_squash(sh_pts + np.array([[btx_e, bty_e]], dtype=np.float32), fk)
+            sh_disp = float(np.max(np.hypot(def_sh[:, 0] - exp_sh[:, 0], def_sh[:, 1] - exp_sh[:, 1])))
+            self.assertLessEqual(sh_disp, 1.0, f"{code} shoulder tore by {sh_disp:.2f}px relative to torso")
+            self.assertLessEqual(float(lp["target_x"]) - 366.0, 210.0, f"{code} left arm out of bounds (right)")
+            self.assertGreaterEqual(float(lp["target_x"]) - 366.0, -132.0, f"{code} left arm out of bounds (left)")
+            self.assertLessEqual(abs(float(rp["target_x"]) - 620.0), 132.0, f"{code} right arm out of bounds")
 
-        # 3. Quick 60ms tap on KeyG: no premature frame-0 glow, no snap-back mid-tap
+        # 3. Quick 60ms tap on far key (KeyH): lights up promptly and stays smooth during rapid "hello world\n"
         qt = RigSimulation(manifest)
         qt.skip_entrance()
-        qt.apply_extended_pressed_codes({"KeyG"})
+        qt.apply_extended_pressed_codes({"KeyH"})
         f1 = qt.step(0.02)
-        self.assertLess(f1["key_press_anim"].get("KeyG", 0.0), 0.1)
+        self.assertGreater(f1["key_press_anim"].get("KeyH", 0.0), 0.5)
         qt.step(0.02)
         qt.step(0.02)
         qt.apply_extended_pressed_codes(set())
-        f4 = qt.step(0.02)
-        self.assertGreater(f4["left_arm_pose"]["target_x"], 460.0)
-        self.assertGreater(f4["key_press_anim"].get("KeyG", 0.0), 0.5)
+        for _ in range(4):
+            qt.step(0.02)
+        f8 = qt.step(0.02)
+        # Standard touch-typing: KeyH (x=543.3) belongs to character's RIGHT hand (viewer-LEFT moving right from 366)
+        self.assertGreater(f8["left_arm_pose"]["target_x"], 420.0)
+        self.assertLessEqual(f8["left_arm_pose"]["target_x"], 550.0)
+        self.assertGreater(f8["key_press_anim"].get("KeyH", 0.0), 0.5)
+
+        seq_sim = RigSimulation(manifest)
+        seq_sim.skip_entrance()
+        prev_l = prev_r = None
+        min_gap = 9999.0
+        max_step = 0.0
+        phrase = ["KeyH", "KeyE", "KeyL", "KeyL", "KeyO", "Space", "KeyW", "KeyO", "KeyR", "KeyL", "KeyD", "Enter"]
+        for code in phrase:
+            seq_sim.apply_extended_pressed_codes({code})
+            for _ in range(3):
+                fs = seq_sim.step(0.02)
+                lx, ly = float(fs["left_arm_pose"]["target_x"]), float(fs["left_arm_pose"]["target_y"])
+                rx, ry = float(fs["right_arm_pose"]["target_x"]), float(fs["right_arm_pose"]["target_y"])
+                min_gap = min(min_gap, rx - lx)
+                if prev_l is not None and prev_r is not None:
+                    step_l = ((lx - prev_l[0]) ** 2 + (ly - prev_l[1]) ** 2) ** 0.5
+                    step_r = ((rx - prev_r[0]) ** 2 + (ry - prev_r[1]) ** 2) ** 0.5
+                    max_step = max(max_step, step_l, step_r)
+                prev_l, prev_r = (lx, ly), (rx, ry)
+            seq_sim.apply_extended_pressed_codes(set())
+            seq_sim.step(0.02)
+        self.assertGreaterEqual(min_gap, 40.0, f"Rapid typing min wrist gap collapsed: {min_gap:.1f}px")
+        self.assertLess(max_step, 40.0, f"Rapid typing jumped too fast in 20ms frame: {max_step:.1f}px")
 
     def test_opt_in_owner_style_persona_md_and_no_row1_listener_pill(self) -> None:
         from PyQt6.QtCore import QRectF
@@ -1552,7 +1707,10 @@ class DesktopPetCoreTests(unittest.TestCase):
 
         # 1) Non-focus-stealing window flags & attributes on GeminiCatPetWindow
         app = QApplication.instance() or QApplication([])
-        with tempfile.TemporaryDirectory() as tmp:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": tmp}),
+        ):
             cfg = PetConfigStore(Path(tmp) / "pet-state.json")
             win = gemini_cat_pet.GeminiCatPetWindow(
                 config_store=cfg,
@@ -1641,7 +1799,7 @@ class DesktopPetCoreTests(unittest.TestCase):
         self.assertEqual(r5["progress"], 1.0)
 
         with tempfile.TemporaryDirectory() as tmp:
-            tracker = TypingStatsTracker(Path(tmp) / "typing.json")
+            tracker = TypingStatsTracker(data_dir=Path(tmp))
             popup = pet_overlays_hud.TypingStatsPopup(tracker, language="zh")
             try:
                 popup.refresh_stats("zh", lifetime_tokens=700_000)
@@ -1650,6 +1808,775 @@ class DesktopPetCoreTests(unittest.TestCase):
             finally:
                 popup.close()
         _ = (app, pet_menu)
+
+    def test_v12_actions_wardrobe_and_roam_walker(self) -> None:
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QApplication, QMenu
+        from pet_core import (
+            ACTION_FRAME_FOR_EVENT,
+            ACTION_FRAME_FOR_IDLE_ACTION,
+            load_outfit_manifest,
+            normalize_outfit_id,
+        )
+        from pet_roam_window import RoamWalkerWindow
+        from pet_wardrobe import WardrobeGalleryAction, _OutfitPortraitCard
+
+        self.assertEqual(normalize_outfit_id("starry-jk"), "starry-jk")
+        self.assertEqual(normalize_outfit_id("../bad"), "starry-dress")
+
+        # All mapped starry-dress seated action frames must exist on disk (0 pending exemptions!)
+        action_dir = PLUGIN_ROOT / "media" / "actions" / "starry-dress"
+        for key in set(ACTION_FRAME_FOR_IDLE_ACTION.values()) | set(ACTION_FRAME_FOR_EVENT.values()):
+            self.assertTrue((action_dir / f"{key}.webp").exists(), f"Missing {key}.webp")
+        # Shipped #34/#42 roam & prop assets must all exist on disk (no longer exempted)
+        for shipped in (
+            action_dir / "roam_crawl_back-a.webp",
+            action_dir / "roam_crawl_back-b.webp",
+            action_dir / "roam_turn_hold.webp",
+            PLUGIN_ROOT / "media" / "prop-stray-star.webp",
+        ):
+            self.assertTrue(shipped.exists(), f"Missing shipped asset {shipped}")
+        # Verify back-facing crawl alternates roam_crawl_back-a <-> roam_crawl_back-b cleanly
+        rw_check = RoamWalkerWindow(plugin_root=PLUGIN_ROOT)
+        try:
+            self.assertEqual(rw_check._resolve_crawl_frame_key("starry-dress", 0.0), "roam_crawl_back-a")
+            self.assertEqual(rw_check._resolve_crawl_frame_key("starry-dress", 3.2), "roam_crawl_back-b")
+            self.assertTrue(rw_check.start_composer_crawl(start_pt=(400, 100), dest_pt=(400, 400), word="star", outfit="starry-dress"))
+            rw_check._apply_elapsed(rw_check._plan["t1"] + 0.1)
+            self.assertEqual(rw_check.phase, "return_turn_hold")
+            self.assertEqual(rw_check._active_frame_key, "roam_turn_hold")
+            rw_check.cancel_and_return(immediate=True)
+        finally:
+            rw_check.close()
+
+        oman = load_outfit_manifest(PLUGIN_ROOT)
+        by_id = {o["id"]: o for o in oman["outfits"]}
+        self.assertIn("starry-dress", by_id)
+        self.assertIn("starry-jk", by_id)
+        self.assertTrue((PLUGIN_ROOT / "media" / by_id["starry-dress"]["portraitUrl"]).exists())
+        self.assertTrue((PLUGIN_ROOT / "media" / by_id["starry-jk"]["portraitUrl"]).exists())
+
+        manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
+        sim = RigSimulation(manifest)
+        sim.skip_entrance()
+        sim.trigger_event_pose("headpat", 2.0)
+        self.assertEqual(sim.event_pose_key, "pose_groom_paw")
+        frame = {}
+        for _ in range(18):
+            frame = sim.step(0.05)
+        self.assertTrue(frame["action_pose_key"])
+        self.assertGreater(frame["action_pose_mix"], 0.3)
+        # Verify _has_action_sprite honors active outfit_id (starry-jk has no Batch-4 poses yet)
+        sim.set_outfit_id("starry-dress")
+        self.assertTrue(sim._has_action_sprite("pose_peek_tilt"))
+        self.assertTrue(sim._has_action_sprite("pose_peek_wink"))
+        self.assertTrue(sim._has_action_sprite("pose_ear_radar"))
+        self.assertTrue(sim._has_action_sprite("pose_count_stars"))
+        self.assertTrue(sim._has_action_sprite("pose_double_blink"))
+        sim.set_outfit_id("starry-jk")
+        self.assertFalse(sim._has_action_sprite("pose_peek_tilt"))
+        self.assertFalse(sim._has_action_sprite("pose_double_blink"))
+        sim.set_outfit_id("starry-dress")
+
+        sim.set_roaming_away(True)
+        self.assertTrue(sim.step(0.016)["roaming_away"])
+        sim.trigger_idle_action("tea_sip")
+        self.assertEqual(sim.idle_action, "none")
+        sim.set_roaming_away(False)
+
+        app = QApplication.instance() or QApplication([])
+        walker = RoamWalkerWindow(plugin_root=PLUGIN_ROOT)
+        try:
+            flags = walker.windowFlags()
+            self.assertTrue(bool(flags & Qt.WindowType.WindowDoesNotAcceptFocus))
+            self.assertTrue(bool(flags & Qt.WindowType.WindowTransparentForInput))
+            # No cross-outfit fallback: starry-jk loads its own roam_walk-a and returns None for missing keys
+            jk_pm, _, _ = walker._load_frame("starry-jk", "roam_walk-a")
+            self.assertIsNotNone(jk_pm)
+            jk_missing, _, _ = walker._load_frame("starry-jk", "roam_nonexistent_probe")
+            self.assertIsNone(jk_missing)
+            # And unknown/missing seated pose must not borrow another outfit's frame
+            jk_unbuilt_pose, _, _ = walker._load_frame("starry-jk", "pose_nonexistent_probe")
+            self.assertIsNone(jk_unbuilt_pose)
+            walker.set_snapshot(outfit="starry-dress", frame_key="roam_stretch", phase="arrive_action", bubble_text="伸懒腰~")
+            self.assertEqual(walker.phase, "arrive_action")
+        finally:
+            walker.close()
+
+        menu = QMenu()
+        try:
+            picked: list[str] = []
+            act = WardrobeGalleryAction(menu, plugin_root=PLUGIN_ROOT, current_outfit="starry-dress", lang="zh", on_select=picked.append)
+            menu.addAction(act)
+            cards = act.defaultWidget().findChildren(_OutfitPortraitCard)
+            self.assertEqual(len(cards), 2)
+            for c in cards:
+                self.assertIsNotNone(c._pixmap, f"Missing portrait pixmap for {c.outfit_id}")
+        finally:
+            menu.close()
+        _ = app
+
+    def test_owner_machine_gate_and_cross_runtime_parity(self) -> None:
+        import os
+        import re
+        from unittest import mock
+        import pet_owner_machine as pom
+
+        mjs_path = PLUGIN_ROOT / "sidecar" / "ownerMachine.mjs"
+        mjs_text = mjs_text_raw = mjs_path.read_text(encoding="utf-8")
+        salt_m = re.search(r"OWNER_MACHINE_SALT\s*=\s*'([^']+)'", mjs_text)
+        hash_m = re.search(r"OWNER_MACHINE_HASH\s*=\s*'([^']+)'", mjs_text)
+        self.assertIsNotNone(salt_m)
+        self.assertIsNotNone(hash_m)
+        self.assertEqual(pom.OWNER_MACHINE_SALT, salt_m.group(1))
+        self.assertEqual(pom.OWNER_MACHINE_HASH, hash_m.group(1))
+
+        # Matching mock tuple against patched digest -> True
+        fake_digest = pom.compute_owner_fingerprint(
+            platform="win32",
+            machine_guid="00000000-1111-2222-3333-444444444444",
+            hostname="Sample-PC",
+            username="SampleUser",
+        )
+        self.assertTrue(fake_digest)
+        with mock.patch.object(pom, "OWNER_MACHINE_HASH", fake_digest):
+            self.assertTrue(pom.is_owner_machine(
+                platform="win32",
+                read_machine_guid=lambda: "00000000-1111-2222-3333-444444444444",
+                hostname="sample-pc",
+                username="SAMPLEUSER",
+            ))
+            # Wrong guid / host / user -> False
+            self.assertFalse(pom.is_owner_machine(
+                platform="win32",
+                read_machine_guid=lambda: "99999999-1111-2222-3333-444444444444",
+                hostname="sample-pc",
+                username="sampleuser",
+            ))
+            self.assertFalse(pom.is_owner_machine(
+                platform="win32",
+                read_machine_guid=lambda: "00000000-1111-2222-3333-444444444444",
+                hostname="other-pc",
+                username="sampleuser",
+            ))
+            self.assertFalse(pom.is_owner_machine(
+                platform="win32",
+                read_machine_guid=lambda: "00000000-1111-2222-3333-444444444444",
+                hostname="sample-pc",
+                username="other-user",
+            ))
+            # Empty fields / thrown exception / non-Windows -> False
+            self.assertFalse(pom.is_owner_machine(
+                platform="win32",
+                read_machine_guid=lambda: "",
+                hostname="sample-pc",
+                username="sampleuser",
+            ))
+            def _boom() -> str:
+                raise OSError("registry denied")
+            self.assertFalse(pom.is_owner_machine(
+                platform="win32",
+                read_machine_guid=_boom,
+                hostname="sample-pc",
+                username="sampleuser",
+            ))
+            self.assertFalse(pom.is_owner_machine(
+                platform="darwin",
+                read_machine_guid=lambda: "00000000-1111-2222-3333-444444444444",
+                hostname="sample-pc",
+                username="sampleuser",
+            ))
+            # Env bypass vars must never unlock
+            with mock.patch.dict(os.environ, {"GCP_DEBUG": "1", "GCP_OWNER_DEBUG": "1"}):
+                self.assertFalse(pom.is_owner_machine(
+                    platform="win32",
+                    read_machine_guid=lambda: "wrong-guid",
+                    hostname="sample-pc",
+                    username="sampleuser",
+                ))
+
+        # Zero plaintext owner identifier literals in source or this test file
+        live_guid = pom.read_windows_machine_guid()
+        live_host = __import__("socket").gethostname().strip().lower()
+        live_user = os.environ.get("USERNAME", "").strip().lower()
+        py_src = (PLUGIN_ROOT / "desktop" / "pet_owner_machine.py").read_text(encoding="utf-8").lower()
+        test_src = Path(__file__).read_text(encoding="utf-8").lower()
+        for secret in (live_guid.lower(), live_host, live_user):
+            if secret and len(secret) >= 3:
+                self.assertNotIn(secret, py_src)
+                self.assertNotIn(secret, test_src)
+                self.assertNotIn(secret, mjs_text_raw.lower())
+
+    def test_debug_inspector_owner_gate_and_controls(self) -> None:
+        from PyQt6.QtWidgets import QApplication, QMenu
+        import pet_menu
+        from pet_debug_inspector import DebugInspectorPopup, toggle_debug_inspector_for
+
+        app = QApplication.instance() or QApplication([])
+        manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
+        sim = RigSimulation(manifest)
+        sim.skip_entrance()
+
+        class _StubWin:
+            def __init__(self, is_owner: bool) -> None:
+                self.is_owner_machine = is_owner
+                self.sim = sim
+                self.outfit = "starry-dress"
+                self.language = "zh"
+                self.locked = False
+                self.focus_mode = False
+                self.bubble_visible = False
+                self.framing = "half"
+                self.scale_factor = 0.9
+                self.key_hud_mode = "desk"
+                self.show_key_bubbles = True
+                self.show_key_heatmap = False
+                self.mouse_tracking = True
+                self.squeezed = False
+                self.auto_squeeze = True
+                self.auto_idle_roam = True
+                self.scene_override = "auto"
+                self.follow_antigravity = True
+                self.auto_hide_fullscreen = True
+                self._latest_frame = sim.step(0.016)
+                self._owner_style_payload = {}
+                self._debug_popup = None
+                self.quit_requested = type("_Sig", (), {"emit": lambda _s: None})()
+
+            def __getattr__(self, _name: str):
+                return lambda *a, **k: None
+
+            def is_owner_style_enabled(self) -> bool:
+                return False
+
+            def isVisible(self) -> bool:
+                return True
+
+            def _place_side_popup(self, pop, _w, _h) -> None:
+                pop.show()
+
+        def _collect_menu_texts(m: QMenu) -> list[str]:
+            out: list[str] = []
+            for act in m.actions():
+                if act.text():
+                    out.append(act.text())
+                if act.menu() is not None:
+                    out.extend(_collect_menu_texts(act.menu()))
+            return out
+
+        # Non-owner: menu entry hidden, toggle returns None, constructor raises
+        non_owner = _StubWin(False)
+        m_non = QMenu()
+        try:
+            pet_menu.populate_pet_context_menu(m_non, non_owner)
+            texts = _collect_menu_texts(m_non)
+            self.assertFalse(any("调试台" in t or "Debug Inspector" in t for t in texts))
+        finally:
+            m_non.close()
+        self.assertIsNone(toggle_debug_inspector_for(non_owner))
+        with self.assertRaises(PermissionError):
+            DebugInspectorPopup(non_owner, owner_verified=True)
+        with self.assertRaises(PermissionError):
+            DebugInspectorPopup(non_owner, owner_verified=False)
+
+        # Owner: menu entry present, popup lists all actions & runs lab controls
+        owner = _StubWin(True)
+        m_own = QMenu()
+        try:
+            pet_menu.populate_pet_context_menu(m_own, owner)
+            texts = _collect_menu_texts(m_own)
+            self.assertTrue(any("调试台" in t or "Debug Inspector" in t for t in texts))
+        finally:
+            m_own.close()
+        pop = toggle_debug_inspector_for(owner)
+        self.assertIsNotNone(pop)
+        try:
+            ids = set(pop.list_action_ids())
+            for req in (
+                "idle",
+                "rig:pose_left_tap",
+                "rig:pose_right_tap",
+                "rig:pose_cute_fists",
+                "pose_stretch_yawn",
+                "pose_desk_doze",
+                "pose_sip_tea",
+                "pose_chin_rest",
+                "pose_wave_hi",
+                "pose_groom_paw",
+                "pose_warm_paws",
+                "pose_tail_play",
+                "roam:roam_wave",
+                "roam:roam_pickup",
+                "idle:wipe_keyboard",
+                "event:part_ahoge",
+                "expr:happy",
+                "scene:academic",
+                "outfit:starry-jk",
+            ):
+                self.assertIn(req, ids)
+            pop.set_pair("pose_sip_tea", "pose_wave_hi")
+            pop.play_pair()
+            self.assertEqual(sim._active_action_pose_key, "pose_sip_tea")
+            pop.swap_pair()
+            self.assertEqual(pop._combo_a.currentData(), "pose_wave_hi")
+            self.assertEqual(pop._combo_b.currentData(), "pose_sip_tea")
+            pop.set_slow_mo(0.25)
+            self.assertEqual(sim.debug_time_scale, 0.25)
+            # Rebuilding rows must immediately hide & detach old row widgets (zero overlap at (0,0))
+            from PyQt6.QtCore import Qt as _Qt
+            from PyQt6.QtWidgets import QWidget as _QWidget
+            pop.refresh_catalog(force=True)
+            direct_rows = pop._list_host.findChildren(_QWidget, options=_Qt.FindChildOption.FindDirectChildrenOnly)
+            self.assertEqual(len(direct_rows), len(pop.list_action_ids()))
+            pop.reset_to_auto()
+            self.assertEqual(sim.debug_time_scale, 1.0)
+            self.assertFalse(sim.debug_preview_active)
+        finally:
+            pop.close()
+        _ = app
+
+    def test_zero_double_exposure_four_beat_transitions_and_manifest_parity(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from pet_core import ALL_ROAM_ACTION_SPECS, ROAM_ACTION_SPECS
+        from pet_mesh_renderer import CharacterStageRenderer
+        from pet_roam_window import RoamWalkerWindow
+
+        app = QApplication.instance() or QApplication([])
+        _ = app
+
+        # roam_wave present in stroll pool + all 11 canonical roam actions (incl. A8 crawl-back & turn-hold)
+        stroll_ids = {s["id"] for s in ROAM_ACTION_SPECS}
+        all_ids = {s["id"] for s in ALL_ROAM_ACTION_SPECS}
+        self.assertIn("roam_wave", stroll_ids)
+        self.assertIn("roam_pickup", all_ids)
+        self.assertIn("roam_crawl_back-a", all_ids)
+        self.assertIn("roam_crawl_back-b", all_ids)
+        self.assertIn("roam_turn_hold", all_ids)
+        self.assertEqual(len(all_ids), 11)
+
+        # Manifest-driven drawScale (no hardcoded 1.06)
+        renderer = CharacterStageRenderer(None, plugin_root=PLUGIN_ROOT)
+        renderer.set_outfit("starry-dress")
+        self.assertEqual(renderer._get_seated_action_meta("pose_stretch_yawn").get("drawScale"), 1.06)
+        walker = RoamWalkerWindow(plugin_root=PLUGIN_ROOT)
+        try:
+            self.assertEqual(walker._frame_draw_scale("starry-dress", "roam_pickup"), 0.74)
+            self.assertEqual(walker._frame_draw_scale("starry-jk", "roam_pickup"), 0.8)
+            self.assertEqual(walker._frame_draw_scale("starry-dress", "roam_nonexistent"), 1.0)
+        finally:
+            walker.close()
+
+        manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
+        deformer = ArtMeshDeformer(manifest)
+
+        # 1. desk -> pose: strictly binary action_pose_mix, 4-beat phases
+        sim = RigSimulation(manifest)
+        sim.skip_entrance()
+        sim.trigger_event_pose("headpat", 2.0)
+        phases_seen: set[str] = set()
+        for _ in range(30):
+            fr = sim.step(0.02)
+            self.assertIn(fr["action_pose_mix"], (0.0, 1.0))
+            phases_seen.add(fr["transition_telemetry"]["phase"])
+        self.assertIn("anticipation", phases_seen)
+        self.assertIn("overshoot", phases_seen)
+        self.assertEqual(fr["action_pose_key"], "pose_groom_paw")
+        self.assertEqual(fr["action_pose_mix"], 1.0)
+
+        # 2. pose A -> pose B: never flashes through desk rig (mix stays 1.0 throughout)
+        sim.start_debug_transition("pose_sip_tea", "pose_wave_hi", 120)
+        seen_keys: list[str | None] = []
+        seen_kinds: set[str] = set()
+        for _ in range(35):
+            fr = sim.step(0.02)
+            self.assertEqual(fr["action_pose_mix"], 1.0)
+            seen_keys.append(fr["action_pose_key"])
+            seen_kinds.add(fr["transition_telemetry"]["kind"])
+        self.assertIn("pose_sip_tea", seen_keys)
+        self.assertIn("pose_wave_hi", seen_keys)
+        self.assertNotIn(None, seen_keys)
+        self.assertIn("pose_to_pose", seen_kinds)
+
+        # 3. torso <-> cute_fists: mutually exclusive binary swap
+        self.assertEqual(deformer.resolve_v6_hybrid_alphas(manifest, [("pose_cute_fists", 0.4)]), (1.0, 1.0, 1.0))
+        self.assertEqual(deformer.resolve_v6_hybrid_alphas(manifest, [("pose_cute_fists", 0.6)]), (0.0, 0.0, 0.0))
+        sim_cf = RigSimulation(manifest)
+        sim_cf.skip_entrance()
+        sim_cf.trigger_cute_fist_pose(1.5)
+        for _ in range(25):
+            fr_cf = sim_cf.step(0.02)
+            self.assertIn(fr_cf["cute_fists_mix"], (0.0, 1.0))
+
+        # 4. expr A -> expr B: single-winner base expression under blink mask
+        avail = {"expr_happy_purr", "expr_sleepy", "expr_focus", "expr_blink"}
+        exprs, _ = deformer._compute_v6_active_layers(
+            {"expr_weights": {"expr_happy_purr": 0.8, "expr_sleepy": 0.6, "expr_blink": 0.0}},
+            avail,
+            hide_desk_chair=False,
+            walking_in=False,
+            compact_perch=False,
+        )
+        base_exprs = [e for e in exprs if e[0] != "expr_blink"]
+        self.assertEqual(base_exprs, [("expr_happy_purr", 1.0)])
+        sim_ex = RigSimulation(manifest)
+        sim_ex.skip_entrance()
+        sim_ex.set_expression("happy", 4.0)
+        max_blink = 0.0
+        for _ in range(15):
+            fr_ex = sim_ex.step(0.02)
+            active_base = [k for k, v in fr_ex["expr_weights"].items() if k != "expr_blink" and v > 0.0]
+            self.assertLessEqual(len(active_base), 1)
+            max_blink = max(max_blink, fr_ex["expr_weights"]["expr_blink"])
+        self.assertGreaterEqual(max_blink, 0.85)
+        self.assertEqual(fr_ex["expr_weights"]["expr_happy_purr"], 1.0)
+
+        # 5. mouse_grab midpoint binary swap
+        sim_mg = RigSimulation(manifest)
+        sim_mg.skip_entrance()
+        sim_mg.set_cursor_stage_target(800.0, 620.0)
+        for _ in range(20):
+            sim_mg.feed_cursor_motion(160.0, 80.0, 0.02)
+            fr_mg = sim_mg.step(0.02)
+            self.assertIn(fr_mg["mouse_grab_mix"], (0.0, 1.0))
+
+        # 6. roam return does not force unsqueezed pose_stretch_yawn
+        sim_rm = RigSimulation(manifest)
+        sim_rm.skip_entrance()
+        sim_rm.set_roaming_away(True)
+        sim_rm.set_roaming_away(False)
+        self.assertIsNone(sim_rm.event_pose_key)
+
+        # 7. outfit_switch 200ms subtle squat + blink quick-swap: zero flash curtain & callback runs once
+        calls: list[int] = []
+        sim_os = RigSimulation(manifest)
+        sim_os.skip_entrance()
+        sim_os.trigger_outfit_switch_transition(lambda: calls.append(1))
+        for _ in range(14):
+            fr_os = sim_os.step(0.02)
+            self.assertEqual(float(fr_os["outfit_curtain_alpha"]), 0.0)
+            self.assertEqual(len(fr_os["transition_particles"]), 0)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(sim_os._outfit_tr_active)
+
+    def test_full104_key_hit_testing_and_click_reaction(self) -> None:
+        from pet_core import DESK_KEYS_104, get_keycap_stage_pos, hit_test_desk_key
+        self.assertEqual(len(DESK_KEYS_104), 104)
+        self.assertIn("NumpadEnter", {k["code"] for k in DESK_KEYS_104})
+        manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
+        sim = RigSimulation(manifest)
+        sim.skip_entrance()
+        for code in ("Comma", "Period", "Semicolon", "Quote", "BracketLeft", "Backslash", "Numpad7", "NumpadEnter", "F12", "ArrowUp"):
+            kx, ky = get_keycap_stage_pos(sim.desk_kb_quad, code, "right", desk_keys=DESK_KEYS_104)
+            hit = hit_test_desk_key(sim.desk_kb_quad, kx, ky, DESK_KEYS_104)
+            self.assertIsNotNone(hit, f"Expected hit for {code} at ({kx:.1f}, {ky:.1f})")
+            self.assertEqual(hit["code"], code)
+        self.assertTrue(sim.trigger_desk_key_click("Semicolon"))
+        self.assertGreater(sim.key_press_anim.get("Semicolon", 0.0), 0.5)
+        self.assertIn("tick", sim.pop_pending_sfx())
+        self.assertIsNone(hit_test_desk_key(sim.desk_kb_quad, 10.0, 10.0, DESK_KEYS_104))
+
+    def test_powertools_usage_reader_and_pill_formatting(self) -> None:
+        import json
+        from pet_owner_style import read_powertools_usage_snapshot
+        from pet_overlays_hud import format_last_run_pill_text, format_last_run_tooltip, merge_freshest_quota_snapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Unavailable fallback
+            empty = read_powertools_usage_snapshot(d)
+            self.assertFalse(empty["available"])
+            self.assertEqual(format_last_run_pill_text(empty, "zh"), "—")
+            self.assertIn("PowerTools", format_last_run_tooltip(empty, "en"))
+
+            # Populated fixture matching agy-powertools schema (thinkingTokens subset of outputTokens)
+            now_ms = 1798280000000
+            (d / "pricing.json").write_text(json.dumps({
+                "status": "ok",
+                "rates": [{"model": "gemini-helium", "input": 1.0, "output": 4.0, "cache": 0.1, "cacheWrite": 1.25}],
+            }), encoding="utf-8")
+            (d / "fx-rate.json").write_text(json.dumps({"usdToCny": 7.0, "updatedAt": now_ms}), encoding="utf-8")
+            (d / "usage-history-cache.json").write_text(json.dumps([{
+                "id": "r1",
+                "conversationId": "conv-abc",
+                "stepIndex": 1,
+                "model": "gemini-4-helium-xhigh",
+                "responseModel": "gemini-4-helium",
+                "timestampMs": now_ms,
+                "inputTokens": 10000,
+                "outputTokens": 2000,
+                "thinkingTokens": 800,
+                "cacheReadTokens": 50000,
+                "cacheWriteTokens": 0,
+                "status": "success",
+            }]), encoding="utf-8")
+            (d / "quota-snapshots.json").write_text(json.dumps({
+                "secret@example.com": {
+                    "observedAt": now_ms,
+                    "buckets": [
+                        {"bucketId": "gemini-5h", "groupKey": "gemini", "window": "5h", "remainingFraction": 0.77},
+                        {"bucketId": "gemini-weekly", "groupKey": "gemini", "window": "weekly", "remainingFraction": 0.35},
+                    ],
+                }
+            }), encoding="utf-8")
+            snap = read_powertools_usage_snapshot(d, now_ms=now_ms)
+            self.assertTrue(snap["available"])
+            self.assertNotIn("secret@example.com", json.dumps(snap))
+            self.assertEqual(snap["lastRun"]["totalTokens"], 62000)
+            self.assertAlmostEqual(snap["lastRun"]["usdCost"], (10000 * 1.0 + 2000 * 4.0 + 50000 * 0.1) / 1e6, places=6)
+            self.assertEqual(format_last_run_pill_text(snap, "zh"), "62k · $0.023")
+            tip = format_last_run_tooltip(snap, "zh")
+            self.assertIn("gemini-helium", tip)
+            self.assertIn("思考 800", tip)
+            self.assertIn("¥", tip)
+            merged = merge_freshest_quota_snapshot({"gemini": {"weekly": {"fraction": 0.01}}}, snap)
+            self.assertAlmostEqual(merged["gemini"]["weekly"]["fraction"], 0.35, places=3)
+
+    def test_prism_control_panel_owner_gate_locale_and_rebuild_hygiene(self) -> None:
+        from PyQt6.QtWidgets import QApplication, QPushButton
+        from pet_control_panel import PrismControlPanel
+
+        _app = QApplication.instance() or QApplication([])
+
+        manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
+
+        class _MockWin:
+            def __init__(self, owner: bool) -> None:
+                self.is_owner_machine = owner
+                self.language = "zh"
+                self.audio_muted = False
+                self.locked = False
+                self.scene_override = "auto"
+                self.key_hud_mode = "desk"
+                self.framing = "half"
+                self.scale_factor = 0.9
+                self.outfit = "starry-dress"
+                self.focus_mode = False
+                self.mouse_tracking = True
+                self.squeezed = False
+                self.auto_squeeze = True
+                self.auto_idle_roam = True
+                self.key_poll_enabled = True
+                self.bubble_visible = False
+                self.follow_antigravity = False
+                self.auto_hide_fullscreen = True
+                self.show_key_heatmap = False
+                self.show_key_bubbles = True
+                self._agent_state = {"state": "thinking"}
+                self._quota_snapshot = {}
+                self._last_run_usage = {"available": False, "error": "empty"}
+                self._latest_frame = {"idle_action": "none", "wpm": 42}
+                self.typing_stats = None
+                self.sim = RigSimulation(manifest)
+                self.sim.skip_entrance()
+            def set_language(self, lang: str) -> None: self.language = lang
+            def set_audio_muted(self, v: bool) -> None: self.audio_muted = v
+            def set_locked(self, v: bool) -> None: self.locked = v
+            def set_scene_override(self, v: str) -> None: self.scene_override = v
+            def set_key_hud_mode(self, v: str) -> None: self.key_hud_mode = v
+            def toggle_speed_unit(self) -> None: pass
+            def set_framing(self, v: str) -> None: self.framing = v
+            def set_scale(self, v: float) -> None: self.scale_factor = v
+            def set_outfit(self, v: str) -> None: self.outfit = v
+            def set_focus_mode(self, v: bool) -> None: self.focus_mode = v
+            def set_mouse_tracking(self, v: bool) -> None: self.mouse_tracking = v
+            def set_squeezed(self, v: bool) -> None: self.squeezed = v
+            def set_auto_squeeze(self, v: bool) -> None: self.auto_squeeze = v
+            def set_auto_idle_roam(self, v: bool) -> None: self.auto_idle_roam = v
+            def set_key_poll_enabled(self, v: bool) -> None: self.key_poll_enabled = v
+            def set_auto_hide_fullscreen(self, v: bool) -> None: self.auto_hide_fullscreen = v
+            def set_show_key_heatmap(self, v: bool) -> None: self.show_key_heatmap = v
+            def set_show_key_bubbles(self, v: bool) -> None: self.show_key_bubbles = v
+            def _toggle_follow_antigravity(self, v: bool) -> None: self.follow_antigravity = v
+            def _handle_hotkey(self, _k: str) -> None: pass
+            def toggle_task_bubble(self) -> None: pass
+            def toggle_stats_popup(self) -> None: pass
+            def reset_typing_stats(self) -> None: pass
+            def toggle_owner_style_popup(self) -> None: pass
+            def open_owner_style_md(self) -> None: pass
+            def toggle_roadmap_popup(self) -> None: pass
+            def reset_to_bottom_right(self) -> None: pass
+            def show_privacy_notice(self) -> None: pass
+            def toggle_debug_inspector(self) -> None: pass
+            def start_idle_roam(self, manual: bool = False) -> bool: return False
+            def start_goodnight(self) -> None: pass
+            def replay_entrance(self) -> None: pass
+            def update(self) -> None: pass
+
+        non_owner_panel = PrismControlPanel(_MockWin(False), plugin_root=PLUGIN_ROOT)
+        self.assertIsNone(non_owner_panel.findChild(QPushButton, "btn_owner_debug"))
+        non_owner_panel.set_tab(2)
+        self.assertIsNone(non_owner_panel.findChild(QPushButton, "chip_owner_debug"))
+        non_owner_panel.close()
+
+        own_win = _MockWin(True)
+        own_panel = PrismControlPanel(own_win, plugin_root=PLUGIN_ROOT)
+        self.assertIsNotNone(own_panel.findChild(QPushButton, "btn_owner_debug"))
+        own_panel.set_tab(1)
+        own_panel.set_tab(2)
+        self.assertIsNotNone(own_panel.findChild(QPushButton, "chip_owner_debug"))
+        # Locale switch & repeated rebuild hygiene (detached widgets stay at 0 count in body layout)
+        own_win.set_language("en")
+        own_panel.rebuild()
+        count_after_first = own_panel._body_layout.count()
+        for _ in range(4):
+            own_panel.rebuild()
+        self.assertEqual(own_panel._body_layout.count(), count_after_first)
+        self.assertEqual(own_panel.findChild(QPushButton, "tab_0").text(), "Actions & Outfits")
+        own_panel.close()
+
+    def test_unified_hair_skeleton_continuity(self) -> None:
+        import json
+        import numpy as np
+        from pet_mesh_deformer import ArtMeshDeformer
+
+        manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
+        deformer = ArtMeshDeformer(manifest)
+        ny = float(deformer.neck_anchor[1])
+        # Verify custom hairGeometry metadata is respected when exported
+        custom = json.loads(json.dumps(manifest))
+        custom["geometry"]["hairGeometry"] = {
+            "rootY": ny + 10.0,
+            "tipY": ny + 250.0,
+            "rootOverlapMargin": 42.0,
+            "blendSpan": 58.0,
+            "tuckFactor": 0.12,
+            "strandBounds": [280.0, 720.0],
+        }
+        d_custom = ArtMeshDeformer(custom)
+        self.assertAlmostEqual(d_custom.hair_geom["tuck_factor"], 0.12, places=4)
+        self.assertAlmostEqual(d_custom.hair_geom["overlap_margin"], 42.0, places=4)
+        # Head blend smoothstep must be 1.0 well above neck and 0.0 below neck + overlapMargin
+        vals = d_custom._compute_head_blend(np.array([ny - 80.0, ny + 42.0 + 10.0], dtype=np.float32))
+        self.assertAlmostEqual(float(vals[0]), 1.0, places=5)
+        self.assertAlmostEqual(float(vals[1]), 0.0, places=5)
+        # Both head_base and hair_back evaluate identical blend weights along the seam
+        seam_y = np.array([ny + 4.0, ny + 16.0, ny + 28.0], dtype=np.float32)
+        b_vals = deformer._compute_head_blend(seam_y)
+        self.assertTrue(np.all((b_vals >= 0.0) & (b_vals <= 1.0)))
+        self.assertTrue(float(b_vals[0]) >= float(b_vals[1]) >= float(b_vals[2]))
+
+    def test_v101_zero_svg_kb_flip_wpm_fx_tail_order_mouse_and_finger_bend(self) -> None:
+        import json
+        import re
+        import numpy as np
+        from PyQt6.QtCore import QRectF
+        from PyQt6.QtGui import QColor, QImage, QPainter
+        from PyQt6.QtWidgets import QApplication
+        import pet_overlays
+        from pet_core import compute_mouse_arm_transform
+        from pet_mesh_deformer import ArtMeshDeformer
+
+        # 1) Zero SVG drawing across desktop/*.py
+        svg_pat = re.compile(r"<svg|QSvgRenderer|data:image/svg|createElementNS.*svg", re.IGNORECASE)
+        for py_file in sorted(DESKTOP_DIR.glob("*.py")):
+            src = py_file.read_text(encoding="utf-8")
+            self.assertIsNone(svg_pat.search(src), f"{py_file.name} must contain zero SVG graphics")
+
+        # 2) Both manifests have 180-deg flipped compact74 deskKeys104 + centered-left deskKbQuad inside deskPadQuad
+        dress_m = json.loads((PLUGIN_ROOT / "media" / "catRigManifest.json").read_text(encoding="utf-8"))
+        jk_m = json.loads((PLUGIN_ROOT / "media" / "catRigManifestJk.json").read_text(encoding="utf-8"))
+        for label, m in (("starry-dress", dress_m), ("starry-jk", jk_m)):
+            self.assertEqual(m.get("deskKbLayout"), "compact74", f"{label} must use compact74")
+            keys = m["geometry"]["deskKeys104"]
+            self.assertEqual(len(keys), 74, f"{label} must have 74 compact keys")
+            # deskKeys104 tuple format: [u, v, uw, vh, code, label, side, group]
+            by_code = {k[4]: k for k in keys}
+            self.assertNotIn("Numpad0", by_code, f"{label} compact74 must drop Numpad0")
+            self.assertLess(by_code["Backspace"][0], 0.05, f"{label} Backspace must sit viewer-LEFT")
+            self.assertLess(by_code["Space"][1], 0.10, f"{label} Space must sit TOP near cat")
+            self.assertEqual(by_code["KeyA"][6], "R", f"{label} KeyA side must be R")
+            kb_q = m["geometry"]["deskKbQuad"]
+            pad_q = m["geometry"]["deskPadQuad"]
+            kb_mid = (kb_q[0][0] + kb_q[1][0]) * 0.5
+            self.assertTrue(480 <= kb_mid <= 496, f"{label} kb_mid={kb_mid}")
+            dy_top = kb_q[0][1] - 748
+            dy_bot = kb_q[2][1] - 832
+            self.assertTrue(32 <= dy_top <= 40 and 32 <= dy_bot <= 40, f"{label} dy={dy_top}/{dy_bot}")
+            self.assertLess(kb_q[2][1], pad_q[2][1], f"{label} keyboard must fit inside desk mat")
+            self.assertIs(m["materialProfile"].get("paintedMouse"), False, f"{label} must use standalone mouse")
+            self.assertLessEqual(m["geometry"]["deskMouse"][0], 800, f"{label} deskMouse must shift viewer-left")
+            ld = m["layerDepths"]
+            self.assertTrue(ld["chair_back"] < ld["tail"] < ld["hair_back"] < ld["torso_body"])
+        self.assertEqual(jk_m["geometry"]["deskKeys104"], dress_m["geometry"]["deskKeys104"])
+        # Software fallback renderer uses C2 Hermite sheared-strip warp (not legacy rigid 2-piece clip)
+        sw_src = (DESKTOP_DIR / "pet_mesh_software.py").read_text(encoding="utf-8")
+        self.assertIn("def _hermite_offset(", sw_src)
+        self.assertIn("self.deformer._pose_left_tap_covers_mouse()", sw_src)
+
+        # 3) WPM default = round(CPM / 5), toggle wpm <-> cpm, persisted config, clickable HUD rect
+        sim = RigSimulation(dress_m)
+        sim.skip_entrance()
+        self.assertEqual(sim.speed_unit, "wpm")
+        sim._cpm_timestamps.extend([sim.t - i * 0.2 for i in range(12)])
+        self.assertEqual(sim.get_wpm(), int(round(sim.get_cpm() / 5.0)))
+        sim.set_speed_unit("cpm")
+        self.assertEqual(sim.speed_unit, "cpm")
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PetConfigStore(Path(tmp) / "state.json")
+            self.assertEqual(store.state["speed_unit"], "wpm")
+            store.update({"speed_unit": "cpm"})
+            self.assertEqual(PetConfigStore(Path(tmp) / "state.json").state["speed_unit"], "cpm")
+        _ = QApplication.instance() or QApplication([])
+        img = QImage(420, 64, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(QColor(0, 0, 0, 0))
+        p = QPainter(img)
+        s_rect = QRectF()
+        pet_overlays.paint_agent_status_and_quota(
+            p, QRectF(0, 0, 420, 64),
+            agent_state={"state": "thinking"},
+            quota_snapshot={},
+            cpm=125,
+            speed_unit="wpm",
+            out_speed_rect=s_rect,
+        )
+        p.end()
+        self.assertFalse(s_rect.isEmpty(), "clickable speed pill rect must be populated")
+
+        # 4) Tail z-order: chair_back -> tail -> hair_back -> torso_body in deformer & software renderer
+        deformer = ArtMeshDeformer(dress_m)
+        f_idle = sim.step(0.016)
+        passes = deformer.build_render_passes(f_idle, compact_perch=False)
+        names = [item[0] for item in passes["back_meshes"]]
+        self.assertLess(names.index("chair_back"), names.index("tail"))
+        self.assertLess(names.index("tail"), names.index("hair_back"))
+        self.assertLess(names.index("hair_back"), names.index("torso_body"))
+        sw_src = (DESKTOP_DIR / "pet_mesh_software.py").read_text(encoding="utf-8")
+        cb_i = sw_src.index('draw_sprite("chair_back"')
+        tl_i = sw_src.index('"tail",', cb_i)
+        hb_i = sw_src.index('draw_sprite(\n            "hair_back"' if 'draw_sprite(\n            "hair_back"' in sw_src else '"hair_back",', tl_i)
+        self.assertTrue(cb_i < tl_i < hb_i)
+
+        # 5) Generated FX sprites exist & mouse sweep amplitude >= 24px each side + JK standalone mouse guard
+        for fx_name in ("fx-pounce-paw.webp", "fx-heart.webp", "fx-sparkle.webp"):
+            fx_path = PLUGIN_ROOT / "media" / fx_name
+            self.assertTrue(fx_path.exists(), f"{fx_name} missing")
+            self.assertEqual(fx_path.read_bytes()[:4], b"RIFF")
+        _, _, mx0, _ = compute_mouse_arm_transform(0.0, 0.0, 1.0)
+        _, _, mx_l, _ = compute_mouse_arm_transform(-28.0, 0.0, 1.0)
+        _, _, mx_r, _ = compute_mouse_arm_transform(28.0, 0.0, 1.0)
+        self.assertGreaterEqual(abs(mx_l - mx0), 24.0, f"left mouse sweep too small: {mx_l - mx0}")
+        self.assertGreaterEqual(abs(mx_r - mx0), 24.0, f"right mouse sweep too small: {mx_r - mx0}")
+        self.assertLess(jk_m["layers"]["pose_left_tap"]["orig"][0] + jk_m["layers"]["pose_left_tap"]["orig"][2], 800)
+
+        # 6) Per-finger press deflection activates on v6 idle_hand_L
+        orig_l = dress_m["layers"]["idle_hand_L"]["orig"]
+        xs = np.array([orig_l[0] + orig_l[2] * u for u in (0.15, 0.32, 0.50, 0.68, 0.86)], dtype=np.float32)
+        ys = np.full_like(xs, orig_l[1] + orig_l[3] - 4.0)
+        pts = np.stack([xs, ys], axis=1)
+        f_base = dict(f_idle)
+        f_base["fingers"] = {"left": [{"x": float(x), "y": 828.0, "press": 0.0, "impulse": 0.0} for x in xs], "right": []}
+        out_idle = deformer._deform_v6_sleeve("L", pts, f_base, layer_name="idle_hand_L")
+        f_press = dict(f_base)
+        f_press["fingers"] = {
+            "left": [
+                {"x": float(x), "y": 828.0, "press": 1.0 if i == 2 else 0.0, "impulse": 0.9 if i == 2 else 0.0}
+                for i, x in enumerate(xs)
+            ],
+            "right": [],
+        }
+        out_press = deformer._deform_v6_sleeve("L", pts, f_press, layer_name="idle_hand_L")
+        max_dip = float(np.max(out_press[:, 1] - out_idle[:, 1]))
+        self.assertGreaterEqual(max_dip, 4.0, f"finger press dip must be >= 4.0px, got {max_dip:.2f}px")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
   "name": "gemini-cat-powertools",
   "displayName": "Gemini Cat PowerTools",
   "description": "In-page Gemini Cat (Gemini 娘) companion inside Antigravity with fused gaming-desk keyboard, agent state indicator, quota ring, typing statistics, and light Gemini USD bubbles.",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "publisher": "pchammy",
   "author": "pchammy",
   "license": "MIT",
@@ -32,9 +32,10 @@
     "Other",
     "Visualization"
   ],
-  "icon": "assets/logo.svg",
+  "icon": "assets/icon-128.png",
   "activationEvents": [
-    "onStartupFinished"
+    "onView:geminiCat.panelView",
+    "onCommand:geminiCat.openPanel"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -43,7 +44,7 @@
         {
           "id": "gemini-cat-powertools",
           "title": "Gemini Cat PowerTools",
-          "icon": "assets/logo.svg"
+          "icon": "assets/icon-128.png"
         }
       ]
     },
@@ -66,8 +67,9 @@
   "scripts": {
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "test": "node --test tests/core.test.mjs tests/ownerStyle.test.mjs",
-    "test:py": "python -m unittest tests.desktop_pet_test",
+    "check:static": "node scripts/check-static.mjs",
+    "test": "node --test tests/core.test.mjs tests/ownerStyle.test.mjs tests/roadmap.test.mjs tests/securityAudit.test.mjs",
+    "test:py": "python -m unittest tests.desktop_pet_test tests.roadmap_test tests.security_audit_test",
     "package": "npx @vscode/vsce package",
     "deploy:agy": "node scripts/deploy-antigravity-plugin.mjs",
     "startup:install": "node scripts/install-startup.mjs",

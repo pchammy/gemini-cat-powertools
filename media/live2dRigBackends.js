@@ -2,6 +2,11 @@
   'use strict';
   const parts = (global.__GeminiCatRigParts = global.__GeminiCatRigParts || {});
   parts.createRigBackends = function createRigBackends(ctx) {
+    const EYE_STENCIL_SEGS = 20;
+    const eyeStencilVerts = new Float32Array((EYE_STENCIL_SEGS + 2) * 2);
+    const fxVertsScratch = [];
+    let fxFloatBuf = new Float32Array(1024);
+
     function buildEyeStencilVerts(side, openVal, squintMix, warpFn) {
       const ap = ctx.eyeAperture[side] || { cx: side === 'L' ? 453.5 : 568.5, cy: 328.2, rx: 24.5, ry: 21.5 };
       const closeVal = ctx.clamp(1 - ctx.clamp(openVal, 0, 1), 0, 1);
@@ -10,8 +15,8 @@
       const cy = ap.cy + closeVal * 3.5;
       const ry = Math.max(0.5, ap.ry * 1.03 * openScale);
       const rx = ap.rx * 1.04;
-      const segs = 20;
-      const verts = new Float32Array((segs + 2) * 2);
+      const segs = EYE_STENCIL_SEGS;
+      const verts = eyeStencilVerts;
       const [cwx, cwy] = warpFn(ap.cx, cy, 0.26);
       verts[0] = cwx;
       verts[1] = cwy;
@@ -90,7 +95,17 @@
         }
 
         ctx.gl.bindBuffer(ctx.gl.ARRAY_BUFFER, m.glPosBuf);
-        ctx.gl.bufferData(ctx.gl.ARRAY_BUFFER, m.curPos, ctx.gl.DYNAMIC_DRAW);
+        let posDirty = !m._lastPos || m._lastPos.length !== m.curPos.length;
+        if (!posDirty) {
+          for (let vi = 0; vi < m.curPos.length; vi++) {
+            if (m._lastPos[vi] !== m.curPos[vi]) { posDirty = true; break; }
+          }
+        }
+        if (posDirty) {
+          if (!m._lastPos || m._lastPos.length !== m.curPos.length) m._lastPos = new Float32Array(m.curPos.length);
+          m._lastPos.set(m.curPos);
+          ctx.gl.bufferData(ctx.gl.ARRAY_BUFFER, m.curPos, ctx.gl.DYNAMIC_DRAW);
+        }
         ctx.gl.enableVertexAttribArray(ctx.texLocs.aPos);
         ctx.gl.vertexAttribPointer(ctx.texLocs.aPos, 2, ctx.gl.FLOAT, false, 0, 0);
 
@@ -157,7 +172,50 @@
         const perchClipY = frame.compactPerch ? frame.deskCutY : 9999.0;
         const tailClipV = frame.compactPerch ? clipMaxVForCutY('tail', frame.deskCutY) : 2.0;
         const torsoClipV = frame.compactPerch ? clipMaxVForCutY('torso_body', frame.deskCutY) : 2.0;
+        // Z-order: chair_back -> soft tail contact shadow -> tail -> hair_back -> torso_body -> head/ahoge -> deskTable -> keyboard/hands/arms
+        if (!frame.hideDeskProps) drawLayer('chair_back', 1);
+        if (!frame.hideDeskProps && ctx.meshes.tail && ctx.meshes.chair_back && ctx.fxProg && ctx.fxBuf) {
+          const tm = ctx.meshes.tail;
+          const scx = tm.orig[0] + tm.orig[2] * 0.36;
+          const scy = tm.orig[1] + tm.orig[3] * 0.56;
+          const srx = Math.max(24, tm.orig[2] * 0.36);
+          const sry = Math.max(40, tm.orig[3] * 0.40);
+          const segs = 16;
+          const sv = [];
+          const colR = 0.14, colG = 0.12, colB = 0.30, colA = 0.22 * frame.catAlpha;
+          for (let i = 0; i < segs; i++) {
+            const a0 = (i / segs) * Math.PI * 2;
+            const a1 = ((i + 1) / segs) * Math.PI * 2;
+            sv.push(
+              scx, scy, colR, colG, colB, colA,
+              scx + Math.cos(a0) * srx, scy + Math.sin(a0) * sry, colR, colG, colB, 0,
+              scx + Math.cos(a1) * srx, scy + Math.sin(a1) * sry, colR, colG, colB, 0
+            );
+          }
+          if (fxFloatBuf.length < sv.length) fxFloatBuf = new Float32Array(sv.length * 2);
+          fxFloatBuf.set(sv, 0);
+          ctx.gl.useProgram(ctx.fxProg);
+          ctx.gl.uniform4f(ctx.fxLocs.uCam, cam.cx, cam.cy, cam.zoomX, cam.zoomY);
+          ctx.gl.bindBuffer(ctx.gl.ARRAY_BUFFER, ctx.fxBuf);
+          ctx.gl.bufferData(ctx.gl.ARRAY_BUFFER, fxFloatBuf.subarray(0, sv.length), ctx.gl.DYNAMIC_DRAW);
+          ctx.gl.enableVertexAttribArray(ctx.fxLocs.aPos);
+          ctx.gl.vertexAttribPointer(ctx.fxLocs.aPos, 2, ctx.gl.FLOAT, false, 24, 0);
+          ctx.gl.enableVertexAttribArray(ctx.fxLocs.aCol);
+          ctx.gl.vertexAttribPointer(ctx.fxLocs.aCol, 4, ctx.gl.FLOAT, false, 24, 8);
+          ctx.gl.drawArrays(ctx.gl.TRIANGLES, 0, segs * 3);
+          setupTexPass();
+        }
         drawLayer('tail', 1, tailClipV, perchClipY);
+        if (ctx.meshes.hair_back) drawLayer('hair_back', 1);
+        if (frame.torsoAlpha > 0.01) drawLayer('torso_body', frame.torsoAlpha, torsoClipV, perchClipY, frame.torsoFadeL || 0, frame.torsoFadeR || 0, 2.0);
+        drawLayer('ear_left', 1);
+        drawLayer('ear_right', 1);
+        drawLayer('head_base', 1);
+        for (const [exprName, exprAlpha] of frame.activeExprs) {
+          drawLayer(exprName, exprAlpha);
+        }
+        drawLayer('ahoge', 1);
+        // Desk tabletop renders over chair base, tail root, and skirt hem for a natural flush edge (no floating clipped skirt cut above shifted keyboard)
         if (!frame.hideDeskProps && ctx.deskTableTex && ctx.deskPosBuf && ctx.deskUvBuf && ctx.deskIdxBuf) {
           ctx.gl.bindTexture(ctx.gl.TEXTURE_2D, ctx.deskTableTex);
           ctx.gl.uniform1f(ctx.texLocs.uOp, frame.catAlpha);
@@ -173,16 +231,6 @@
           ctx.gl.drawElements(ctx.gl.TRIANGLES, 6, ctx.gl.UNSIGNED_SHORT, 0);
           ctx.gl.bindTexture(ctx.gl.TEXTURE_2D, ctx.atlasTex);
         }
-        if (!frame.hideDeskProps) drawLayer('chair_back', 1);
-        if (ctx.meshes.hair_back) drawLayer('hair_back', 1);
-        if (frame.torsoAlpha > 0.01) drawLayer('torso_body', frame.torsoAlpha, torsoClipV, perchClipY, frame.torsoFadeL || 0, frame.torsoFadeR || 0, 2.0);
-        drawLayer('ear_left', 1);
-        drawLayer('ear_right', 1);
-        drawLayer('head_base', 1);
-        for (const [exprName, exprAlpha] of frame.activeExprs) {
-          drawLayer(exprName, exprAlpha);
-        }
-        drawLayer('ahoge', 1);
         if (!frame.hideDeskProps) drawLayer('keyboard_fg', 1);
         if (!frame.hideDeskProps && ctx.rigState.kbOverlayImage && ctx.kbOverlayTex && ctx.kbOverlayPosBuf && ctx.deskUvBuf && ctx.deskIdxBuf) {
           ctx.gl.bindTexture(ctx.gl.TEXTURE_2D, ctx.kbOverlayTex);
@@ -296,7 +344,8 @@
 
       if (!frame.showOrbitStars && ctx.rigState.sparkles.length === 0 && !frame.headpatActive) return;
 
-      const fxVerts = [];
+      const fxVerts = fxVertsScratch;
+      fxVerts.length = 0;
       if (frame.showOrbitStars) {
         for (const s of ctx.sparkleAnchors.orbitStars || []) {
           const bob = frame.reduceMotion ? 0 : Math.sin(frame.t * s.speed + s.phase) * 7;
@@ -331,10 +380,17 @@
       }
 
       if (fxVerts.length > 0) {
+        if (fxFloatBuf.length < fxVerts.length) {
+          let nextCap = fxFloatBuf.length || 1024;
+          while (nextCap < fxVerts.length) nextCap *= 2;
+          fxFloatBuf = new Float32Array(nextCap);
+        }
+        fxFloatBuf.set(fxVerts, 0);
+        const fxView = fxFloatBuf.subarray(0, fxVerts.length);
         ctx.gl.useProgram(ctx.fxProg);
         ctx.gl.uniform4f(ctx.fxLocs.uCam, cam.cx, cam.cy, cam.zoomX, cam.zoomY);
         ctx.gl.bindBuffer(ctx.gl.ARRAY_BUFFER, ctx.fxBuf);
-        ctx.gl.bufferData(ctx.gl.ARRAY_BUFFER, new Float32Array(fxVerts), ctx.gl.DYNAMIC_DRAW);
+        ctx.gl.bufferData(ctx.gl.ARRAY_BUFFER, fxView, ctx.gl.DYNAMIC_DRAW);
         ctx.gl.enableVertexAttribArray(ctx.fxLocs.aPos);
         ctx.gl.vertexAttribPointer(ctx.fxLocs.aPos, 2, ctx.gl.FLOAT, false, 24, 0);
         ctx.gl.enableVertexAttribArray(ctx.fxLocs.aCol);
@@ -365,12 +421,15 @@
     }
 
     function renderCanvas2D(frame, dt) {
-      if (!ctx.ctx2d || !ctx.rigState.atlasImage) return;
+      const targetCanvas = ctx.activeCanvas2d || ctx.canvas;
+      if (!ctx.ctx2d || !ctx.rigState.atlasImage || !targetCanvas) return;
+      if ((targetCanvas.width || 0) <= 0 || (targetCanvas.height || 0) <= 0) return;
       const cam = ctx.getCameraProjection();
+      if (!cam || !Number.isFinite(cam.zoomX) || !Number.isFinite(cam.zoomY) || Math.abs(cam.zoomX) < 1e-6 || Math.abs(cam.zoomY) < 1e-6) return;
       ctx.ctx2d.save();
-      ctx.ctx2d.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-      ctx.ctx2d.translate(ctx.canvas.width * 0.5, ctx.canvas.height * 0.5);
-      ctx.ctx2d.scale(ctx.canvas.width * cam.zoomX * 0.5, ctx.canvas.height * cam.zoomY * 0.5);
+      ctx.ctx2d.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+      ctx.ctx2d.translate(targetCanvas.width * 0.5, targetCanvas.height * 0.5);
+      ctx.ctx2d.scale(targetCanvas.width * cam.zoomX * 0.5, targetCanvas.height * cam.zoomY * 0.5);
       ctx.ctx2d.translate(-cam.cx, -cam.cy);
       ctx.ctx2d.imageSmoothingEnabled = true;
       ctx.ctx2d.imageSmoothingQuality = 'high';
@@ -488,14 +547,27 @@
 
       if (frame.hasHybridV6) {
         const perchClipBox = frame.compactPerch ? [0, 0, ctx.BASE_W, frame.deskCutY] : null;
-        drawLayer2D('tail', 1, perchClipBox);
-        if (!frame.hideDeskProps && ctx.rigState.deskTableImage) {
+        // Z-order: chair_back -> soft tail contact shadow -> tail -> hair_back -> torso_body -> head/ahoge -> deskTable -> keyboard/hands/arms
+        if (!frame.hideDeskProps) drawLayer2D('chair_back', 1);
+        if (!frame.hideDeskProps && ctx.meshes.tail && ctx.meshes.chair_back) {
+          const tm = ctx.meshes.tail;
+          const scx = tm.orig[0] + tm.orig[2] * 0.36;
+          const scy = tm.orig[1] + tm.orig[3] * 0.56;
+          const srx = Math.max(24, tm.orig[2] * 0.36);
+          const sry = Math.max(40, tm.orig[3] * 0.40);
           ctx.ctx2d.save();
-          ctx.ctx2d.globalAlpha *= ctx.clamp(frame.catAlpha, 0, 1);
-          ctx.ctx2d.drawImage(ctx.rigState.deskTableImage, 42, 718, 940, 255);
+          ctx.ctx2d.translate(scx, scy);
+          ctx.ctx2d.scale(1, sry / srx);
+          const sg = ctx.ctx2d.createRadialGradient(0, 0, 0, 0, 0, srx);
+          sg.addColorStop(0, `rgba(36, 30, 76, ${(0.22 * frame.catAlpha).toFixed(3)})`);
+          sg.addColorStop(1, 'rgba(36, 30, 76, 0)');
+          ctx.ctx2d.fillStyle = sg;
+          ctx.ctx2d.beginPath();
+          ctx.ctx2d.arc(0, 0, srx, 0, Math.PI * 2);
+          ctx.ctx2d.fill();
           ctx.ctx2d.restore();
         }
-        if (!frame.hideDeskProps) drawLayer2D('chair_back', 1);
+        drawLayer2D('tail', 1, perchClipBox);
         if (ctx.meshes.hair_back) drawLayer2D('hair_back', 1);
         if (frame.torsoAlpha > 0.01) drawLayer2D('torso_body', frame.torsoAlpha, perchClipBox);
         drawLayer2D('ear_left', 1);
@@ -505,6 +577,12 @@
           drawLayer2D(exprName, exprAlpha);
         }
         drawLayer2D('ahoge', 1);
+        if (!frame.hideDeskProps && ctx.rigState.deskTableImage) {
+          ctx.ctx2d.save();
+          ctx.ctx2d.globalAlpha *= ctx.clamp(frame.catAlpha, 0, 1);
+          ctx.ctx2d.drawImage(ctx.rigState.deskTableImage, 42, 718, 940, 255);
+          ctx.ctx2d.restore();
+        }
         if (!frame.hideDeskProps) drawLayer2D('keyboard_fg', 1);
         if (!frame.hideDeskProps && ctx.rigState.kbOverlayImage && ctx.rigState.kbOverlayRect) {
           const [kx0, ky0, kx1, ky1] = ctx.rigState.kbOverlayRect;

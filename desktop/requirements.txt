@@ -1,3 +1,7 @@
-PyQt6>=6.6.0
-numpy>=1.26.0
-Pillow>=10.0.0
+PyQt6>=6.11.0,<6.12
+numpy>=2.5.0,<3.0
+Pillow>=12.0.0,<13.0
+# Optional: Live2D Cubism 3/4 (.moc3) runtime bridge used by desktop/pet_moc3_adapter.py
+# live2d-py>=0.5.0
+# Optional (rig build scripts only — not required at runtime; local env has opencv-contrib-python 4.10.0.84):
+# opencv-python-headless>=4.10.0,<4.12

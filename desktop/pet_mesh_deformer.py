@@ -1,94 +1,14 @@
-"""ArtMesh deformation solver extracted from pet_mesh_renderer.py."""
+"""Pure-NumPy ArtMesh deformation solver (no QtOpenGL dependency)."""
 
 from __future__ import annotations
 
 import logging
 import math
-import time
-from pathlib import Path
 from typing import Any
 
-_LOG = logging.getLogger("gemini_cat.renderer")
-
 import numpy as np
-import PyQt6.sip as sip
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt
-from PyQt6.QtGui import (
-    QImage,
-    QOffscreenSurface,
-    QOpenGLContext,
-    QPainter,
-    QPainterPath,
-    QPixmap,
-    QPolygonF,
-    QSurfaceFormat,
-)
-from PyQt6.QtOpenGL import (
-    QOpenGLBuffer,
-    QOpenGLFramebufferObject,
-    QOpenGLFramebufferObjectFormat,
-    QOpenGLShader,
-    QOpenGLShaderProgram,
-    QOpenGLTexture,
-    QOpenGLVersionFunctionsFactory,
-    QOpenGLVersionProfile,
-)
 
-try:
-    from pet_moc3_adapter import Moc3ModelAdapter
-except ImportError:
-    from .pet_moc3_adapter import Moc3ModelAdapter
-
-GL_TRIANGLES = 0x0004
-GL_TRIANGLE_FAN = 0x0006
-GL_UNSIGNED_SHORT = 0x1403
-GL_FLOAT = 0x1406
-GL_BLEND = 0x0BE2
-GL_STENCIL_TEST = 0x0B90
-GL_COLOR_BUFFER_BIT = 0x4000
-GL_DEPTH_BUFFER_BIT = 0x0100
-GL_STENCIL_BUFFER_BIT = 0x0400
-GL_ONE = 1
-GL_ONE_MINUS_SRC_ALPHA = 0x0303
-GL_ALWAYS = 0x0207
-GL_EQUAL = 0x0202
-GL_KEEP = 0x1E00
-GL_REPLACE = 0x1E01
-
-_VERT_SHADER = """
-attribute vec2 a_pos;
-attribute vec2 a_uv;
-attribute float a_alpha;
-varying vec2 v_uv;
-varying float v_ndc_y;
-varying float v_alpha;
-void main() {
-    v_uv = a_uv;
-    v_ndc_y = a_pos.y;
-    v_alpha = a_alpha;
-    gl_Position = vec4(a_pos, 0.0, 1.0);
-}
-"""
-
-_FRAG_SHADER = """
-uniform sampler2D u_tex;
-uniform float u_opacity;
-uniform int u_mode;
-uniform float u_clip_min_ndc_y;
-varying vec2 v_uv;
-varying float v_ndc_y;
-varying float v_alpha;
-void main() {
-    if (u_mode == 1) {
-        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-        return;
-    }
-    if (u_mode == 0 && v_ndc_y < u_clip_min_ndc_y) discard;
-    vec4 c = texture2D(u_tex, v_uv);
-    float a = c.a * u_opacity * v_alpha;
-    gl_FragColor = vec4(c.rgb * a, a);
-}
-"""
+_LOG = logging.getLogger("gemini_cat.renderer")
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -165,18 +85,44 @@ class ArtMeshDeformer:
         self.layers: dict[str, dict[str, Any]] = self.manifest.get("layers") or {}
         self.pivots: dict[str, list[float]] = self.manifest.get("pivots") or {}
         self.geom: dict[str, Any] = self.manifest.get("geometry") or {}
+        self.material_profile: dict[str, Any] = self.manifest.get("materialProfile") or {}
         self.depths: dict[str, float] = self.manifest.get("layerDepths") or {}
+        self._outfit_id = str(self.manifest.get("outfit") or "").strip().lower()
+        self.bell_bow_enabled = bool(
+            self.material_profile.get("bellBowEnabled")
+            if "bellBowEnabled" in self.material_profile
+            else (self._outfit_id != "starry-jk")
+        )
+        cheek_l_raw = self.geom.get("cheekL") or [418.0, 360.0]
+        cheek_r_raw = self.geom.get("cheekR") or [606.0, 360.0]
+        self.cheek_l = (float(cheek_l_raw[0]), float(cheek_l_raw[1]))
+        self.cheek_r = (float(cheek_r_raw[0]), float(cheek_r_raw[1]))
+        hairpin_raw = self.geom.get("hairpinR") or [646.0, 212.0]
+        self.hairpin_r = (float(hairpin_raw[0]), float(hairpin_raw[1]))
+        self.sleeve_y_top = float(self.geom.get("sleeveYTop", 548.0))
+        self.sleeve_y_full = float(self.geom.get("sleeveYFull", 705.0))
+        raw_tsf = self.geom.get("torsoSleeveFade") or {}
+        self.torso_sleeve_fade = {
+            "xL": float(raw_tsf.get("xL", 412.0)),
+            "xR": float(raw_tsf.get("xR", 602.0 if self._outfit_id == "starry-jk" else 588.0)),
+            "xRMg": float(raw_tsf.get("xRMg", 602.0)),
+            "yStart": float(raw_tsf.get("yStart", 518.0)),
+            "ySpan": max(1.0, float(raw_tsf.get("ySpan", 27.0))),
+            "yMgStart": float(raw_tsf.get("yMgStart", 538.0)),
+            "yMgSpan": max(1.0, float(raw_tsf.get("yMgSpan", 26.0))),
+            "dxStart": float(raw_tsf.get("dxStart", 18.0)),
+            "dxSpan": max(1.0, float(raw_tsf.get("dxSpan", 34.0))),
+        }
+        raw_puf = self.geom.get("poseUpperFade") or {}
+        self.pose_upper_fade = {
+            "yStart": float(raw_puf.get("yStart", 518.0)),
+            "ySpan": max(1.0, float(raw_puf.get("ySpan", 40.0))),
+        }
         self.is_hybrid_v6 = (
             self.manifest.get("rigModel") == "hybrid-master-v6"
             or str(self.manifest.get("rigRevision") or "").startswith("hybrid-master-v6")
         )
-        self.is_v5 = (not self.is_hybrid_v6) and ("sclera_L" in self.layers and "eyelid_upper_L" in self.layers)
-        self.has_3joint = (
-            (not self.is_hybrid_v6)
-            and "upper_arm_L" in self.layers
-            and "forearm_L" in self.layers
-            and "hand_L" in self.layers
-        )
+
 
         self.hip_anchor = tuple(float(v) for v in self.geom.get("hipAnchor", [512.0, 745.0]))
         self.neck_anchor = tuple(float(v) for v in self.geom.get("neckAnchor", [512.0, 418.0]))
@@ -189,6 +135,7 @@ class ArtMeshDeformer:
         )
         head_pv = self.pivots.get("head_base", [512.0, 408.0])
         self.head_pivot = (float(head_pv[0]), float(head_pv[1]))
+        self.hair_geom = self._resolve_hair_geometry(self.geom)
 
         self.eye_aperture = self.manifest.get("eyeAperture") or {
             "L": {"cx": 453.5, "cy": 328.2, "rx": 24.5, "ry": 21.5},
@@ -219,6 +166,53 @@ class ArtMeshDeformer:
             cols, rows = self._GRID_RES.get(name, (4, 4))
             self._layer_grids[name] = self._build_layer_grid(meta, cols, rows)
 
+    def _resolve_hair_geometry(self, geom: dict[str, Any]) -> dict[str, Any]:
+        """Read continuous multi-segment hairGeometry exported by rig manifests, with safe defaults."""
+        raw = geom.get("hairGeometry") if isinstance(geom.get("hairGeometry"), dict) else {}
+        yb = raw.get("yBands") if isinstance(raw.get("yBands"), dict) else {}
+        lo = raw.get("layerOverlapY") if isinstance(raw.get("layerOverlapY"), (list, tuple)) and len(raw.get("layerOverlapY")) >= 2 else None
+        neck_pv = raw.get("neckPivot") if isinstance(raw.get("neckPivot"), (list, tuple)) and len(raw.get("neckPivot")) >= 2 else None
+        neck_y = float(neck_pv[1]) if neck_pv is not None else float(self.neck_anchor[1])
+        root_y = float(raw.get("rootY", yb.get("mid", raw.get("upperY", neck_y + 24.0))))
+        tip_y = float(raw.get("tipY", yb.get("tip", raw.get("lowerY", root_y + 250.0))))
+        span = max(80.0, tip_y - root_y)
+        if lo is not None:
+            ov_bot = float(lo[1])
+            overlap_margin = float(ov_bot - neck_y)
+            blend_span = max(24.0, float(lo[1]) - float(lo[0]))
+        else:
+            overlap_margin = float(raw.get("rootOverlapMargin", raw.get("overlapMargin", 40.0)))
+            blend_span = max(24.0, float(raw.get("blendSpan", 56.0)))
+        mid_x = float(neck_pv[0]) if neck_pv is not None else float(raw.get("centerX", self.head_pivot[0]))
+        half_w = float(raw.get("maxHalfWidth", 210.0))
+        bounds = raw.get("strandBounds") if isinstance(raw.get("strandBounds"), (list, tuple)) and len(raw.get("strandBounds")) >= 2 else None
+        lb_obj = raw.get("leftBounds") if isinstance(raw.get("leftBounds"), dict) else {}
+        rb_obj = raw.get("rightBounds") if isinstance(raw.get("rightBounds"), dict) else {}
+        left_b = float(raw.get("leftBoundX", bounds[0] if bounds else lb_obj.get("outerLowerX", mid_x - half_w)))
+        right_b = float(raw.get("rightBoundX", bounds[1] if bounds else rb_obj.get("outerLowerX", mid_x + half_w)))
+        tuck = float(raw.get("tuckFactor", 0.0))
+        env_raw = raw.get("tuckEnvelopeHalfW") if isinstance(raw.get("tuckEnvelopeHalfW"), (list, tuple)) else []
+        env_pts = [(float(pt[0]), float(pt[1])) for pt in env_raw if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+        return {
+            "root_y": root_y,
+            "tip_y": root_y + span,
+            "span_y": span,
+            "overlap_margin": overlap_margin,
+            "blend_span": blend_span,
+            "center_x": mid_x,
+            "left_bound": left_b,
+            "right_bound": right_b,
+            "tuck_factor": max(0.0, min(0.35, tuck)),
+            "tuck_env": env_pts,
+        }
+
+    def _compute_head_blend(self, y_coords: np.ndarray) -> np.ndarray:
+        """Shared smoothstep blend weight matching head_base & hair_back across neck_anchor (0px shear seam)."""
+        hg = self.hair_geom
+        neck_y = float(self.neck_anchor[1])
+        raw = np.clip((neck_y + hg["overlap_margin"] - y_coords) / hg["blend_span"], 0.0, 1.0)
+        return raw * raw * (3.0 - 2.0 * raw)
+
     def set_atlas_rgba(self, rgba: np.ndarray | None) -> None:
         """Sample per-vertex hair_weight (0..1, 1-pass smoothed) for continuous Live2D hair physics."""
         self._layer_hair_weights.clear()
@@ -246,8 +240,20 @@ class ArtMeshDeformer:
         neck_y = float(self.neck_anchor[1])
         chest_cx, chest_cy = self.torso_chest_center
         hip_y = float(self.hip_anchor[1])
-        is_chibi = self.manifest.get("skin") == "small-chibi"
-        sleeve_cut_y = float(self.desk_cut_y) - (42.0 if is_chibi else 145.0)
+        mp = self.material_profile
+        if mp.get("hairMaskEnabled") is False:
+            return
+        hair_bg = float(mp.get("hairBlueOverGreen", 10.0))
+        hair_lum_lo = float(mp.get("hairLumMin", 72.0))
+        hair_lum_hi = float(mp.get("hairLumMax", 238.0))
+        hair_rg = float(mp.get("hairRMinusG", 4.0))
+        hair_br = float(mp.get("hairBMinusR", 14.0))
+        skin_rg = float(mp.get("skinRMinusG", 10.0))
+        skin_gb = float(mp.get("skinGMinusB", 8.0))
+        skin_rb = float(mp.get("skinRMinusB", 20.0))
+        sleeve_cut_y = float(self.desk_cut_y) - float(
+            self.geom.get("sleeveCutOffset", 145.0)
+        )
 
         for name in targets:
             if name not in self._layer_grids or name not in self.layers:
@@ -273,8 +279,8 @@ class ArtMeshDeformer:
                     a = pix[:, 3].astype(np.float32)
                     lum = 0.299 * r + 0.587 * g + 0.114 * b
                     is_opaque = a > 40.0
-                    is_hair = (b > g + 10.0) & (lum > 72.0) & (lum < 238.0) & ((r > g + 4.0) | (b > r + 14.0))
-                    is_skin = (r > g + 10.0) & (g > b + 8.0) & (r > b + 20.0)
+                    is_hair = (b > g + hair_bg) & (lum > hair_lum_lo) & (lum < hair_lum_hi) & ((r > g + hair_rg) | (b > r + hair_br))
+                    is_skin = (r > g + skin_rg) & (g > b + skin_gb) & (r > b + skin_rb)
                     is_gold = (r > 180.0) & (g > 145.0) & (b < 130.0)
                     sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
                     is_white = (lum > 224.0) & (sat < 30.0)
@@ -532,22 +538,22 @@ class ArtMeshDeformer:
         cheek_r_indent = float(frame.get("cheek_r_indent", 0.0))
         if name in ("head_base", "blush") and (abs(cheek_l_indent) > 1e-4 or abs(cheek_r_indent) > 1e-4):
             if abs(cheek_l_indent) > 1e-4:
-                dx = out[:, 0] - 418.0
-                dy = out[:, 1] - 360.0
+                dx = out[:, 0] - self.cheek_l[0]
+                dy = out[:, 1] - self.cheek_l[1]
                 w = np.exp(-(dx * dx + dy * dy) / (2.0 * 38.0 * 38.0))
                 out[:, 0] += w * cheek_l_indent * 0.25
                 out[:, 1] -= w * cheek_l_indent * 0.22
             if abs(cheek_r_indent) > 1e-4:
-                dx = out[:, 0] - 606.0
-                dy = out[:, 1] - 360.0
+                dx = out[:, 0] - self.cheek_r[0]
+                dy = out[:, 1] - self.cheek_r[1]
                 w = np.exp(-(dx * dx + dy * dy) / (2.0 * 38.0 * 38.0))
                 out[:, 0] -= w * cheek_r_indent * 0.25
                 out[:, 1] -= w * cheek_r_indent * 0.22
 
         hairpin_bump = float(frame.get("hairpin_bump", 0.0))
         if name == "hair_bangs_front" and abs(hairpin_bump) > 1e-4:
-            dx = out[:, 0] - 646.0
-            dy = out[:, 1] - 212.0
+            dx = out[:, 0] - self.hairpin_r[0]
+            dy = out[:, 1] - self.hairpin_r[1]
             w = np.exp(-(dx * dx + dy * dy) / (2.0 * 65.0 * 65.0))
             out[:, 1] += w * hairpin_bump * 0.20
 
@@ -567,9 +573,8 @@ class ArtMeshDeformer:
         cx, cy = self.head_pivot
         neck_y = float(self.neck_anchor[1])
         collar_pin = np.clip((neck_y + 6.0 - out[:, 1]) / 48.0, 0.0, 1.0)
-        # Fade smoothly to 0 by neck_y+40 (~431 adult) so bottom hair locks match torso/arms with zero shear
-        hb_raw = np.clip((neck_y + 40.0 - out[:, 1]) / 56.0, 0.0, 1.0)
-        head_blend = hb_raw * hb_raw * (3.0 - 2.0 * hb_raw)
+        # Fade smoothly to 0 past neck_anchor + overlapMargin using the SAME curve as hair_back (0px shear seam)
+        head_blend = self._compute_head_blend(out[:, 1])
         foreshorten_x = 1.0 + (math.cos(yaw_rad * 0.65) - 1.0) * head_blend
         foreshorten_y = 1.0 + (math.cos(pitch_rad * 0.65) - 1.0) * head_blend
         out[:, 0] = cx + (out[:, 0] - cx) * foreshorten_x + math.sin(yaw_rad) * z_depth * 30.0 * collar_pin
@@ -617,13 +622,37 @@ class ArtMeshDeformer:
         breath = float(frame.get("breath", 0.0))
         belly_squish = float(frame.get("belly_squish", 0.0))
 
-        # Composite breathing: radial chest expansion + subtle shoulder lift
+        # Composite breathing: radial chest expansion + subtle shoulder lift + 3 low-cost skirt/ribbon sway nodes
         if is_torso:
             chest_cx, chest_cy = self.torso_chest_center
             dist_y = np.exp(-((out[:, 1] - chest_cy) / 140.0) ** 2)
             expand = 1.0 + breath * 0.016
             out[:, 0] = chest_cx + (out[:, 0] - chest_cx) * (1.0 + (expand - 1.0) * dist_y)
             out[:, 1] = chest_cy + (out[:, 1] - chest_cy) * (1.0 + (expand - 1.0) * 0.65 * dist_y) - breath * 1.6 * dist_y
+            if not bool(frame.get("reduced_motion", False)):
+                t_sec = float(frame.get("t", 0.0))
+                hip_sway = float(frame.get("hip_sway", 0.0))
+                body_tx = float(frame.get("body_tx", 0.0))
+                skirt_top_y = float(self.belly_center_y) + 18.0
+                skirt_span = max(60.0, float(self.hip_anchor[1]) - skirt_top_y + 40.0)
+                s_u = np.clip((out[:, 1] - skirt_top_y) / skirt_span, 0.0, 1.0)
+                if np.any(s_u > 0.01):
+                    # 3 coupled low-cost hem/ribbon sway nodes (left pleat, center sash ribbon, right pleat)
+                    dx_norm = (out[:, 0] - chest_cx) / 110.0
+                    node_l = np.exp(-((dx_norm + 0.72) / 0.58) ** 2)
+                    node_c = np.exp(-(dx_norm / 0.42) ** 2)
+                    node_r = np.exp(-((dx_norm - 0.72) / 0.58) ** 2)
+                    drive = -hip_sway * 1.85 - body_tx * 0.22
+                    sway_l = drive + math.sin(t_sec * 2.15 + 0.15) * 1.9 + breath * 0.65
+                    sway_c = drive * 0.75 + math.sin(t_sec * 2.55 + 1.15) * 1.35
+                    sway_r = drive + math.sin(t_sec * 2.15 + 0.65) * 1.9 - breath * 0.65
+                    w_env = s_u * s_u * (3.0 - 2.0 * s_u)
+                    out[:, 0] += w_env * (node_l * sway_l + node_c * sway_c + node_r * sway_r)
+                    out[:, 1] += w_env * (
+                        node_l * abs(sway_l) * 0.14
+                        + node_c * math.sin(t_sec * 2.55 + 1.15) * 0.55
+                        + node_r * abs(sway_r) * 0.14
+                    )
             if abs(belly_squish) > 1e-3:
                 belly_w = np.exp(-((out[:, 1] - self.belly_center_y) / 90.0) ** 2)
                 out[:, 0] = chest_cx + (out[:, 0] - chest_cx) * (1.0 - belly_squish * 0.008 * belly_w)
@@ -631,25 +660,7 @@ class ArtMeshDeformer:
 
         out[:, 0] += float(frame.get("body_tx", 0.0)) * 0.65
         out[:, 1] += float(frame.get("body_ty", 0.0)) * 0.70
-
-        hip_sway = float(frame.get("hip_sway", 0.0))
-        if abs(hip_sway) > 1e-3:
-            out = _rot_pts_2d(out, self.hip_anchor, hip_sway * 0.45)
-
-        ms = frame.get("milestone") or {}
-        bs = float(ms.get("body_scale", 1.0))
-        if abs(bs - 1.0) > 1e-3:
-            hx, hy = self.hip_anchor
-            out[:, 0] = hx + (out[:, 0] - hx) * bs
-            out[:, 1] = hy + (out[:, 1] - hy) * bs
-
-        return self._apply_squash_and_entrance(
-            out,
-            ent_x=float(frame.get("entrance_offset_x", 0.0)),
-            ent_y=float(frame.get("entrance_hop_y", 0.0)),
-            squash_x=float(frame.get("squash_x", 1.0)),
-            squash_y=float(frame.get("squash_y", 1.0)),
-        )
+        return self._apply_body_scale_and_squash(out, frame)
 
     def _apply_body_scale_and_squash(self, pts: np.ndarray, frame: dict[str, Any]) -> np.ndarray:
         out = pts.copy()
@@ -702,7 +713,6 @@ class ArtMeshDeformer:
         l1 = l1_rest
         l2 = l2_rest
 
-        is_chibi = self.manifest.get("skin") == "small-chibi"
         mid_x = float((self.pivots.get("torso_body") or [self.hip_anchor[0]])[0])
         body_tx = float(frame.get("body_tx", 0.0)) * 0.65
         body_ty = float(frame.get("body_ty", 0.0)) * 0.70
@@ -726,8 +736,8 @@ class ArtMeshDeformer:
         approach_y = ax0 * st + ay0 * ct
 
         rest_back_off = hand_len * 0.72
-        # Match actual painted wrist->fingertip drop during typing (adult ~55px, chibi ~40.5px)
-        typing_back_off = 40.5 if is_chibi else 55.0
+        # Match actual painted wrist->fingertip drop during typing (~55px)
+        typing_back_off = 55.0
         back_off = rest_back_off + (typing_back_off - rest_back_off) * typing_posture_mix
         aim_x = tx - approach_x * back_off
         aim_y = ty - approach_y * back_off
@@ -822,6 +832,28 @@ class ArtMeshDeformer:
             "joints": joints,
         }
 
+    def _pose_left_tap_covers_mouse(self) -> bool:
+        if self.material_profile.get("paintedMouse") is False:
+            return False
+        p_orig = ((self.layers.get("pose_left_tap") or {}).get("orig")) or (0, 0, 0, 0)
+        return (
+            isinstance(p_orig, (list, tuple))
+            and len(p_orig) >= 4
+            and (float(p_orig[0]) + float(p_orig[2])) >= 800.0
+        )
+
+    def _standalone_mouse_target(self, frame: dict[str, Any]) -> tuple[float, float]:
+        dm = self.geom.get("deskMouse") or [788.0, 804.0]
+        mx0 = min(float(dm[0]), 788.0)
+        my0 = float(dm[1])
+        msw_x = float(frame.get("mouse_sweep_x", 0.0))
+        msw_y = float(frame.get("mouse_sweep_y", 0.0))
+        mclick = max(0.0, min(1.0, float(frame.get("mouse_click_flash", 0.0))))
+        return (
+            max(752.0, min(824.0, mx0 + msw_x)),
+            max(770.0, min(842.0, my0 + msw_y + mclick * 3.0)),
+        )
+
     def _deform_v6_sleeve(
         self,
         side: str,
@@ -833,15 +865,60 @@ class ArtMeshDeformer:
         layer_name: str = "",
     ) -> np.ndarray:
         arm_pose = frame.get("left_arm_pose" if side == "L" else "right_arm_pose") or {}
-        is_chibi = self.manifest.get("skin") == "small-chibi"
         kin = self.arm_kin[side]
         def_target = kin["idleTarget"]
         tx = float(arm_pose.get("target_x", def_target[0]))
         ty = float(arm_pose.get("target_y", def_target[1]))
-        if not is_chibi:
-            tip_rest = (365.0, 766.5) if side == "L" else (621.0, 767.0)
+        raw_tip_rest = kin.get("tipRest") or self.geom.get(f"sleeveTipRest{side}")
+        if isinstance(raw_tip_rest, (list, tuple)) and len(raw_tip_rest) >= 2:
+            tip_rest = (float(raw_tip_rest[0]), float(raw_tip_rest[1]))
         else:
-            tip_rest = (float(def_target[0]), float(def_target[1]))
+            tip_rest = (366.0, 789.0) if side == "L" else (620.0, 788.0)
+        btx = float(frame.get("body_tx", 0.0)) * 0.65
+        bty = float(frame.get("body_ty", 0.0)) * 0.70
+
+        # When pose_left_tap lacks a painted mouse arm (JK), smoothly bend idle_hand_R onto the mouse crown
+        mg_now = _clamp(float(frame.get("mouse_grab_mix", 0.0)), 0.0, 1.0)
+        if side == "R" and mg_now > 0.01 and not compact_perch and not self._pose_left_tap_covers_mouse():
+            tmx, tmy = self._standalone_mouse_target(frame)
+            px, py = 606.0, 470.0
+            r_vx, r_vy = tip_rest[0] - px, tip_rest[1] - py
+            len_r = max(1.0, math.hypot(r_vx, r_vy))
+            ux, uy = r_vx / len_r, r_vy / len_r
+            nx_u, ny_u = -uy, ux
+            # Aim fingertips squarely onto the mouse buttons/crown so they rest cleanly on top
+            t_vx, t_vy = (tmx - 2.0) - px, (tmy - 8.0) - py
+            len_t = max(1.0, math.hypot(t_vx, t_vy))
+            rot_full = (math.atan2(t_vy, t_vx) - math.atan2(r_vy, r_vx)) * mg_now
+            ext_full = 1.0 + (_clamp(len_t / len_r, 0.9, 1.38) - 1.0) * mg_now
+            # Pin upper shoulder (y<=510) snug inside blouse cut, curving smoothly past elbow onto mouse crown
+            t_sh = np.clip((pts[:, 1] - 504.0) / 76.0, 0.0, 1.0)
+            w_sh = t_sh * t_sh * (3.0 - 2.0 * t_sh)
+            rot_v = rot_full * w_sh
+            ext_v = 1.0 + (ext_full - 1.0) * w_sh
+            t_arc = np.clip((pts[:, 1] - 504.0) / max(1.0, tip_rest[1] - 504.0), 0.0, 1.0)
+            elbow_bulge = np.sin(t_arc * math.pi) * (14.0 * mg_now)
+            dx_p = pts[:, 0] - px
+            dy_p = pts[:, 1] - py
+            proj_u = dx_p * ux + dy_p * uy
+            proj_n = dx_p * nx_u + dy_p * ny_u + elbow_bulge
+            su = np.where(proj_u > 0.0, proj_u * ext_v, proj_u)
+            lx = su * ux + proj_n * nx_u
+            ly = su * uy + proj_n * ny_u
+            cr = np.cos(rot_v)
+            sr = np.sin(rot_v)
+            wx = px + lx * cr - ly * sr + btx
+            wy = py + lx * sr + ly * cr + bty
+            hw = self._get_hair_weights(layer_name, pts.shape[0]) if layer_name else None
+            if hw is not None:
+                wx = wx * (1.0 - hw) + (pts[:, 0] + btx) * hw
+                wy = wy * (1.0 - hw) + (pts[:, 1] + bty) * hw
+                chains = (frame.get("hair_physics") or {}).get("chains") or {}
+                if chains:
+                    fx_h, fy_h = self._sample_flow_field(pts, chains)
+                    wx += fx_h * hw
+                    wy += fy_h * hw
+            return self._apply_body_scale_and_squash(np.column_stack([wx, wy]).astype(np.float32), frame)
 
         # Inverse-map stage target through body_scale/hip_sway/body_tx/ty so fingertips land accurately on unscaled deskKbQuad
         ms = frame.get("milestone") or {}
@@ -861,28 +938,27 @@ class ArtMeshDeformer:
         sh0 = (float(kin["shoulder"][0]), float(kin["shoulder"][1]))
         el0 = (float(kin["elbow"][0]), float(kin["elbow"][1]))
         wr0 = (float(kin["wrist"][0]), float(kin["wrist"][1]))
-        y_top = 548.0 if not is_chibi else (sh0[1] + 24.0)
-        y_full = 705.0 if not is_chibi else (wr0[1] - 12.0)
+        reach_ease = _clamp((abs(dx_goal) - 80.0) / 100.0, 0.0, 1.0)
+        y_top = self.sleeve_y_top - reach_ease * 50.0
+        y_full = self.sleeve_y_full
         t_y = np.clip((pts[:, 1] - y_top) / max(1.0, y_full - y_top), 0.0, 1.0)
         w_y = t_y * t_y * (3.0 - 2.0 * t_y)
 
         wx = pts[:, 0] + btx + dx_goal * w_y
         wy = pts[:, 1] + bty + dy_goal * w_y
 
-        # Subtle press squash (scaleY 0.94..0.97) on forearm/cuff + inward tilt for center keys (G/H/T/Y/B/N)
-        tap_pulse = float(frame.get("left_tap_pulse" if side == "L" else "right_tap_pulse", 0.0))
-        ctr_reach = float(frame.get("center_reach_left" if side == "L" else "center_reach_right", 0.0))
-        if (tap_pulse > 0.02 or ctr_reach > 0.05) and not compact_perch and not is_chibi:
+        # Gentle cushion press squash & natural wrist angle driven by smoothed tap_depth (zero twitch/accordion)
+        tap_depth = _clamp(float(arm_pose.get("tap_depth", 0.0)), 0.0, 1.0)
+        if tap_depth > 0.02 and not compact_perch:
             t_sq = np.clip((pts[:, 1] - 640.0) / 90.0, 0.0, 1.0)
             w_sq = t_sq * t_sq * (3.0 - 2.0 * t_sq)
-            sq_y = 1.0 - 0.048 * _clamp(tap_pulse, 0.0, 1.0)
+            sq_y = 1.0 - 0.018 * tap_depth
             tip_y_now = tip_rest[1] + bty + dy_goal
             wy = wy + ((tip_y_now + (wy - tip_y_now) * sq_y) - wy) * w_sq
 
-        # Subtle wrist tilt pivoted around tip_rest so fingertip stays pinned onto the target keycap
-        tilt_extra = (1.0 if side == "L" else -1.0) * (-3.2 * ctr_reach * max(tap_pulse, 0.5)) if not compact_perch else 0.0
-        tilt_deg = _clamp(-dx_goal * 0.045 + tilt_extra, -11.0, 11.0) if not compact_perch else 0.0
-        if abs(tilt_deg) > 0.05 and not is_chibi:
+        # Subtle wrist tilt pivoted around tip_rest so fingertip stays calm and steady
+        tilt_deg = _clamp(-dx_goal * 0.032, -4.5, 4.5) if not compact_perch else 0.0
+        if abs(tilt_deg) > 0.05:
             t_hand = np.clip((pts[:, 1] - 690.0) / 45.0, 0.0, 1.0)
             w_hand = t_hand * t_hand * (3.0 - 2.0 * t_hand)
             cx_r, cy_r = tip_rest[0] + btx + dx_goal, tip_rest[1] + bty + dy_goal
@@ -894,6 +970,43 @@ class ArtMeshDeformer:
             rot_y = cy_r + rx_d * sr + ry_d * cr
             wx = wx + (rot_x - wx) * w_hand
             wy = wy + (rot_y - wy) * w_hand
+
+        # Localized fingertip-zone downward mesh bend per active finger (visible individual key presses on v6 hands)
+        if not compact_perch and pts.shape[0] > 0:
+            side_key = "left" if side == "L" else "right"
+            f_list = ((frame.get("fingers") or {}).get(side_key)) or []
+            if f_list:
+                hand_max_y = float(np.max(pts[:, 1]))
+                band_h = 66.0
+                t_fp = np.clip((pts[:, 1] - (hand_max_y - band_h)) / band_h, 0.0, 1.0)
+                w_fp = t_fp * t_fp * (3.0 - 2.0 * t_fp)
+                t_wr = np.clip((pts[:, 1] - (hand_max_y - 108.0)) / 42.0, 0.0, 1.0) * (1.0 - t_fp)
+                bot_mask = pts[:, 1] >= (hand_max_y - 54.0)
+                bot_xs = pts[bot_mask, 0] if np.any(bot_mask) else pts[:, 0]
+                bx_min, bx_max = float(np.min(bot_xs)), float(np.max(bot_xs))
+                bw = max(24.0, bx_max - bx_min)
+                sigma = max(10.0, bw * 0.16)
+                finger_dy = np.zeros(pts.shape[0], dtype=np.float32)
+                finger_dx = np.zeros(pts.shape[0], dtype=np.float32)
+                max_press = 0.0
+                # Spread fingers cleanly across bottom hand width (viewer-facing: L thumb=right..pinky=left, R thumb=left..pinky=right)
+                n_f = min(5, len(f_list))
+                for fi in range(n_f):
+                    fd = f_list[fi] or {}
+                    pr = _clamp(float(fd.get("press", 0.0)), 0.0, 1.0)
+                    imp = _clamp(float(fd.get("impulse", 0.0)), 0.0, 1.0)
+                    strength = _clamp(pr * 0.85 + imp * 0.55, 0.0, 1.2)
+                    if strength <= 0.015:
+                        continue
+                    max_press = max(max_press, min(1.0, strength))
+                    norm_pos = (float(n_f - 1 - fi) / max(1.0, float(n_f - 1))) if side == "L" else (float(fi) / max(1.0, float(n_f - 1)))
+                    col_x = bx_min + 0.12 * bw + norm_pos * 0.76 * bw
+                    g_col = np.exp(-0.5 * ((pts[:, 0] - col_x) / sigma) ** 2)
+                    finger_dy += g_col * (strength * 7.8)
+                    finger_dx += g_col * ((norm_pos - 0.5) * 2.2 * strength)
+                if max_press > 0.01:
+                    wy = wy + finger_dy * w_fp - (max_press * 1.8) * t_wr
+                    wx = wx + finger_dx * w_fp
 
         # Mask arm displacement by (1 - hair_weight) so shoulder hair follows continuous flowL/R instead
         hw = self._get_hair_weights(layer_name, pts.shape[0]) if layer_name else None
@@ -1079,18 +1192,21 @@ class ArtMeshDeformer:
         blink_mix = _clamp(float(frame.get("blink_mix", 0.0)), 0.0, 1.0)
         wink_r = _clamp(float(frame.get("wink_r", 0.0)), 0.0, 1.0)
 
+        # Single-winner base expression (never stack multiple expr_* layers);
+        # expression transitions are masked by a closed-eye blink in RigSimulation.
         picked_expr: list[tuple[str, float]] = []
-        remaining = 1.0
+        best_expr: str | None = None
+        best_w = 0.0
         for ename in ("expr_happy_purr", "expr_sleepy", "expr_comfort", "expr_curious", "expr_focus"):
             w = _clamp(float(expr_weights.get(ename, 0.0)), 0.0, 1.0)
-            if ename in available and w > 0.01 and remaining > 0.01:
-                a = min(w, remaining)
-                picked_expr.append((ename, a))
-                remaining -= a
-        picked_expr.reverse()
+            if ename in available and w > best_w and w >= 0.5:
+                best_expr = ename
+                best_w = w
+        if best_expr is not None:
+            picked_expr.append((best_expr, 1.0))
         w_blink = _clamp(float(expr_weights.get("expr_blink", max(blink_mix, wink_r))), 0.0, 1.0)
-        if "expr_blink" in available and w_blink > 0.01:
-            picked_expr.append(("expr_blink", w_blink))
+        if "expr_blink" in available and w_blink >= 0.5:
+            picked_expr.append(("expr_blink", 1.0))
 
         pose_weights = frame.get("pose_weights") or {}
         picked_pose: list[tuple[str, float]] = []
@@ -1098,11 +1214,13 @@ class ArtMeshDeformer:
             if not hide_desk_chair:
                 for pname in ("pose_left_tap", "pose_right_tap", "pose_both_tap", "pose_knead_kb"):
                     w = _clamp(float(pose_weights.get(pname, 0.0)), 0.0, 1.0)
-                    if pname in available and w > 0.01:
-                        picked_pose.append((pname, w))
+                    if pname == "pose_left_tap" and not self._pose_left_tap_covers_mouse():
+                        continue
+                    if pname in available and w >= 0.5:
+                        picked_pose.append((pname, 1.0))
             w_cf = _clamp(float(pose_weights.get("pose_cute_fists", 0.0)), 0.0, 1.0)
-            if "pose_cute_fists" in available and w_cf > 0.01:
-                picked_pose.append(("pose_cute_fists", w_cf))
+            if "pose_cute_fists" in available and w_cf >= 0.5:
+                picked_pose.append(("pose_cute_fists", 1.0))
         return picked_expr, picked_pose
 
     @staticmethod
@@ -1110,7 +1228,7 @@ class ArtMeshDeformer:
         manifest: dict[str, Any],
         active_poses: list[tuple[str, float]],
     ) -> tuple[float, float, float]:
-        """Return (torso_alpha, idle_hand_L_alpha, idle_hand_R_alpha) for v6 hybrid overlays."""
+        """Return binary (torso_alpha, idle_hand_L_alpha, idle_hand_R_alpha) with zero double-exposure."""
         hybrid_overlay = manifest.get("posePatchMode") == "hybrid-overlay"
         replace_set = set(manifest.get("poseReplaceTorso") or ["pose_cute_fists"])
         max_pa = max((pa for _, pa in active_poses), default=0.0)
@@ -1124,9 +1242,9 @@ class ArtMeshDeformer:
             default=0.0,
         )
         torso_driver = rep_pa if hybrid_overlay else max_pa
-        torso_alpha = 1.0 if torso_driver < 0.35 else max(0.0, (0.85 - torso_driver) / 0.50)
-        idle_l_alpha = 1.0 if hide_l < 0.25 else max(0.0, (0.75 - hide_l) / 0.50)
-        idle_r_alpha = 1.0 if hide_r < 0.25 else max(0.0, (0.75 - hide_r) / 0.50)
+        torso_alpha = 0.0 if torso_driver >= 0.5 else 1.0
+        idle_l_alpha = 0.0 if hide_l >= 0.5 else 1.0
+        idle_r_alpha = 0.0 if hide_r >= 0.5 else 1.0
         return torso_alpha, idle_l_alpha, idle_r_alpha
 
     def build_render_passes(
@@ -1173,26 +1291,10 @@ class ArtMeshDeformer:
             )
             torso_alpha, idle_l_alpha, idle_r_alpha = self.resolve_v6_hybrid_alphas(self.manifest, active_poses)
             mg_early = _clamp(float(frame.get("mouse_grab_mix", 0.0)), 0.0, 1.0)
-            if mg_early > 0.05 and not compact_perch and not walking_in:
-                # Quickly clear idle_hand_R underneath pose_left_tap so two forearms never double-draw
-                idle_r_alpha = min(idle_r_alpha, max(0.0, 1.0 - mg_early * 2.5))
-            # 1. Tail behind chair_back (hidden root tucked behind chair_back z-order)
-            if "tail" in self._layer_grids:
-                grid = (
-                    self._build_clipped_grid("tail", pre_cut_y)
-                    if compact_perch
-                    else self._layer_grids["tail"]
-                )
-                if grid is not None:
-                    pts, uvs, tris, _ = grid
-                    w_pts = self._deform_tail(pts, frame, walking_in)
-                    if compact_perch:
-                        w_pts[:, 1] = np.minimum(w_pts[:, 1], self.desk_cut_y)
-                    back_meshes.append(
-                        ("tail", w_pts, uvs, tris, 1.0)
-                    )
-
-            # 1b. Standalone anime desk tabletop behind chair armrests & character foreground
+            if mg_early >= 0.5 and self._pose_left_tap_covers_mouse() and not compact_perch and not walking_in:
+                # Binary midpoint swap so idle_hand_R and pose_left_tap never double-draw
+                idle_r_alpha = 0.0
+            # 1. Standalone anime desk tabletop behind chair armrests & character foreground
             if not hide_desk_chair:
                 d_pts = np.asarray(
                     [[42.0, 718.0], [982.0, 718.0], [982.0, 973.0], [42.0, 973.0]],
@@ -1213,6 +1315,22 @@ class ArtMeshDeformer:
                 )
                 add_layer(back_meshes, "chair_back", cb_pts, 1.0)
 
+            # 2a. Tail in front of chair_back and behind hair_back/torso_body (A8 z-order)
+            if "tail" in self._layer_grids:
+                grid = (
+                    self._build_clipped_grid("tail", pre_cut_y)
+                    if compact_perch
+                    else self._layer_grids["tail"]
+                )
+                if grid is not None:
+                    pts, uvs, tris, _ = grid
+                    w_pts = self._deform_tail(pts, frame, walking_in)
+                    if compact_perch:
+                        w_pts[:, 1] = np.minimum(w_pts[:, 1], self.desk_cut_y)
+                    back_meshes.append(
+                        ("tail", w_pts, uvs, tris, 1.0)
+                    )
+
             # 2b. Detached adult back-hair layer (fluffy volume bloom + root-pinned flow sway behind arms/torso)
             if "hair_back" in self._layer_grids:
                 hb_grid = (
@@ -1223,26 +1341,50 @@ class ArtMeshDeformer:
                 if hb_grid is not None:
                     h_pts, h_uvs, h_tris, _ = hb_grid
                     hb_out = h_pts.copy()
-                    u_hb = np.clip((h_pts[:, 1] - 415.0) / 265.0, 0.0, 1.0)
+                    hg = self.hair_geom
+                    u_hb = np.clip((h_pts[:, 1] - hg["root_y"]) / hg["span_y"], 0.0, 1.0)
+                    # Smooth multi-segment flow factor: upper (0..0.33) -> mid (0.33..0.67) -> lower/tips (0.67..1.0)
                     chains_hb = (frame.get("hair_physics") or {}).get("chains") or {}
                     fdx_hb, fdy_hb = self._sample_flow_field(h_pts, chains_hb) if chains_hb else (np.zeros(h_pts.shape[0], dtype=np.float32), np.zeros(h_pts.shape[0], dtype=np.float32))
                     breath_hb = float(frame.get("breath", 0.0))
                     t_hb = float(frame.get("t", 0.0))
-                    hb_mid_x = float(self.head_pivot[0])
-                    fluff_s = 1.0 + 0.018 * (0.5 + 0.5 * breath_hb) * np.sin(u_hb * math.pi)
-                    hb_out[:, 0] = (h_pts[:, 0] - hb_mid_x) * fluff_s + hb_mid_x
-                    lock_wave = np.sin(t_hb * 1.65 + h_pts[:, 1] * 0.012 + h_pts[:, 0] * 0.006) * 2.4 * u_hb
+                    hb_mid_x = hg["center_x"]
+                    # Tuck outer stray flare slightly inward while preserving lush mid-band volume breathing
+                    dx_from_mid = h_pts[:, 0] - hb_mid_x
+                    fluff_s = 1.0 + 0.014 * (0.5 + 0.5 * breath_hb) * np.sin(u_hb * math.pi)
+                    tuck_mul = 1.0 - hg["tuck_factor"] * (u_hb ** 1.15) * np.clip(np.abs(dx_from_mid) / max(1.0, (hg["right_bound"] - hg["left_bound"]) * 0.5), 0.0, 1.0)
+                    hb_out[:, 0] = hb_mid_x + dx_from_mid * fluff_s * tuck_mul
+                    tuck_env = hg.get("tuck_env") or []
+                    if len(tuck_env) >= 2:
+                        env_ys = np.array([p[0] for p in tuck_env], dtype=np.float32)
+                        env_ws = np.array([p[1] for p in tuck_env], dtype=np.float32)
+                        max_hw = np.interp(h_pts[:, 1], env_ys, env_ws)
+                        hb_out[:, 0] = hb_mid_x + np.clip(hb_out[:, 0] - hb_mid_x, -max_hw, max_hw)
+                    lock_wave = np.sin(t_hb * 1.60 + h_pts[:, 1] * 0.011 + h_pts[:, 0] * 0.005) * 2.1 * (u_hb ** 1.1)
                     hp_hb = frame.get("hair_physics") or {}
-                    hb_dx = 9.5 * np.tanh((fdx_hb + float(hp_hb.get("back_x", 0.0)) * 0.45 * (u_hb ** 1.2) + lock_wave) / 9.5)
-                    hb_dy = 5.0 * np.tanh((fdy_hb + breath_hb * 0.85 * (1.0 - u_hb * 0.45) + float(hp_hb.get("back_y", 0.0)) * 0.25 * u_hb) / 5.0)
-                    # Match _warp_head_pts head_blend at the neck/shoulder seam so turning head never shears hair_back
-                    neck_y_hb = float(self.neck_anchor[1])
-                    hb_raw_m = np.clip((neck_y_hb + 40.0 - h_pts[:, 1]) / 56.0, 0.0, 1.0)
-                    hb_blend = hb_raw_m * hb_raw_m * (3.0 - 2.0 * hb_raw_m)
+                    # Match _warp_head_pts rotation + translation smoothly across neck_anchor (0px shear discontinuity!)
+                    hb_blend = self._compute_head_blend(h_pts[:, 1])
+                    flow_w = np.clip((1.0 - hb_blend) * (0.35 + 0.65 * u_hb), 0.0, 1.0)
+                    hb_dx = 9.0 * np.tanh((fdx_hb + float(hp_hb.get("back_x", 0.0)) * 0.42 * (u_hb ** 1.15) + lock_wave) / 9.0)
+                    hb_dy = 4.6 * np.tanh((fdy_hb + breath_hb * 0.75 * (1.0 - u_hb * 0.45) + float(hp_hb.get("back_y", 0.0)) * 0.22 * u_hb) / 4.6)
+                    cx_hb, cy_hb = self.head_pivot
+                    look_x_hb = _clamp(float(frame.get("look_x", 0.0)), -1.2, 1.2)
+                    look_y_hb = _clamp(float(frame.get("look_y", 0.0)), -1.2, 1.2)
+                    yaw_hb = _clamp(look_x_hb * 0.16, -0.22, 0.22)
+                    pitch_hb = _clamp(look_y_hb * 0.12, -0.16, 0.16)
+                    fsx_hb = 1.0 + (math.cos(yaw_hb * 0.65) - 1.0) * hb_blend
+                    fsy_hb = 1.0 + (math.cos(pitch_hb * 0.65) - 1.0) * hb_blend
+                    hb_out[:, 0] = cx_hb + (hb_out[:, 0] - cx_hb) * fsx_hb
+                    hb_out[:, 1] = cy_hb + (hb_out[:, 1] - cy_hb) * fsy_hb
+                    rot_hb = np.radians(_clamp(float(frame.get("head_rot_deg", 0.0)), -9.5, 9.5) * hb_blend)
+                    cr_hb, sr_hb = np.cos(rot_hb), np.sin(rot_hb)
+                    rdx_hb, rdy_hb = hb_out[:, 0] - cx_hb, hb_out[:, 1] - cy_hb
+                    hb_out[:, 0] = cx_hb + rdx_hb * cr_hb - rdy_hb * sr_hb
+                    hb_out[:, 1] = cy_hb + rdx_hb * sr_hb + rdy_hb * cr_hb
                     btx_hb = float(frame.get("body_tx", 0.0)) * 0.65
                     bty_hb = float(frame.get("body_ty", 0.0)) * 0.70
-                    hb_out[:, 0] += btx_hb + _clamp(float(frame.get("head_tx", 0.0)) - btx_hb, -7.5, 7.5) * hb_blend + hb_dx * np.clip(u_hb * 2.2, 0.0, 1.0)
-                    hb_out[:, 1] += bty_hb + _clamp(float(frame.get("head_ty", 0.0)) - bty_hb, -5.0, 7.0) * hb_blend + hb_dy * np.clip(u_hb * 2.2, 0.0, 1.0)
+                    hb_out[:, 0] += btx_hb + _clamp(float(frame.get("head_tx", 0.0)) - btx_hb, -7.5, 7.5) * hb_blend + hb_dx * flow_w
+                    hb_out[:, 1] += bty_hb + _clamp(float(frame.get("head_ty", 0.0)) - bty_hb, -5.0, 7.0) * hb_blend + hb_dy * flow_w
                     ms_hb = frame.get("milestone") or {}
                     hs_hb = float(ms_hb.get("head_scale", 1.0))
                     bs_hb = float(ms_hb.get("body_scale", 1.0))
@@ -1270,13 +1412,13 @@ class ArtMeshDeformer:
                         hb_out[:, 1] = np.minimum(hb_out[:, 1], self.desk_cut_y)
                     back_meshes.append(("hair_back", hb_out, h_uvs, h_tris, 1.0))
 
-            # 3. Torso body (+ optional Lv.1 bell_bow; fade outer sleeves behind moving v6 arms)
+            # 3. Torso body (+ optional Lv.1 bell_bow; clip waist/skirt cleanly behind desk tabletop back lip)
             back_v_alphas: dict[int, np.ndarray] = {}
-            is_chibi_v6 = self.manifest.get("skin") == "small-chibi"
             if "torso_body" in self._layer_grids:
+                clip_torso_y = pre_cut_y if compact_perch else (hy + ((self.desk_cut_y + 2.0) - hy) / max(0.25, bs))
                 grid = (
-                    self._build_clipped_grid("torso_body", pre_cut_y)
-                    if compact_perch
+                    self._build_clipped_grid("torso_body", clip_torso_y)
+                    if (compact_perch or not hide_desk_chair)
                     else self._layer_grids["torso_body"]
                 )
                 if grid is not None:
@@ -1292,25 +1434,34 @@ class ArtMeshDeformer:
                     w_pts = self._warp_body_pts(pts_t, frame, is_torso=True)
                     if compact_perch:
                         w_pts[:, 1] = np.minimum(w_pts[:, 1], self.desk_cut_y)
-                    elif not is_chibi_v6:
+                    else:
+                        if not hide_desk_chair:
+                            w_pts[:, 1] = np.minimum(w_pts[:, 1], self.desk_cut_y + 2.0)
+                        tsf = self.torso_sleeve_fade
                         lp = frame.get("left_arm_pose") or {}
                         rp = frame.get("right_arm_pose") or {}
-                        dx_l = abs(float(lp.get("target_x", 365.0)) - 365.0)
-                        dx_r = abs(float(rp.get("target_x", 621.0)) - 621.0)
-                        hide_l = _clamp((dx_l - 18.0) / 34.0, 0.0, 1.0)
-                        hide_r = _clamp((dx_r - 18.0) / 34.0, 0.0, 1.0)
-                        mg_fade_r = _clamp(float(frame.get("mouse_grab_mix", 0.0)), 0.0, 1.0)
+                        def_lx = float((self.arm_kin.get("L") or {}).get("tipRest", [365.0])[0])
+                        def_rx = float((self.arm_kin.get("R") or {}).get("tipRest", [621.0])[0])
+                        dx_l = abs(float(lp.get("target_x", def_lx)) - def_lx)
+                        dx_r = abs(float(rp.get("target_x", def_rx)) - def_rx)
+                        hide_l = _clamp((dx_l - tsf["dxStart"]) / tsf["dxSpan"], 0.0, 1.0)
+                        hide_r = _clamp((dx_r - tsf["dxStart"]) / tsf["dxSpan"], 0.0, 1.0)
+                        # Fade torso right edge on starry-dress (painted sleeve edge) during mouse grab; keep JK sailor blouse opaque
+                        mg_fade_r = 1.0 if (
+                            float(frame.get("mouse_grab_mix", 0.0)) >= 0.5
+                            and (self._pose_left_tap_covers_mouse() or self._outfit_id != "starry-jk")
+                        ) else 0.0
                         if hide_l > 0.01 or hide_r > 0.01 or mg_fade_r > 0.01:
-                            t_vy = np.clip((pts[:, 1] - 518.0) / 27.0, 0.0, 1.0)
+                            t_vy = np.clip((pts[:, 1] - tsf["yStart"]) / tsf["ySpan"], 0.0, 1.0)
                             vy_m = t_vy * t_vy * (3.0 - 2.0 * t_vy)
-                            t_lx = np.clip((412.0 - pts[:, 0]) / 16.0, 0.0, 1.0)
-                            t_rx = np.clip((pts[:, 0] - 588.0) / 16.0, 0.0, 1.0)
-                            # Keep torso opaque up to x=602 during mouse grab so zero sliver opens beside pose_left_tap (x=599)
-                            t_rx_mg = np.clip((pts[:, 0] - 602.0) / 14.0, 0.0, 1.0)
+                            t_lx = np.clip((tsf["xL"] - pts[:, 0]) / 16.0, 0.0, 1.0)
+                            t_rx = np.clip((pts[:, 0] - tsf["xR"]) / 16.0, 0.0, 1.0)
+                            # Keep torso opaque up to x=xRMg during mouse grab so zero sliver opens beside pose_left_tap
+                            t_rx_mg = np.clip((pts[:, 0] - tsf["xRMg"]) / 14.0, 0.0, 1.0)
                             lx_m = t_lx * t_lx * (3.0 - 2.0 * t_lx)
                             rx_m = t_rx * t_rx * (3.0 - 2.0 * t_rx)
                             rx_mg_m = t_rx_mg * t_rx_mg * (3.0 - 2.0 * t_rx_mg)
-                            t_vy_mg = np.clip((pts[:, 1] - 538.0) / 26.0, 0.0, 1.0)
+                            t_vy_mg = np.clip((pts[:, 1] - tsf["yMgStart"]) / tsf["yMgSpan"], 0.0, 1.0)
                             vy_mg = t_vy_mg * t_vy_mg * (3.0 - 2.0 * t_vy_mg)
                             fade = np.maximum(np.maximum(lx_m * hide_l, rx_m * hide_r) * vy_m, rx_mg_m * mg_fade_r * vy_mg)
                             if hw_t is not None:
@@ -1327,7 +1478,7 @@ class ArtMeshDeformer:
                     )
 
             ornament = str((frame.get("milestone") or {}).get("ornament") or "bell_bow")
-            if (not walking_in) and (not bool(frame.get("squeezed"))) and ornament in ("bell_bow", "kitten_bows"):
+            if (not walking_in) and (not bool(frame.get("squeezed"))) and self.bell_bow_enabled and ornament in ("bell_bow", "kitten_bows"):
                 bb = self.geom.get("bellBow") or [self.hip_anchor[0], self.neck_anchor[1] + 38.0]
                 bx = float(bb[0]) + float(frame.get("body_tx", 0.0)) * 0.65
                 by = float(bb[1]) + float(frame.get("body_ty", 0.0)) * 0.70
@@ -1410,17 +1561,11 @@ class ArtMeshDeformer:
             chains_p = (frame.get("hair_physics") or {}).get("chains") or {}
             after_eyes_v_alphas: dict[int, np.ndarray] = {}
             for side, hname, ha in (("L", "idle_hand_L", idle_l_alpha), ("R", "idle_hand_R", idle_r_alpha)):
-                if hname not in self._layer_grids:
-                    self.last_arm_joints[side] = self._solve_v6_sleeve_ik(
-                        side, frame, compact_perch=compact_perch, alpha=ha
-                    )["joints"]
-                    continue
-                if ha <= 0.01:
-                    self.last_arm_joints[side] = self._solve_v6_sleeve_ik(
-                        side, frame, compact_perch=compact_perch, alpha=ha
-                    )["joints"]
-                    continue
-                grid = self._build_clipped_grid(hname, pre_cut_y) if compact_perch else self._layer_grids[hname]
+                grid = (
+                    (self._build_clipped_grid(hname, pre_cut_y) if compact_perch else self._layer_grids[hname])
+                    if (hname in self._layer_grids and ha > 0.01)
+                    else None
+                )
                 if grid is None:
                     self.last_arm_joints[side] = self._solve_v6_sleeve_ik(
                         side, frame, compact_perch=compact_perch, alpha=ha
@@ -1439,7 +1584,7 @@ class ArtMeshDeformer:
             mtilt = float(frame.get("mouse_tilt_deg", 0.0))
             mclick = float(frame.get("mouse_click_flash", 0.0))
             for pname, p_alpha in active_poses:
-                pose_a = min(1.0, float(p_alpha) * 1.18)
+                pose_a = 1.0 if float(p_alpha) >= 0.5 else 0.0
                 if pose_a <= 0.01 or pname not in self._layer_grids:
                     continue
                 grid = (
@@ -1471,11 +1616,17 @@ class ArtMeshDeformer:
                 if compact_perch:
                     w_pts[:, 1] = np.minimum(w_pts[:, 1], self.desk_cut_y)
                 elif pname in ("pose_left_tap", "pose_right_tap"):
-                    # Soften upper crossfade across y=518..558 so zero horizontal tone step shows across the gold bow
-                    t_up = np.clip((pts[:, 1] - 518.0) / 40.0, 0.0, 1.0)
+                    # Soften upper crossfade across manifest poseUpperFade so zero horizontal tone step shows across chest bow
+                    puf = self.pose_upper_fade
+                    t_up = np.clip((pts[:, 1] - puf["yStart"]) / puf["ySpan"], 0.0, 1.0)
                     up_m = (t_up * t_up * (3.0 - 2.0 * t_up)).astype(np.float32)
                     if hw_p is not None:
                         up_m = np.maximum(up_m, np.clip(hw_p * 2.0, 0.0, 1.0).astype(np.float32))
+                    if pname == "pose_left_tap" and not hide_desk_chair:
+                        # Hide inner lower skirt corner (x<638, y>722) behind desk back rim so zero notch shows
+                        sk_x = np.clip((638.0 - pts[:, 0]) / 10.0, 0.0, 1.0)
+                        sk_y = np.clip((pts[:, 1] - (self.desk_cut_y - 3.0)) / 6.0, 0.0, 1.0)
+                        up_m = (up_m * (1.0 - sk_x * sk_y)).astype(np.float32)
                     after_eyes_v_alphas[len(after_eyes_meshes)] = up_m
                 after_eyes_meshes.append(
                     (
@@ -1494,318 +1645,6 @@ class ArtMeshDeformer:
                 "after_eyes_meshes": after_eyes_meshes,
                 "after_eyes_v_alphas": after_eyes_v_alphas,
             }
-
-        # 1. Chair back (omitted in compact_perch or walk_in)
-        if not hide_desk_chair and "chair_back" in self._layer_grids:
-            pts, _, _, _ = self._layer_grids["chair_back"]
-            cb_pts = pts.copy()
-            cb_pts[:, 0] += float(frame.get("chair_tx", 0.0))
-            cb_pts[:, 1] += float(frame.get("chair_ty", 0.0))
-            cb_pts = self._apply_squash_and_entrance(
-                cb_pts, ent_x=0.0, ent_y=0.0, squash_x=1.0, squash_y=1.0
-            )
-            add_layer(back_meshes, "chair_back", cb_pts, 1.0)
-
-        # 2. 5-Node curved tail
-        if "tail" in self._layer_grids:
-            pts, _, _, _ = self._layer_grids["tail"]
-            add_layer(back_meshes, "tail", self._deform_tail(pts, frame, walking_in), 1.0)
-
-        # 3. Back hair (2D head acceleration + drag inertia)
-        if "hair_back" in self._layer_grids:
-            pts, _, _, t_norm = self._layer_grids["hair_back"]
-            hb_pts = self._warp_head_pts(
-                pts,
-                "hair_back",
-                frame,
-                extra_tx=-float(frame.get("look_x", 0.0)) * 2.2 + float(hair_p.get("back_x", frame.get("hair_back_dx", 0.0))) * 0.5,
-                extra_ty=float(hair_p.get("back_y", 0.0)) * 0.5,
-                tip_sway_x=float(hair_p.get("back_x", 0.0)) * 0.9,
-                tip_sway_y=float(hair_p.get("back_y", 0.0)) * 0.8,
-                t_norm=t_norm,
-            )
-            add_layer(back_meshes, "hair_back", hb_pts, 1.0)
-
-        # 4. Upper arms (behind torso_body)
-        reach_mix = _clamp(float(frame.get("reach_mix", 0.0)), 0.0, 1.0)
-        reach_side = "R" if str(frame.get("reach_side") or "left") == "right" else "L"
-        idle_gl = _clamp(float(frame.get("idle_gesture_l", 0.0)), 0.0, 1.0)
-        idle_gr = _clamp(float(frame.get("idle_gesture_r", 0.0)), 0.0, 1.0)
-        cute_fists_on = float(frame.get("cute_fists_mix", 0.0)) > 0.005
-        arm_alpha_l = 0.0 if (idle_gl > 0.005 or (reach_mix > 0.005 and reach_side == "L") or cute_fists_on) else 1.0
-        arm_alpha_r = 0.0 if (idle_gr > 0.005 or (reach_mix > 0.005 and reach_side == "R") or cute_fists_on) else 1.0
-        arms_l = self._deform_arm_chain("L", frame.get("left_arm_pose") or {}, frame) if self.has_3joint else {}
-        arms_r = self._deform_arm_chain("R", frame.get("right_arm_pose") or {}, frame) if self.has_3joint else {}
-        for ua_name in ("upper_arm_L", "upper_arm_R"):
-            is_l = ua_name.endswith("_L")
-            src = arms_l if is_l else arms_r
-            a_ua = arm_alpha_l if is_l else arm_alpha_r
-            if ua_name in src and a_ua > 0.01:
-                pts, uvs, tris = src[ua_name]
-                back_meshes.append((ua_name, pts, uvs, tris, a_ua))
-
-        # 5. Torso body (+ collar bell bow behind head/ears!)
-        if "torso_body" in self._layer_grids:
-            pts, _, _, _ = self._layer_grids["torso_body"]
-            add_layer(back_meshes, "torso_body", self._warp_body_pts(pts, frame, is_torso=True), 1.0)
-
-        ornament = str((frame.get("milestone") or {}).get("ornament") or "bell_bow")
-        if (not walking_in) and (not bool(frame.get("squeezed"))) and ornament in ("bell_bow", "kitten_bows"):
-            bb = self.geom.get("bellBow") or [512.0, 456.0]
-            bx = float(bb[0]) + float(frame.get("body_tx", 0.0)) * 0.65
-            by = float(bb[1]) + float(frame.get("body_ty", 0.0)) * 0.70
-            hw, hh = 36.0, 27.0
-            b_pts = np.asarray(
-                [[bx - hw, by - hh], [bx + hw, by - hh], [bx + hw, by + hh], [bx - hw, by + hh]],
-                dtype=np.float32,
-            )
-            b_pts = _rot_pts_2d(b_pts, (bx, by), math.sin(float(frame.get("t", 0.0)) * 3.1) * 1.6)
-            b_pts = self._warp_body_pts(b_pts, frame, is_torso=False)
-            b_uvs = np.asarray([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
-            b_tris = np.asarray([0, 1, 2, 0, 2, 3], dtype=np.uint16)
-            back_meshes.append(("prop_bell_bow", b_pts, b_uvs, b_tris, 1.0))
-
-        # 6. Ears & Head base
-        p_ear_l = tuple(float(v) for v in self.pivots.get("ear_left", [418.0, 165.0]))
-        p_ear_r = tuple(float(v) for v in self.pivots.get("ear_right", [606.0, 165.0]))
-        if "ear_left" in self._layer_grids:
-            pts, _, _, _ = self._layer_grids["ear_left"]
-            add_layer(
-                back_meshes,
-                "ear_left",
-                self._warp_head_pts(pts, "ear_left", frame, extra_rot=float(frame.get("ear_l_deg", 0.0)), extra_piv=p_ear_l),
-            )
-        if "ear_right" in self._layer_grids:
-            pts, _, _, _ = self._layer_grids["ear_right"]
-            add_layer(
-                back_meshes,
-                "ear_right",
-                self._warp_head_pts(pts, "ear_right", frame, extra_rot=float(frame.get("ear_r_deg", 0.0)), extra_piv=p_ear_r),
-            )
-        if "head_base" in self._layer_grids:
-            pts, _, _, _ = self._layer_grids["head_base"]
-            add_layer(back_meshes, "head_base", self._warp_head_pts(pts, "head_base", frame))
-
-        # 7. Eyes (v5 stencil-clipped vs legacy v2 fallback)
-        if self.is_v5:
-            if "blush" in self._layer_grids:
-                pts, _, _, _ = self._layer_grids["blush"]
-                add_layer(back_meshes, "blush", self._warp_head_pts(pts, "blush", frame), alpha=blush_mix)
-
-            wink_r = _clamp(float(frame.get("wink_r", 0.0)), 0.0, 1.0)
-            eye_open_alpha = (1.0 - happy_mix) if not dizzy_active else 0.0
-            iris_dx = float(frame.get("iris_dx", 0.0))
-            iris_dy = float(frame.get("iris_dy", 0.0))
-            thetas = np.linspace(0.0, 2.0 * math.pi, 25, endpoint=True, dtype=np.float32)
-
-            if eye_open_alpha > 0.01:
-                for side in ("L", "R"):
-                    b_eye = blink_mix if side == "L" else max(blink_mix, wink_r)
-                    ap = self.eye_aperture.get(side) or {"cx": 453.5, "cy": 328.2, "rx": 24.5, "ry": 21.5}
-                    ap_cx = float(ap["cx"])
-                    ap_cy = float(ap["cy"]) + b_eye * 3.5
-                    ap_rx = float(ap["rx"]) * 1.04
-                    open_scale = max(0.02, 1.0 - (b_eye ** 0.85) * 0.98) * (1.0 - squint_mix * 0.28)
-                    ap_ry = float(ap["ry"]) * open_scale
-
-                    ring = np.empty((1 + len(thetas), 2), dtype=np.float32)
-                    ring[0] = (ap_cx, ap_cy)
-                    ring[1:, 0] = ap_cx + np.cos(thetas) * ap_rx
-                    ring[1:, 1] = ap_cy + np.sin(thetas) * ap_ry
-                    warped_ap = self._warp_head_pts(ring, f"sclera_{side}", frame)
-
-                    eye_layers: list[tuple[str, np.ndarray, np.ndarray, np.ndarray, float]] = []
-                    for lname, dx, dy in (
-                        (f"sclera_{side}", 0.0, 0.0),
-                        (f"eye_iris_{side}", iris_dx, iris_dy),
-                        (f"eye_highlight_{side}", iris_dx * 1.15, iris_dy * 1.15),
-                    ):
-                        if lname in self._layer_grids:
-                            pts, uvs, tris, _ = self._layer_grids[lname]
-                            eye_layers.append(
-                                (lname, self._warp_head_pts(pts, lname, frame, extra_tx=dx, extra_ty=dy), uvs, tris, eye_open_alpha)
-                            )
-                    eye_stencils.append((side, warped_ap, eye_open_alpha, eye_layers))
-
-                # Eyelids on top of stencil-clipped eyes
-                for side in ("L", "R"):
-                    b_eye = blink_mix if side == "L" else max(blink_mix, wink_r)
-                    up_name = f"eyelid_upper_{side}"
-                    lo_name = f"eyelid_lower_{side}"
-                    if up_name in self._layer_grids:
-                        pts, _, _, t_norm = self._layer_grids[up_name]
-                        drop_y = b_eye * 34.0 + squint_mix * 7.0
-                        pts_d = pts.copy()
-                        pts_d[:, 1] += (0.25 + 0.75 * t_norm) * drop_y
-                        add_layer(after_eyes_meshes, up_name, self._warp_head_pts(pts_d, up_name, frame), alpha=eye_open_alpha)
-                    if lo_name in self._layer_grids:
-                        pts, _, _, t_norm = self._layer_grids[lo_name]
-                        lift_y = -(b_eye * 9.0 + squint_mix * 6.0)
-                        pts_d = pts.copy()
-                        pts_d[:, 1] += (0.30 + 0.70 * (1.0 - t_norm)) * lift_y
-                        add_layer(after_eyes_meshes, lo_name, self._warp_head_pts(pts_d, lo_name, frame), alpha=eye_open_alpha)
-
-                if min(blink_mix, max(blink_mix, wink_r)) > 0.72 and "eyes_blink" in self._layer_grids:
-                    pts, _, _, _ = self._layer_grids["eyes_blink"]
-                    bl_alpha = ((min(blink_mix, max(blink_mix, wink_r)) - 0.72) / 0.28) * eye_open_alpha
-                    add_layer(after_eyes_meshes, "eyes_blink", self._warp_head_pts(pts, "eyes_blink", frame), alpha=bl_alpha)
-
-            # Brows
-            for b_name in ("brow_L", "brow_R"):
-                if b_name in self._layer_grids:
-                    pts, _, _, _ = self._layer_grids[b_name]
-                    add_layer(
-                        after_eyes_meshes,
-                        b_name,
-                        self._warp_head_pts(pts, b_name, frame, extra_ty=-brow_y * 5.0),
-                        alpha=1.0,
-                    )
-
-            # Mouth + Happy face blend
-            viseme = str(frame.get("mouth_viseme") or "closed")
-            mouth_name = f"mouth_{viseme}"
-            if mouth_name not in self._layer_grids:
-                mouth_name = "mouth_closed"
-            mouth_open = _clamp(float(frame.get("mouth_open_y", 0.0)), 0.0, 1.0)
-            speaking = mouth_open > 0.14 and viseme != "closed"
-
-            if happy_mix > 0.01 and not dizzy_active and "face_happy" in self._layer_grids:
-                pts, _, _, _ = self._layer_grids["face_happy"]
-                add_layer(after_eyes_meshes, "face_happy", self._warp_head_pts(pts, "face_happy", frame), alpha=happy_mix)
-
-            mouth_alpha = 1.0 if speaking else max(0.0, 1.0 - happy_mix * 0.85)
-            if mouth_alpha > 0.02 and mouth_name in self._layer_grids:
-                pts, _, _, t_norm = self._layer_grids[mouth_name]
-                pts_m = pts.copy()
-                if mouth_name != "mouth_closed":
-                    mpiv = self.pivots.get(mouth_name, [511.5, 385.0])
-                    pts_m[:, 1] = float(mpiv[1]) + (pts_m[:, 1] - float(mpiv[1])) * (0.82 + 0.36 * mouth_open)
-                add_layer(after_eyes_meshes, mouth_name, self._warp_head_pts(pts_m, mouth_name, frame), alpha=mouth_alpha)
-        else:
-            # Legacy v2 fallback (e.g. starry-academy skin)
-            iris_dx = float(frame.get("iris_dx", 0.0))
-            iris_dy = float(frame.get("iris_dy", 0.0))
-            for ir_name in ("eye_iris_L", "eye_iris_R"):
-                if ir_name in self._layer_grids:
-                    pts, _, _, _ = self._layer_grids[ir_name]
-                    add_layer(back_meshes, ir_name, self._warp_head_pts(pts, ir_name, frame, extra_tx=iris_dx, extra_ty=iris_dy))
-            if "eye_lids_mask" in self._layer_grids:
-                pts, _, _, _ = self._layer_grids["eye_lids_mask"]
-                add_layer(after_eyes_meshes, "eye_lids_mask", self._warp_head_pts(pts, "eye_lids_mask", frame))
-            if blink_mix > 0.01 and happy_mix < 0.98 and "eyes_blink" in self._layer_grids:
-                pts, _, _, _ = self._layer_grids["eyes_blink"]
-                add_layer(after_eyes_meshes, "eyes_blink", self._warp_head_pts(pts, "eyes_blink", frame), alpha=blink_mix * (1.0 - happy_mix))
-            if happy_mix > 0.01 and not dizzy_active and "face_happy" in self._layer_grids:
-                pts, _, _, _ = self._layer_grids["face_happy"]
-                add_layer(after_eyes_meshes, "face_happy", self._warp_head_pts(pts, "face_happy", frame), alpha=happy_mix)
-
-        # 8. Side hair locks, front bangs (ON TOP of eyes/brows!), ahoge
-        p_lock_l = tuple(float(v) for v in self.pivots.get("hair_lock_left", [398.0, 345.0]))
-        p_lock_r = tuple(float(v) for v in self.pivots.get("hair_lock_right", [624.0, 345.0]))
-        p_ahoge = tuple(float(v) for v in self.pivots.get("ahoge", [506.0, 106.0]))
-
-        if "hair_lock_left" in self._layer_grids:
-            pts, _, _, t_norm = self._layer_grids["hair_lock_left"]
-            add_layer(
-                after_eyes_meshes,
-                "hair_lock_left",
-                self._warp_head_pts(
-                    pts,
-                    "hair_lock_left",
-                    frame,
-                    extra_rot=float(frame.get("lock_l_deg", 0.0)),
-                    extra_piv=p_lock_l,
-                    tip_sway_x=float(hair_p.get("lock_l_x", 0.0)) * 0.45,
-                    tip_sway_y=float(hair_p.get("lock_l_y", 0.0)) * 0.45,
-                    t_norm=t_norm,
-                ),
-            )
-        if "hair_lock_right" in self._layer_grids:
-            pts, _, _, t_norm = self._layer_grids["hair_lock_right"]
-            add_layer(
-                after_eyes_meshes,
-                "hair_lock_right",
-                self._warp_head_pts(
-                    pts,
-                    "hair_lock_right",
-                    frame,
-                    extra_rot=float(frame.get("lock_r_deg", 0.0)),
-                    extra_piv=p_lock_r,
-                    tip_sway_x=float(hair_p.get("lock_r_x", 0.0)) * 0.45,
-                    tip_sway_y=float(hair_p.get("lock_r_y", 0.0)) * 0.45,
-                    t_norm=t_norm,
-                ),
-            )
-        if "hair_bangs_front" in self._layer_grids:
-            pts, _, _, t_norm = self._layer_grids["hair_bangs_front"]
-            add_layer(
-                after_eyes_meshes,
-                "hair_bangs_front",
-                self._warp_head_pts(
-                    pts,
-                    "hair_bangs_front",
-                    frame,
-                    tip_sway_x=float(hair_p.get("bangs_x", 0.0)) * 0.6,
-                    tip_sway_y=float(hair_p.get("bangs_y", 0.0)) * 0.6,
-                    t_norm=t_norm,
-                ),
-            )
-        if "ahoge" in self._layer_grids:
-            pts, _, _, t_norm = self._layer_grids["ahoge"]
-            add_layer(
-                after_eyes_meshes,
-                "ahoge",
-                self._warp_head_pts(
-                    pts,
-                    "ahoge",
-                    frame,
-                    extra_rot=float(frame.get("ahoge_deg", 0.0)),
-                    extra_piv=p_ahoge,
-                    tip_sway_x=float(hair_p.get("ahoge_x", 0.0)) * 0.55,
-                    tip_sway_y=float(hair_p.get("ahoge_y", 0.0)) * 0.55,
-                    t_norm=t_norm,
-                    pin_bottom=True,
-                ),
-            )
-
-        # 9. Keyboard foreground (omitted in compact_perch or walk_in)
-        kb_drop = 0.0 if hide_desk_chair else (
-            max(float(frame.get("left_tap_pulse", 0.0)), float(frame.get("right_tap_pulse", 0.0))) * 1.65
-            + float(frame.get("kb_tap_offset", 0.0))
-        )
-        if not hide_desk_chair and "keyboard_fg" in self._layer_grids:
-            pts, _, _, _ = self._layer_grids["keyboard_fg"]
-            kb_pts = pts.copy()
-            kb_pts[:, 1] += kb_drop
-            add_layer(after_eyes_meshes, "keyboard_fg", kb_pts, 1.0)
-
-        # 10. Hands & Forearms IN FRONT OF keyboard_fg (hand first so cuff overlaps wrist cleanly!)
-        if self.has_3joint:
-            use_art = bool(frame.get("use_articulated_hands", True))
-            for is_l, side_dict, a_arm in ((True, arms_l, arm_alpha_l), (False, arms_r, arm_alpha_r)):
-                if a_arm <= 0.01:
-                    continue
-                parts = ("forearm_L",) if (is_l and use_art) else (("forearm_R",) if (not is_l and use_art) else ("hand_L", "hand_R", "forearm_L", "forearm_R"))
-                for part in parts:
-                    if part in side_dict:
-                        pts, uvs, tris = side_dict[part]
-                        after_eyes_meshes.append((part, pts, uvs, tris, a_arm))
-        else:
-            l_name = "arm_left_tap" if (not walking_in and frame.get("left_down")) else "arm_left_idle"
-            r_name = "arm_right_tap" if (not walking_in and frame.get("right_down")) else "arm_right_idle"
-            for aname, is_down, pulse, sign, a_arm in (
-                (l_name, bool(frame.get("left_down")), float(frame.get("left_tap_pulse", 0.0)), -1.0, arm_alpha_l),
-                (r_name, bool(frame.get("right_down")), float(frame.get("right_tap_pulse", 0.0)), 1.0, arm_alpha_r),
-            ):
-                if a_arm > 0.01 and aname in self._layer_grids:
-                    pts, _, _, _ = self._layer_grids[aname]
-                    ap = pts.copy()
-                    if is_down and not walking_in:
-                        ap[:, 0] += sign * pulse * 1.5
-                        ap[:, 1] += pulse * 3.5 + float(frame.get("body_ty", 0.0)) * 0.5
-                    else:
-                        ap[:, 1] += -float(frame.get("breath", 0.0)) * 1.1 + float(frame.get("body_ty", 0.0)) * 0.5
-                    add_layer(after_eyes_meshes, aname, self._warp_body_pts(ap, frame), alpha=a_arm)
 
         return {
             "back_meshes": back_meshes,

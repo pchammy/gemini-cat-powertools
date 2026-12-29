@@ -1,11 +1,16 @@
-"""Offscreen visual QA capture sheet for Gemini Cat v1.0.0 ArtMesh Desktop Pet (PyQt6 + QtOpenGL)."""
+"""Offscreen visual QA capture sheet for Gemini Cat ArtMesh Desktop Pet (PyQt6 + QtOpenGL)."""
 
 from __future__ import annotations
 
 import argparse
+import json
+import logging
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
+
+_LOG = logging.getLogger("gemini_cat.qa_capture")
 
 from PyQt6.QtCore import QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
@@ -19,7 +24,20 @@ if str(DESKTOP_DIR) not in sys.path:
 from gemini_cat_pet import GeminiCatPetWindow  # noqa: E402
 from pet_core import PetConfigStore  # noqa: E402
 
-OUT_PATH = PLUGIN_ROOT / "tests" / "_tmp_desktop_qa.png"
+
+def _read_plugin_version() -> str:
+    try:
+        pkg = json.loads((PLUGIN_ROOT / "package.json").read_text(encoding="utf-8"))
+        ver = str(pkg.get("version") or "").strip()
+        if ver:
+            return ver
+    except Exception as exc:
+        _LOG.debug("Failed reading package.json version: %s", exc)
+    return "unknown"
+
+
+PLUGIN_VERSION = _read_plugin_version()
+OUT_PATH = Path(tempfile.gettempdir()) / "gemini_cat_desktop_qa.png"
 
 ACADEMIC_EVENT: dict[str, Any] = {
     "eventId": "qa-v6-hybrid",
@@ -124,62 +142,64 @@ def render_pet_custom(
     steps: int = 4,
     step_dt: float = 0.024,
 ) -> tuple[QPixmap, str]:
-    """Render one GeminiCatPetWindow offscreen and return (QPixmap, renderer_kind)."""
-    store = PetConfigStore(PLUGIN_ROOT / "tests" / "_tmp_qa_state.json")
-    store.update(
-        {
-            "x": 0,
-            "y": 0,
-            "scale": scale,
-            "framing": framing,
-            "key_hud_mode": key_hud_mode,
-            "locked": False,
-            "follow_antigravity": False,
-            "auto_squeeze": False,
-            "squeezed": False,
-            "skin": skin,
-            "scene_override": "auto",
-            "milestone_override": milestone_override,
-        },
-        persist=False,
-    )
-    win = GeminiCatPetWindow(
-        config_store=store,
-        task_events_path=PLUGIN_ROOT / "tests" / "_tmp_qa_events.json",
-        enable_global_hooks=False,
-        skip_entrance=True,
-    )
-    win.bubble_event = dict(ACADEMIC_EVENT)
-    if milestone_override is not None:
-        win.set_milestone_override(milestone_override)
-    if scene != "auto":
-        win.set_scene_override(scene)
-        win.sim.set_active_scene(scene)
-    if squeezed:
-        win.set_squeezed(True, persist=False)
-    elif framing in ("full", "half", "micro"):
-        win.sim.set_compact_perch(False)
-        win.sim.set_camera_preset(framing, instant=True)
+    """Render one GeminiCatPetWindow offscreen and return (QPixmap, renderer_kind, frame_info)."""
+    with tempfile.TemporaryDirectory(prefix="gemini-cat-qa-") as tmp:
+        tmp_dir = Path(tmp)
+        store = PetConfigStore(tmp_dir / "qa_state.json")
+        store.update(
+            {
+                "x": 0,
+                "y": 0,
+                "scale": scale,
+                "framing": framing,
+                "key_hud_mode": key_hud_mode,
+                "locked": False,
+                "follow_antigravity": False,
+                "auto_squeeze": False,
+                "squeezed": False,
+                "skin": skin,
+                "scene_override": "auto",
+                "milestone_override": milestone_override,
+            },
+            persist=False,
+        )
+        win = GeminiCatPetWindow(
+            config_store=store,
+            task_events_path=tmp_dir / "qa_events.json",
+            enable_global_hooks=False,
+            skip_entrance=True,
+        )
+        win.bubble_event = dict(ACADEMIC_EVENT)
+        if milestone_override is not None:
+            win.set_milestone_override(milestone_override)
+        if scene != "auto":
+            win.set_scene_override(scene)
+            win.sim.set_active_scene(scene)
+        if squeezed:
+            win.set_squeezed(True, persist=False)
+        elif framing in ("full", "half", "micro"):
+            win.sim.set_compact_perch(False)
+            win.sim.set_camera_preset(framing, instant=True)
 
-    setup_fn(win)
-    for _ in range(max(1, steps)):
-        win._latest_frame = win.sim.step(step_dt)
+        setup_fn(win)
+        for _ in range(max(1, steps)):
+            win._latest_frame = win.sim.step(step_dt)
 
-    pix = QPixmap(win.size())
-    pix.fill(Qt.GlobalColor.transparent)
-    win.render(pix)
-    renderer_kind = win.stage_renderer.renderer_kind
+        pix = QPixmap(win.size())
+        pix.fill(Qt.GlobalColor.transparent)
+        win.render(pix)
+        renderer_kind = win.stage_renderer.renderer_kind
 
-    img = pix.toImage()
-    for cx, cy in ((0, 0), (img.width() - 1, 0), (0, img.height() - 1), (img.width() - 1, img.height() - 1)):
-        if img.pixelColor(cx, cy).alpha() != 0:
-            raise AssertionError(f"Non-transparent corner ({cx}, {cy}) alpha={img.pixelColor(cx, cy).alpha()}")
+        img = pix.toImage()
+        for cx, cy in ((0, 0), (img.width() - 1, 0), (0, img.height() - 1), (img.width() - 1, img.height() - 1)):
+            if img.pixelColor(cx, cy).alpha() != 0:
+                raise AssertionError(f"Non-transparent corner ({cx}, {cy}) alpha={img.pixelColor(cx, cy).alpha()}")
 
-    frame_info = dict(win._latest_frame or {})
-    win.stage_renderer.cleanup()
-    win.close()
-    win.deleteLater()
-    return pix, renderer_kind, frame_info
+        frame_info = dict(win._latest_frame or {})
+        win.stage_renderer.cleanup()
+        win.close()
+        win.deleteLater()
+        return pix, renderer_kind, frame_info
 
 
 def run_phase2_captures(out_dir: Path) -> int:
@@ -241,7 +261,7 @@ def run_phase2_captures(out_dir: Path) -> int:
     }
 
     def render_state(name: str, *, dark: bool, setup_fn, steps: int = 12, step_dt: float = 0.022, scale: float = 0.9, show_bubble: bool = False):
-        store = PetConfigStore(PLUGIN_ROOT / "tests" / "_tmp_qa_state.json")
+        store = PetConfigStore(tmp_dir / "qa_state.json")
         store.update(
             {
                 "x": 0,
@@ -261,7 +281,7 @@ def run_phase2_captures(out_dir: Path) -> int:
         )
         win = GeminiCatPetWindow(
             config_store=store,
-            task_events_path=PLUGIN_ROOT / "tests" / "_tmp_qa_events.json",
+            task_events_path=tmp_dir / "qa_events.json",
             enable_global_hooks=False,
             skip_entrance=True,
         )
@@ -307,119 +327,118 @@ def run_phase2_captures(out_dir: Path) -> int:
         return bg, pix, info
 
     report = []
-    try:
-        render_state("d01_idle_light", dark=False, steps=18, setup_fn=lambda w: (w.sim.set_target_gaze(0.0, 0.0), w.sim.set_whisper("", 0.0)))
-        _, _, i1 = render_state("d02_idle_dark", dark=True, steps=18, setup_fn=lambda w: (w.sim.set_target_gaze(0.0, 0.0), w.sim.set_whisper("", 0.0)))
-        report.append(i1)
+    with tempfile.TemporaryDirectory(prefix="gemini-cat-qa-p2-") as tmp:
+        tmp_dir = Path(tmp)
+        try:
+            render_state("d01_idle_light", dark=False, steps=18, setup_fn=lambda w: (w.sim.set_target_gaze(0.0, 0.0), w.sim.set_whisper("", 0.0)))
+            _, _, i1 = render_state("d02_idle_dark", dark=True, steps=18, setup_fn=lambda w: (w.sim.set_target_gaze(0.0, 0.0), w.sim.set_whisper("", 0.0)))
+            report.append(i1)
 
-        def setup_multirow(w):
-            w.sim.set_whisper("正在敲 G / H 键喵~", 3.0, "happy")
-            w.sim.apply_extended_pressed_codes({"ShiftLeft", "KeyG", "KeyH", "KeyT", "KeyY", "KeyB"})
-        _, _, i2 = render_state("d03_hud_multirow", dark=True, steps=10, setup_fn=setup_multirow)
-        report.append(i2)
+            def setup_multirow(w):
+                w.sim.set_whisper("正在敲 G / H 键喵~", 3.0, "happy")
+                w.sim.apply_extended_pressed_codes({"ShiftLeft", "KeyG", "KeyH", "KeyT", "KeyY", "KeyB"})
+            _, _, i2 = render_state("d03_hud_multirow", dark=True, steps=10, setup_fn=setup_multirow)
+            report.append(i2)
 
-        def setup_idle_key(w):
-            w.sim.set_whisper("", 0.0)
-            w.sim.apply_extended_pressed_codes(set())
-        _, _, i3 = render_state("d04_key_idle", dark=True, steps=10, setup_fn=setup_idle_key)
-        report.append(i3)
+            def setup_idle_key(w):
+                w.sim.set_whisper("", 0.0)
+                w.sim.apply_extended_pressed_codes(set())
+            _, _, i3 = render_state("d04_key_idle", dark=True, steps=10, setup_fn=setup_idle_key)
+            report.append(i3)
 
-        def setup_key_g(w):
-            w.sim.set_whisper("", 0.0)
-            w.sim.apply_extended_pressed_codes({"KeyG"})
-        _, _, i4 = render_state("d05_key_G", dark=True, steps=6, step_dt=0.02, setup_fn=setup_key_g)
-        report.append(i4)
+            def setup_key_g(w):
+                w.sim.set_whisper("", 0.0)
+                w.sim.apply_extended_pressed_codes({"KeyG"})
+            _, _, i4 = render_state("d05_key_G", dark=True, steps=6, step_dt=0.02, setup_fn=setup_key_g)
+            report.append(i4)
 
-        def setup_key_h(w):
-            w.sim.set_whisper("", 0.0)
-            w.sim.apply_extended_pressed_codes({"KeyH"})
-        _, _, i5 = render_state("d06_key_H", dark=True, steps=6, step_dt=0.02, setup_fn=setup_key_h)
-        report.append(i5)
+            def setup_key_h(w):
+                w.sim.set_whisper("", 0.0)
+                w.sim.apply_extended_pressed_codes({"KeyH"})
+            _, _, i5 = render_state("d06_key_H", dark=True, steps=6, step_dt=0.02, setup_fn=setup_key_h)
+            report.append(i5)
 
-        def setup_mouse_left(w):
-            w.sim.set_whisper("", 0.0)
-            w.sim.set_target_gaze(-1.0, -0.4)
-            w.sim.feed_cursor_motion(-220, -40, 0.02)
-        _, _, i6 = render_state("d07_mouse_left", dark=True, steps=20, step_dt=0.02, setup_fn=setup_mouse_left)
-        report.append(i6)
+            def setup_mouse_left(w):
+                w.sim.set_whisper("", 0.0)
+                w.sim.set_target_gaze(-1.0, -0.4)
+                w.sim.feed_cursor_motion(-220, -40, 0.02)
+            _, _, i6 = render_state("d07_mouse_left", dark=True, steps=20, step_dt=0.02, setup_fn=setup_mouse_left)
+            report.append(i6)
 
-        def setup_mouse_center(w):
-            w.sim.set_whisper("", 0.0)
-            w.sim.set_target_gaze(0.0, 0.0)
-            w.sim.feed_cursor_motion(20, 0, 0.02)
-        _, _, i7 = render_state("d08_mouse_center", dark=True, steps=18, step_dt=0.02, setup_fn=setup_mouse_center)
-        report.append(i7)
+            def setup_mouse_center(w):
+                w.sim.set_whisper("", 0.0)
+                w.sim.set_target_gaze(0.0, 0.0)
+                w.sim.feed_cursor_motion(20, 0, 0.02)
+            _, _, i7 = render_state("d08_mouse_center", dark=True, steps=18, step_dt=0.02, setup_fn=setup_mouse_center)
+            report.append(i7)
 
-        def setup_mouse_right_click(w):
-            w.sim.set_whisper("", 0.0)
-            w.sim.set_target_gaze(1.0, 0.35)
-            w.sim.feed_cursor_motion(220, 40, 0.02)
-            for _ in range(16):
-                w.sim.step(0.02)
-            w.sim.notify_mouse_click()
-        _, _, i8 = render_state("d09_mouse_right_click", dark=True, steps=2, step_dt=0.015, setup_fn=setup_mouse_right_click)
-        report.append(i8)
+            def setup_mouse_right_click(w):
+                w.sim.set_whisper("", 0.0)
+                w.sim.set_target_gaze(1.0, 0.35)
+                w.sim.feed_cursor_motion(220, 40, 0.02)
+                for _ in range(16):
+                    w.sim.step(0.02)
+                w.sim.notify_mouse_click()
+            _, _, i8 = render_state("d09_mouse_right_click", dark=True, steps=2, step_dt=0.015, setup_fn=setup_mouse_right_click)
+            report.append(i8)
 
-        # Render OwnerStyleNoticeDialog & OwnerStylePopup (0T & AI modes)
-        notice_dlg = OwnerStyleNoticeDialog(language="zh", pending_enable=True)
-        notice_dlg.show()
-        app.processEvents()
-        npix = QPixmap(notice_dlg.size())
-        npix.fill(Qt.GlobalColor.transparent)
-        notice_dlg.render(npix)
-        npix.save(str(out_dir / "d10_owner_notice.png"))
-        notice_dlg.close()
+            # Render OwnerStyleNoticeDialog & OwnerStylePopup (0T & AI modes)
+            notice_dlg = OwnerStyleNoticeDialog(language="zh", pending_enable=True)
+            notice_dlg.show()
+            app.processEvents()
+            npix = QPixmap(notice_dlg.size())
+            npix.fill(Qt.GlobalColor.transparent)
+            notice_dlg.render(npix)
+            npix.save(str(out_dir / "d10_owner_notice.png"))
+            notice_dlg.close()
 
-        store_tmp = PetConfigStore(PLUGIN_ROOT / "tests" / "_tmp_qa_state.json")
-        win_tmp = GeminiCatPetWindow(config_store=store_tmp, task_events_path=PLUGIN_ROOT / "tests" / "_tmp_qa_events.json", enable_global_hooks=False, skip_entrance=True)
-        popup = OwnerStylePopup(win_tmp._owner_style_store, language="zh")
-        popup.refresh(language="zh", fetch=False, payload=sample_owner)
-        popup.show()
-        app.processEvents()
-        ppix = QPixmap(popup.size())
-        ppix.fill(Qt.GlobalColor.transparent)
-        popup.render(ppix)
-        ppix.save(str(out_dir / "d11_owner_popup_0t.png"))
+            store_tmp = PetConfigStore(tmp_dir / "qa_state.json")
+            win_tmp = GeminiCatPetWindow(config_store=store_tmp, task_events_path=tmp_dir / "qa_events.json", enable_global_hooks=False, skip_entrance=True)
+            popup = OwnerStylePopup(win_tmp._owner_style_store, language="zh")
+            popup.refresh(language="zh", fetch=False, payload=sample_owner)
+            popup.show()
+            app.processEvents()
+            ppix = QPixmap(popup.size())
+            ppix.fill(Qt.GlobalColor.transparent)
+            popup.render(ppix)
+            ppix.save(str(out_dir / "d11_owner_popup_0t.png"))
 
-        ai_owner = json.loads(json.dumps(sample_owner))
-        ai_owner["tokenMode"] = "ai_manual"
-        ai_owner["config"]["aiDistillEnabled"] = True
-        ai_owner["config"]["hasApiKey"] = True
-        ai_owner["config"]["aiDailyCount"] = 1
-        ai_owner["profile"]["tokenMode"] = "ai_manual"
-        ai_owner["profile"]["aiDistillEnabled"] = True
-        ai_owner["profile"]["aiDailyCount"] = 1
-        popup.refresh(language="zh", fetch=False, payload=ai_owner)
-        app.processEvents()
-        ppix2 = QPixmap(popup.size())
-        ppix2.fill(Qt.GlobalColor.transparent)
-        popup.render(ppix2)
-        ppix2.save(str(out_dir / "d12_owner_popup_ai.png"))
-        popup.close()
-        win_tmp.stage_renderer.cleanup()
-        win_tmp.close()
+            ai_owner = json.loads(json.dumps(sample_owner))
+            ai_owner["tokenMode"] = "ai_manual"
+            ai_owner["config"]["aiDistillEnabled"] = True
+            ai_owner["config"]["hasApiKey"] = True
+            ai_owner["config"]["aiDailyCount"] = 1
+            ai_owner["profile"]["tokenMode"] = "ai_manual"
+            ai_owner["profile"]["aiDistillEnabled"] = True
+            ai_owner["profile"]["aiDailyCount"] = 1
+            popup.refresh(language="zh", fetch=False, payload=ai_owner)
+            app.processEvents()
+            ppix2 = QPixmap(popup.size())
+            ppix2.fill(Qt.GlobalColor.transparent)
+            popup.render(ppix2)
+            ppix2.save(str(out_dir / "d12_owner_popup_ai.png"))
+            popup.close()
+            win_tmp.stage_renderer.cleanup()
+            win_tmp.close()
 
-        (out_dir / "desktop_phase2_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"Saved desktop Phase 2 captures -> {out_dir}")
-        for r in report:
-            print(" ", r)
-    finally:
-        for tmp_name in ("_tmp_qa_state.json", "_tmp_qa_events.json"):
-            tmp_p = PLUGIN_ROOT / "tests" / tmp_name
-            if tmp_p.exists():
-                tmp_p.unlink()
-        app.quit()
+            (out_dir / "desktop_phase2_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"Saved desktop Phase 2 captures -> {out_dir}")
+            for r in report:
+                print(" ", r)
+        finally:
+            app.quit()
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Render v1.0.0 Gemini Cat Desktop Pet ArtMesh QA sheet.")
+    parser = argparse.ArgumentParser(description=f"Render v{PLUGIN_VERSION} Gemini Cat Desktop Pet ArtMesh QA sheet.")
     parser.add_argument("--skip-entrance", action="store_true", help="Accepted for CLI compatibility.")
     parser.add_argument("--out", type=Path, default=None, help="Optional output PNG path.")
     parser.add_argument("--baseline", type=Path, default=None, help="Optional baseline PNG for pixel-diff regression check.")
     parser.add_argument("--diff-out", type=Path, default=None, help="Optional diff heatmap PNG output path.")
     parser.add_argument("--diff-threshold", type=float, default=0.05, help="Max allowed differing-pixel ratio (0..1).")
     parser.add_argument("--phase2-out", type=Path, default=None, help="Optional directory for Phase 2 desktop pet captures (HUD, G/H, mouse sweep, Owner Style dialogs).")
+    parser.add_argument("--allow-software", action="store_true", help="Allow software renderer fallback (for headless/offscreen CI runners without OpenGL).")
     args = parser.parse_args(argv)
 
     if args.phase2_out is not None:
@@ -649,14 +668,26 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"PIXEL_DIFF_EXCEEDED: {diff_ratio:.5f} > {args.diff_threshold:.5f}", file=sys.stderr)
                 return 2
     finally:
-        for tmp_name in ("_tmp_qa_state.json", "_tmp_qa_events.json"):
-            tmp_p = PLUGIN_ROOT / "tests" / tmp_name
-            if tmp_p.exists():
-                tmp_p.unlink()
         app.quit()
 
-    if any(r not in ("opengl", "moc3") for r in renderers):
-        print(f"ERROR: expected opengl/moc3 renderer on all tiles, got {renderers}", file=sys.stderr)
+    sw = ("software",) if args.allow_software else ()
+    allowed_by_tile = (
+        ("opengl", "moc3") + sw,                # 1. full desk light
+        ("opengl", "moc3") + sw,                # 2. dark + Lv.4 ring
+        ("opengl", "moc3") + sw,                # 3. 2.5D head turn + typing
+        ("opengl", "moc3", "action_pose") + sw, # 4. sip_milk_tea static pose
+        ("opengl", "moc3") + sw,                # 5. half framing
+        ("none", "opengl", "moc3") + sw,        # 6. squeezed peek overlay
+        ("opengl", "moc3") + sw,                # 7. scale 0.78 simplified
+        ("opengl", "moc3") + sw,                # 8. error badge + healthy quota
+    )
+    bad = [
+        (idx + 1, r, allowed_by_tile[idx])
+        for idx, r in enumerate(renderers)
+        if idx >= len(allowed_by_tile) or r not in allowed_by_tile[idx]
+    ]
+    if bad:
+        print(f"ERROR: unexpected renderer(s) {bad} in {renderers}", file=sys.stderr)
         return 1
     return 0
 

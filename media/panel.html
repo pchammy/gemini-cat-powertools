@@ -67,11 +67,12 @@
     </div>
     <div class="card">
       <strong>运行模式说明</strong><br />
-      角色渲染已迁移至 Antigravity 对话页原生 Shadow DOM 浮层与 Windows 透明桌宠，不再在旧版 VS Code Webview 中重复加载重型 Live2D 资源。
+      角色渲染已迁移至 Antigravity 对话页原生 Shadow DOM 浮层与 Windows 透明桌宠，不再在旧版 VS Code Webview 中重复加载重型 Live2D 资源。<br />
+      支持默认尺寸 <code>90%</code>（预设 <code>75%</code> / <code>90%</code> / <code>110%</code>）、形象衣橱、全屏应用自动避让、零衰减陪伴等级与可选本地/OpenAI/Ollama 风格记忆（默认关闭）。
     </div>
     <div class="card">
       <strong>常用快捷键（桌面宠 / 浮层）</strong><br />
-      <code>Ctrl+Shift+T</code> 锁定穿透 · <code>Ctrl+Shift+B</code> 任务账单气泡 · <code>Ctrl+Shift+K</code> 切换键盘条 · <code>Ctrl+Shift+F</code> 切换取景 · <code>Ctrl+Shift+S</code> 挤扁探头 · <code>Ctrl+Shift+G</code> 晚安总结
+      <code>Ctrl+Alt+Shift+T</code> 锁定穿透 · <code>Ctrl+Alt+Shift+D</code> 专注模式（勿扰） · <code>Ctrl+Alt+Shift+B</code> 任务账单气泡 · <code>Ctrl+Alt+Shift+K</code> 切换键盘条 · <code>Ctrl+Alt+Shift+F</code> 切换取景 · <code>Ctrl+Alt+Shift+S</code> 挤扁探头 · <code>Ctrl+Alt+Shift+G</code> 晚安总结 · <code>Ctrl+Alt+Shift+1–4</code> 切换表情
     </div>
   </main>
   <script type="text/javascript">
@@ -80,6 +81,23 @@
       if (window.__SIDECAR_MODE__ && el) {
         el.textContent = 'Sidecar Host Active · Antigravity CDP Native Overlay Ready';
       }
+      window.addEventListener('message', function (ev) {
+        var msg = ev && ev.data;
+        if (!msg || typeof msg !== 'object' || !el) return;
+        if (msg.type === 'init') {
+          el.textContent = 'VS Code Bridge Ready · Antigravity CDP Native Overlay';
+        } else if (msg.type === 'ide-event') {
+          if (msg.kind === 'error_surge') {
+            el.textContent = 'Diagnostics: ' + String(msg.errorCount || 0) + ' errors detected';
+          } else if (msg.kind === 'error_cleared') {
+            el.textContent = 'Diagnostics: all errors cleared';
+          } else if (msg.kind === 'git_commit') {
+            el.textContent = 'Git commit detected';
+          } else if (msg.kind === 'terminal_exit') {
+            el.textContent = 'Terminal exited (' + String(msg.exitCode) + ')';
+          }
+        }
+      });
       try {
         if (typeof acquireVsCodeApi === 'function') {
           var vscode = acquireVsCodeApi();

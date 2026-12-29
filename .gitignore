@@ -33,14 +33,17 @@ incomplete-tasks.json
 # Scratch, QA artifacts & exports
 artifacts/
 exports/
+_archive_refs/
 tests/_tmp_*
 tmp/
 *.tmp
 
-# Keep only active v6-adult master art sources; exclude retired chibi/v4 sources
+# Keep active v6-adult & v6-adult-jk master art sources; exclude retired sources
 assets/rig-sources/*
 !assets/rig-sources/v6-adult/
 !assets/rig-sources/v6-adult/**
+!assets/rig-sources/v6-adult-jk/
+!assets/rig-sources/v6-adult-jk/**
 
 # OS & editor files
 .DS_Store

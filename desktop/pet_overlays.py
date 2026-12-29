@@ -50,45 +50,17 @@ from pet_core import (
     format_duration_ms,
     format_usd,
     is_hybrid_v6_manifest,
+    log_rate_limited,
     pick_cost_mood,
     resolve_language,
 )
 
-DEFAULT_DESK_KB_QUAD: tuple[tuple[float, float], ...] = (
-    (292.0, 796.0),
-    (732.0, 796.0),
-    (758.0, 894.0),
-    (266.0, 894.0),
-)
-_DESK_KEY_BY_LABEL: dict[str, dict[str, Any]] = {}
-for _k in EXTENDED_KEYS:
-    _DESK_KEY_BY_LABEL.setdefault(_k["label"], _k)
+import logging
+_LOG = logging.getLogger("gemini_cat.overlays")
+_BOTTOM_FADE_SCRATCH: dict[tuple[int, int, float], QImage] = {}
 
-STAR_PALETTES = (
-    (QColor(122, 222, 250), QColor(191, 181, 252), QColor(245, 173, 224), QColor(252, 232, 166)),
-    (QColor(250, 166, 219), QColor(209, 173, 252), QColor(133, 217, 252), QColor(252, 219, 184)),
-    (QColor(252, 232, 158), QColor(250, 181, 224), QColor(173, 186, 252), QColor(125, 224, 252)),
-)
-
-# Light-starry palette tokens shared across HUD & speech cards
-LS_INK = QColor(15, 23, 42)
-LS_TITLE = QColor(30, 41, 59)
-LS_MUTED = QColor(51, 65, 85)
-LS_INDIGO = QColor(79, 70, 229)
-LS_PINK = QColor(219, 39, 119)
-LS_GOLD_INK = QColor(180, 83, 9)
-LS_LAVENDER_BORDER = QColor(255, 255, 255, 192)
-LS_HAPPY_BORDER = QColor(255, 255, 255, 206)
-LS_COZY_BORDER = QColor(255, 255, 255, 206)
-
-_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
-_FINGER_MAX_LEN = (34.0, 40.0, 42.0, 40.0, 35.0)
-_FINGER_BASE_R = (5.1, 4.5, 4.6, 4.3, 3.9)
-_FINGER_TIP_R = (4.1, 3.7, 3.8, 3.5, 3.2)
-_SKIN_INK = QColor("#6d4d6d")
-
-from pet_overlays_stage import (_OPTIONAL_PROP_CACHE, _resolve_hand_style, _draw_lace_cuff_collar, _load_optional_prop_pixmap, _bilerp_quad, _pt_tuple, _poly_tuples, draw_crystal_star, _make_starry_gradient, _draw_starry_card, _StageProj, _draw_clean_empty_keyboard, _draw_empty_gaming_chair, _draw_perch_rim_shadow, _lerp_pt, _heatmap_color, _draw_collar_bell_bow, _draw_star_hairpins, _draw_gemini_star_ring, _draw_desk_mouse_prop, _draw_evolution_burst, _draw_turbo_ear_glow, _draw_night_sleep_cap, _catch_star_stage_pos, _draw_comfort_milk_tea, _draw_catch_star_prop, _draw_dizzy_spiral_eyes, _draw_claw_swipe_arc, _draw_bug_swat_fx, _draw_goodnight_ritual, _draw_starlight_fish_feast, _draw_scene_ambiance, _paint_desk_keyboard_overlay, _paint_center_key_glow_above_hands, paint_desk_keyboard_overlay)
-from pet_overlays_arms import (_fallback_arm_joints, _stroke_finger_capsules, _render_unified_hand, _paint_articulated_hand, _paint_cel_anime_arm, _paint_idle_gesture_arms, _paint_cute_fists, _paint_sleeve_segment, _paint_extended_grasp_arm, _paint_desk_key_popups, _clamp_peripheral_sparkle, _paint_stage_sparkles, paint_squeezed_peek)
+from pet_overlays_stage import (DEFAULT_DESK_KB_QUAD, _DESK_KEY_BY_LABEL, STAR_PALETTES, LS_INK, LS_TITLE, LS_MUTED, LS_INDIGO, LS_PINK, LS_GOLD_INK, LS_LAVENDER_BORDER, LS_HAPPY_BORDER, LS_COZY_BORDER, _PLUGIN_ROOT, _FINGER_MAX_LEN, _FINGER_BASE_R, _FINGER_TIP_R, _SKIN_INK, _OPTIONAL_PROP_CACHE, _resolve_hand_style, _draw_lace_cuff_collar, _load_optional_prop_pixmap, _bilerp_quad, _pt_tuple, _poly_tuples, draw_crystal_star, _make_starry_gradient, _draw_starry_card, _StageProj, _draw_clean_empty_keyboard, _draw_empty_gaming_chair, _draw_perch_rim_shadow, _lerp_pt, _heatmap_color, _draw_collar_bell_bow, _draw_star_hairpins, _draw_gemini_star_ring, _draw_desk_mouse_prop, _draw_evolution_burst, _draw_turbo_ear_glow, _draw_night_sleep_cap, _catch_star_stage_pos, _draw_comfort_milk_tea, _draw_catch_star_prop, _draw_dizzy_spiral_eyes, _draw_claw_swipe_arc, _draw_bug_swat_fx, _draw_goodnight_ritual, _draw_starlight_fish_feast, _draw_scene_ambiance, _paint_desk_keyboard_overlay, _paint_center_key_glow_above_hands, paint_desk_keyboard_overlay)
+from pet_overlays_arms import (_fallback_arm_joints, _stroke_finger_capsules, _render_unified_hand, _paint_articulated_hand, _paint_idle_gesture_arms, _paint_cute_fists, _paint_sleeve_segment, _paint_extended_grasp_arm, _paint_desk_key_popups, _clamp_peripheral_sparkle, _paint_stage_sparkles, paint_squeezed_peek)
 from pet_overlays_hud import (paint_whisper_pill, paint_key_bubbles, paint_task_bubble, paint_micro_bubble, paint_capsule, paint_desk_ticker_pill, paint_key_hud, build_layer_pixmaps_and_icon, _quota_arc_color, paint_agent_status_and_quota, PrivacyNoticeDialog, TypingStatsPopup, _owner_style_tr, OwnerStyleNoticeDialog, _CheckMarkBox, OwnerStylePopup, _refresh_owner_popup_if_open, show_owner_style_notice_for, toggle_owner_style_popup_for, apply_owner_style_toggle_for, clear_owner_style_for)
 
 
@@ -164,13 +136,18 @@ def paint_stage_foreground_overlays(
         painter.restore()
         return
 
-    if ornament in ("bell_bow", "kitten_bows") and not bool(frame.get("bell_bow_rendered_in_stage")):
+    # Note: in hybrid-master-v6 manifests, pose_left_tap holds the viewer-RIGHT arm + mouse and
+    # pose_right_tap holds the viewer-LEFT poised hand (kept for backward compatibility with existing tests/atlases).
+    pose_mix = float(frame.get("action_pose_mix", 0.0))
+    pose_clear = pose_mix < 0.35
+
+    if pose_clear and ornament in ("bell_bow", "kitten_bows") and not bool(frame.get("bell_bow_rendered_in_stage")):
         painter.save()
         proj.apply_transform(painter, scale_mode="body")
         _draw_collar_bell_bow(painter, proj, float(frame.get("body_tx", 0.0)) * 0.65, float(frame.get("body_ty", 0.0)) * 0.7, t)
         painter.restore()
 
-    if scene_mode == "turbo":
+    if pose_clear and scene_mode == "turbo":
         ear_tips = proj.geom.get("earTips")
         tip_l = _pt_tuple(ear_tips[0], (348.0, 66.0)) if isinstance(ear_tips, (list, tuple)) and len(ear_tips) >= 2 else (348.0, 66.0)
         tip_r = _pt_tuple(ear_tips[1], (672.0, 66.0)) if isinstance(ear_tips, (list, tuple)) and len(ear_tips) >= 2 else (672.0, 66.0)
@@ -182,29 +159,27 @@ def paint_stage_foreground_overlays(
         ):
             _draw_turbo_ear_glow(painter, proj, tip, col, t, layer_name=lname, rot_deg=erot, piv=epiv)
 
-    if frame.get("dizzy_active"):
+    if pose_clear and frame.get("dizzy_active"):
         _draw_dizzy_spiral_eyes(painter, proj, t)
 
-    if ornament in ("star_ribbon", "teen_clips"):
+    if pose_clear and ornament in ("star_ribbon", "teen_clips"):
         _draw_star_hairpins(painter, proj, t)
     # Round 3: halo ring disabled in live rendering (def _draw_gemini_star_ring preserved for tests)
 
-    if scene_mode == "night":
+    if pose_clear and scene_mode == "night":
         _draw_night_sleep_cap(painter, proj, t)
 
     kb_drop = 0.0 if (walking_in or compact_perch) else (
         max(float(frame.get("left_tap_pulse", 0.0)), float(frame.get("right_tap_pulse", 0.0))) * 0.55
         + float(frame.get("kb_tap_offset", 0.0))
     )
-    if not compact_perch:
+    if not compact_perch and pose_clear:
         if walking_in:
             _draw_clean_empty_keyboard(painter, proj)
         if scene_mode == "comfort" and idle_action != "sip_milk_tea":
             _draw_comfort_milk_tea(painter, proj, t, kb_drop, held_pose=False)
         if key_hud_mode == "desk" and not skip_desk_overlay:
             _paint_desk_keyboard_overlay(painter, proj, kb_drop, show_key_heatmap=show_key_heatmap, key_counts=key_counts)
-        if key_hud_mode == "desk" and not walking_in:
-            _paint_center_key_glow_above_hands(painter, proj, kb_drop)
         if not walking_in:
             _draw_desk_mouse_prop(painter, proj, kb_drop)
         if key_hud_mode == "desk" and show_key_bubbles and not walking_in:
@@ -247,7 +222,7 @@ def paint_stage_foreground_overlays(
             fingers=fingers.get("right"), posture_mix=posture_mix, kb_drop=kb_drop,
             tap_pulse=float(frame.get("right_tap_pulse", 0.0)), alpha=desk_r_alpha,
         )
-    if not walking_in:
+    if not walking_in and pose_mix < 0.35:
         _paint_idle_gesture_arms(painter, proj, manifest, resolved_joints, compact_perch)
     if not walking_in and not compact_perch and float(frame.get("reach_mix", 0.0)) > 0.005 and not is_v6:
         _paint_extended_grasp_arm(painter, proj, manifest, resolved_joints)
@@ -262,9 +237,9 @@ def paint_stage_foreground_overlays(
         else:
             _paint_cute_fists(painter, proj, manifest, resolved_joints)
 
-    if idle_action == "catch_star":
+    if pose_clear and idle_action == "catch_star":
         _draw_catch_star_prop(painter, proj, t)
-    elif idle_action == "ear_radar":
+    elif pose_clear and idle_action == "ear_radar":
         ear_tips = proj.geom.get("earTips")
         tips = (
             (_pt_tuple(ear_tips[0], (348.0, 66.0)), _pt_tuple(ear_tips[1], (672.0, 66.0)))
@@ -338,7 +313,7 @@ def paint_stage_foreground_overlays(
             painter.setPen(QPen(fg_col, max(1.6, zs * 0.22), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             painter.drawPath(zpath)
         painter.restore()
-    elif idle_action == "double_blink_daze":
+    elif pose_clear and idle_action == "double_blink_daze":
         p_ia = max(0.0, min(1.0, float(frame.get("idle_action_progress", 0.5))))
         env_db = math.sin(p_ia * math.pi)
         cx_db = proj.neck_anchor[0]
@@ -376,12 +351,19 @@ def paint_stage_with_bottom_fade(
         dev = painter.device()
         if dev is not None and hasattr(dev, "devicePixelRatioF"):
             dpr = max(1.0, float(dev.devicePixelRatioF()))
-    except Exception:
+    except Exception as exc:
+        log_rate_limited(_LOG, "bottom_fade_dpr", logging.DEBUG, "devicePixelRatioF fallback to 1.0: %s", exc)
         dpr = 1.0
     iw = max(2, round(stage_rect.width() * dpr))
     ih = max(2, round(stage_rect.height() * dpr))
-    img = QImage(iw, ih, QImage.Format.Format_ARGB32_Premultiplied)
-    img.setDevicePixelRatio(dpr)
+    buf_key = (iw, ih, round(dpr, 3))
+    img = _BOTTOM_FADE_SCRATCH.get(buf_key)
+    if img is None or img.isNull():
+        if len(_BOTTOM_FADE_SCRATCH) >= 4:
+            _BOTTOM_FADE_SCRATCH.clear()
+        img = QImage(iw, ih, QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        _BOTTOM_FADE_SCRATCH[buf_key] = img
     img.fill(Qt.GlobalColor.transparent)
     ip = QPainter(img)
     ip.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -441,16 +423,25 @@ def paint_hud_and_bubbles(
             )
     owner_payload = getattr(window, "_owner_style_payload", None)
     listener_rect = QRectF()
+    usage_rect = QRectF()
+    speed_rect = QRectF()
     window._agent_badge_rect = paint_agent_status_and_quota(
         painter, stage_rect,
         agent_state=getattr(window, "_agent_state", None),
         quota_snapshot=getattr(window, "_quota_snapshot", None),
         bubble_event=window.bubble_event,
+        last_run_usage=getattr(window, "_last_run_usage", None),
         scale_factor=sc, lang=lang, t=float(frame.get("t", 0.0)),
-        wpm=int(frame.get("wpm") or 0),
+        cpm=int(frame.get("cpm") if frame.get("cpm") is not None else 0),
+        wpm=int(frame.get("wpm") if frame.get("wpm") is not None else 0),
+        speed_unit=str(frame.get("speed_unit") or getattr(window, "speed_unit", "wpm")),
         owner_style=owner_payload,
         bubble_visible=bool(window.bubble_visible),
         out_listener_rect=listener_rect,
+        out_usage_rect=usage_rect,
+        out_speed_rect=speed_rect,
     )
     window._listener_badge_rect = listener_rect
+    window._usage_pill_rect = usage_rect
+    window._speed_pill_rect = speed_rect
     return pin_rect, close_rect

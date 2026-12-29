@@ -48,10 +48,10 @@ These packages are **not vendored** in this repository and are installed separat
 
 ## 3. Visual & Character Asset Disclosure (AI-Generated Assets)
 
-- **Origin:** The character source images under `assets/rig-sources/v6-adult/` and derived runtime visuals (`media/gemini-cat-avatar.png`, `media/gemini-cat-atlas.webp`, `media/prop-*.webp`, `media/roam-*.webp`, and the rendered showcase `docs/preview.png`) were created using **AI image-generation tools** (such as Gemini / Nano Banana) and curated, segmented, aligned, and post-processed by the maintainer.
+- **Origin:** The character source images under `assets/rig-sources/v6-adult/` and `assets/rig-sources/v6-adult-jk/`, derived runtime visuals (`media/gemini-cat-avatar.png`, `media/gemini-cat-atlas.webp`, `media/gemini-cat-atlas-jk.webp`, `media/outfit-starry-dress.webp`, `media/outfit-starry-jk.webp`, `media/actions/starry-dress/*.webp`, `media/actions/starry-jk/*.webp`, `media/prop-*.webp` including `media/prop-desk-table-dark.webp`, `assets/icon-128.png`, and the rendered showcase `docs/preview.png`) were created using **AI image-generation tools** (such as Gemini / Nano Banana) and curated, segmented, aligned, and post-processed by the maintainer.
 - **License boundary:** Because copyright protection and ownership rules for AI-generated outputs vary by jurisdiction and model provider terms of service, those generated images are **not represented as traditional human-authored works under the MIT grant**. They are provided **"AS IS"** without warranties of non-infringement or exclusive copyright, primarily for non-commercial preview and local companion use.
 - **Downstream responsibility:** Before redistributing these images commercially, training derivative models on them, or using them as brand mascots, downstream users should independently verify the applicable generative-AI provider terms and local copyright law (or replace them with their own commissioned/original assets).
-- **Project icon:** `assets/logo.svg` is an original geometric medallion icon created for plugin/extension UI slots.
+- **Project icons:** `assets/icon-128.png` is an anti-aliased PNG export derived from `media/gemini-cat-avatar.png` for the VS Code Marketplace icon slot.
 
 ## 4. Trademarks & Non-Affiliation Disclaimer
 

@@ -235,7 +235,7 @@ function distillPlannerNote(rawBody, forcedCategory = '') {
   };
 }
 
-function analyzeTurnExecution(transcriptPath) {
+export function analyzeTurnExecution(transcriptPath, { preloadedSteps } = {}) {
   const result = {
     hasUserInput: false,
     userRequestedGoal: false,
@@ -248,11 +248,11 @@ function analyzeTurnExecution(transcriptPath) {
     passedChecks: new Set(),
     plannerNotes: [],
   };
-  if (!transcriptPath || !existsSync(transcriptPath)) return result;
+  if (!Array.isArray(preloadedSteps) && (!transcriptPath || !existsSync(transcriptPath))) return result;
 
   let lines = [];
   try {
-    lines = readTranscriptHeadAndTailSteps(transcriptPath);
+    lines = Array.isArray(preloadedSteps) ? preloadedSteps : readTranscriptHeadAndTailSteps(transcriptPath);
   } catch {
     return result;
   }
@@ -392,9 +392,10 @@ function analyzeTurnExecution(transcriptPath) {
           ? Number(exitMatch[1])
           : null;
 
+      const hasErrorFlag = Boolean(step.error || step.is_error);
       const hasFailSignal =
-        (COMMAND_FAIL_SIGNAL_RE.test(txt) && !PLANNER_BENIGN_FAIL_RE.test(txt)) ||
-        Boolean(step.error || step.is_error);
+        hasErrorFlag ||
+        (explicitExit !== 0 && COMMAND_FAIL_SIGNAL_RE.test(txt) && !PLANNER_BENIGN_FAIL_RE.test(txt));
       const isSearchMiss =
         explicitExit === 1 &&
         COMMAND_SEARCH_TOOL_RE.test(cmdEntry.raw) &&
@@ -452,11 +453,16 @@ function analyzeTurnExecution(transcriptPath) {
   return result;
 }
 
-export function extractIncompleteTasksFromTurn(transcriptPath, payload = {}, workspaceRoot = '') {
+export function extractIncompleteTasksFromTurn(
+  transcriptPath,
+  payload = {},
+  workspaceRoot = '',
+  { preloadedAnalysis = null, preloadedSteps = null } = {},
+) {
   const nowMs = Date.now();
   const conversationId = String(payload?.conversationId || '');
   const wsRoot = String(workspaceRoot || payload?.workspaceRoot || payload?.cwd || '').trim();
-  const analysis = analyzeTurnExecution(transcriptPath);
+  const analysis = preloadedAnalysis || analyzeTurnExecution(transcriptPath, { preloadedSteps });
   const rawItems = [];
 
   if (analysis.hasUserInput) {
@@ -571,6 +577,7 @@ export function autoResolveIncompleteTasks(
   turn,
   workspaceRoot = '',
   conversationId = '',
+  { preloadedAnalysis = null, preloadedSteps = null } = {},
 ) {
   const dir = resolvePluginDataDir(dataDir);
   const current = readIncompleteTasks(dir);
@@ -579,7 +586,7 @@ export function autoResolveIncompleteTasks(
   }
 
   const cid = String(conversationId || '').trim();
-  const analysis = analyzeTurnExecution(transcriptPath);
+  const analysis = preloadedAnalysis || analyzeTurnExecution(transcriptPath, { preloadedSteps });
   const goalComplete = Boolean(turn?.hasGoalComplete || analysis.hasGoalComplete);
   const passedList = [...analysis.passedChecks];
   const latestSteps = Array.isArray(analysis.latestSteps) ? analysis.latestSteps : null;
@@ -601,14 +608,16 @@ export function autoResolveIncompleteTasks(
     !/(?:仍未|仍然失败|still failing|not fixed)/i.test(analysis.lastPlannerText);
   const plannerTokens = plannerPositive ? tokenizeKeywords(analysis.lastPlannerText) : new Set();
 
-  const openDeferredFps = workspaceRoot
+  const hasWorkspaceTodoFile = Boolean(workspaceRoot && existsSync(join(workspaceRoot, '.deferred-todo.json')));
+  const openDeferredFps = hasWorkspaceTodoFile
     ? new Set(readOpenDeferredTodos(workspaceRoot, '', Date.now()).map((t) => t.fingerprint))
     : null;
 
   const resolvedIds = new Set();
   for (const item of current.items) {
     const sameConv = Boolean(cid && item.conversationId === cid);
-    if (item.source === 'incomplete-goal' && goalComplete && (!cid || !item.conversationId || sameConv)) {
+    const convScopedMatch = !cid || !item.conversationId || sameConv;
+    if (item.source === 'incomplete-goal' && goalComplete && convScopedMatch) {
       resolvedIds.add(item.id);
       continue;
     }
@@ -618,15 +627,21 @@ export function autoResolveIncompleteTasks(
         resolvedIds.add(item.id);
         continue;
       }
-      const bareFp = normalizeTaskFingerprint(item.title || item.text);
-      if (resolvedStepSlugs.has(bareFp) || resolvedStepSlugs.has(item.fingerprint)) {
-        resolvedIds.add(item.id);
-        continue;
+      if (convScopedMatch) {
+        const bareFp = normalizeTaskFingerprint(item.title || item.text);
+        if (resolvedStepSlugs.has(bareFp) || resolvedStepSlugs.has(item.fingerprint)) {
+          resolvedIds.add(item.id);
+          continue;
+        }
       }
     }
 
-    if (item.source === 'deferred-todo' && openDeferredFps && !openDeferredFps.has(item.fingerprint)) {
+    if (item.source === 'deferred-todo' && openDeferredFps && convScopedMatch && !openDeferredFps.has(item.fingerprint)) {
       resolvedIds.add(item.id);
+      continue;
+    }
+
+    if (!convScopedMatch) {
       continue;
     }
 
@@ -649,7 +664,7 @@ export function autoResolveIncompleteTasks(
       continue;
     }
 
-    if (plannerPositive && itemTokens.size > 0) {
+    if (sameConv && plannerPositive && itemTokens.size > 0) {
       let overlap = 0;
       for (const tok of itemTokens) {
         if (plannerTokens.has(tok)) overlap += 1;

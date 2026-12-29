@@ -2,22 +2,99 @@
   'use strict';
   const parts = (global.__GeminiCatOverlayParts = global.__GeminiCatOverlayParts || {});
   parts.createHandsRenderer = function createHandsRenderer(ctx) {
+    const F_MAP_LOCAL = {
+      left: [15.0, 7.5, 0.0, -7.5, -14.5],
+      right: [-15.0, -7.5, 0.0, 7.5, 14.5],
+    };
+    const FLIPPED_REST_LOCAL_Y = [-18.0, 1.5, 4.0, 1.5, -4.0];
+    const KNUCKLE_LAYOUT_SIGN = [
+      [-18.5, 2.0],
+      [-11.5, 7.2],
+      [-3.2, 8.8],
+      [5.2, 8.0],
+      [13.5, 5.4],
+    ];
+    const DESK_REST_OFF_SIGN = [
+      [-5.5, 13.5],
+      [-1.8, 19.0],
+      [0.8, 20.5],
+      [2.8, 19.0],
+      [4.5, 15.5],
+    ];
+
+    function isKbFlipped180() {
+      const a = ctx.DESK_KEY_BY_CODE && ctx.DESK_KEY_BY_CODE.get('KeyA');
+      if (a && a.side === 'right') return true;
+      const esc = ctx.DESK_KEY_BY_CODE && ctx.DESK_KEY_BY_CODE.get('Escape');
+      const sp = ctx.DESK_KEY_BY_CODE && ctx.DESK_KEY_BY_CODE.get('Space');
+      if (esc && sp) return (esc.v + esc.vh * 0.5) > (sp.v + sp.vh * 0.5);
+      return false;
+    }
+
+    function resolveKeyScreenSide(code) {
+      const meta = ctx.DESK_KEY_BY_CODE && ctx.DESK_KEY_BY_CODE.get(code);
+      if (meta && meta.side === 'space') return ctx.sim.spaceActiveSide;
+      if (meta && (meta.side === 'left' || meta.side === 'right')) return meta.side;
+      const km = ctx.KEY_FINGER_MAP && ctx.KEY_FINGER_MAP[code];
+      if (!km) return 'left';
+      if (km.side === 'space') return ctx.sim.spaceActiveSide;
+      return isKbFlipped180() ? (km.side === 'left' ? 'right' : 'left') : km.side;
+    }
+
+    function getHomeFingerKeys(side) {
+      if (isKbFlipped180()) {
+        return side === 'left'
+          ? ['Space', 'KeyJ', 'KeyK', 'KeyL', 'Enter']
+          : ['Space', 'KeyF', 'KeyD', 'KeyS', 'KeyA'];
+      }
+      return ctx.HOME_FINGER_KEYS[side];
+    }
+
+    function getKeycapStageUV(code, sideHint = 'left') {
+      const flipped = isKbFlipped180();
+      const fallbackCode = flipped
+        ? (sideHint === 'right' ? 'KeyF' : 'KeyJ')
+        : (sideHint === 'right' ? 'KeyJ' : 'KeyF');
+      const m = ctx.DESK_KEY_BY_CODE.get(code)
+        || ctx.DESK_KEY_BY_CODE.get(fallbackCode)
+        || {
+          u: sideHint === 'right' ? (flipped ? 0.72 : 0.45) : (flipped ? 0.32 : 0.25),
+          v: flipped ? 0.35 : 0.5,
+          uw: 0.04,
+          vh: 0.14,
+        };
+      const u = code === 'Space'
+        ? m.u + m.uw * (sideHint === 'right' ? 0.68 : 0.32)
+        : m.u + m.uw * 0.5;
+      const v = m.v + m.vh * 0.5;
+      return [u, v];
+    }
+
     function getKeycapStagePos(code, sideHint = 'left') {
-      const m = ctx.DESK_KEY_BY_CODE.get(code) || ctx.DESK_KEY_BY_CODE.get(sideHint === 'right' ? 'KeyJ' : 'KeyF');
-      const u = code === 'Space' ? m.u + m.uw * (sideHint === 'right' ? 0.68 : 0.32) : m.u + m.uw * 0.5;
-      const v = m.v + m.vh * (code === 'Space' ? 0.44 : 0.52);
+      const [u, v] = getKeycapStageUV(code, sideHint);
       return ctx.bilerpQuad(ctx.DESK_KB_QUAD, u, v);
     }
 
-    function solveTwoBoneIK2D(sh, tgt, l1, l2, bendSign) {
+    function solveTwoBoneIK2D(sh, tgt, l1, l2, bendSign, opts = null) {
       const dx = tgt[0] - sh[0];
       const dy = tgt[1] - sh[1];
       const dRaw = Math.hypot(dx, dy) || 1;
-      const d = ctx.clamp(dRaw, Math.max(10, Math.abs(l1 - l2) + 4), Math.max(16, l1 + l2 - 3));
+      const allowExtend = !opts || opts.allowExtend !== false;
+      const bendPad = Math.max(3, Number(opts?.bendPad) || 10);
+      const maxExtendScale = Math.max(1, Number(opts?.maxExtendScale) || 1.48);
+      let effL1 = Math.max(10, Number(l1) || 134);
+      let effL2 = Math.max(10, Number(l2) || 130);
+      const restSum = effL1 + effL2;
+      if (allowExtend && dRaw > restSum - 3) {
+        const extScale = Math.min(maxExtendScale, (dRaw + bendPad) / Math.max(1, restSum));
+        effL1 *= extScale;
+        effL2 *= extScale;
+      }
+      const d = ctx.clamp(dRaw, Math.max(10, Math.abs(effL1 - effL2) + 4), Math.max(16, effL1 + effL2 - 3));
       const ux = dx / dRaw;
       const uy = dy / dRaw;
-      const a = (l1 * l1 - l2 * l2 + d * d) / (2 * d);
-      const h = Math.sqrt(Math.max(0, l1 * l1 - a * a));
+      const a = (effL1 * effL1 - effL2 * effL2 + d * d) / (2 * d);
+      const h = Math.sqrt(Math.max(0, effL1 * effL1 - a * a));
       const pxp = -uy * bendSign;
       const pyp = ux * bendSign;
       const el = [sh[0] + ux * a + pxp * h, sh[1] + uy * a + pyp * h];
@@ -31,7 +108,7 @@
         const ys = ctx.DESK_KB_QUAD.map((p) => Number(p[1]) || 0);
         return { minX: Math.min(...xs), maxX: Math.max(...xs), minY: Math.min(...ys), maxY: Math.max(...ys) };
       }
-      return { minX: 268, maxX: 713, minY: 761, maxY: 828 };
+      return { minX: 222, maxX: 762, minY: 780, maxY: 864 };
     }
 
     function getActiveHandStyle() {
@@ -49,60 +126,81 @@
     }
 
     function stepTenFingers(dt, snap = false) {
-      const expRate = (cur, tgt, rate) => (snap ? tgt : cur + (tgt - cur) * (1 - Math.exp(-dt * rate)));
+      const safeDt = Math.max(0, Number(dt) || 0);
+      const expRate = (cur, tgt, rate) => (snap ? tgt : cur + (tgt - cur) * (1 - Math.exp(-safeDt * rate)));
+      const flipped = isKbFlipped180();
+      const restLocalY = flipped ? FLIPPED_REST_LOCAL_Y : ctx.PALM_LOCAL_REST_Y;
       const sides = ['left', 'right'];
       const kbB = getKbBounds();
-      const midX = Number(ctx.PIVOTS.torso_body?.[0] ?? ctx.HIP_ANCHOR[0] ?? 500);
-      const homeCenterY = (getKeycapStagePos('KeyF', 'left')[1] + getKeycapStagePos('KeyJ', 'right')[1]) * 0.5;
       for (const side of sides) {
+        const homeKeys = getHomeFingerKeys(side);
         const activeByFinger = Array(5).fill(null);
         for (const c of ctx.sim.pressedExtended) {
           const km = ctx.KEY_FINGER_MAP[c];
           if (!km) continue;
-          const resolvedSide = km.side === 'space' ? ctx.sim.spaceActiveSide : km.side;
+          const resolvedSide = resolveKeyScreenSide(c);
           if (resolvedSide === side) activeByFinger[km.finger] = c;
         }
         const pulse = side === 'left' ? ctx.sim.leftTapPulse : ctx.sim.rightTapPulse;
         const lastCode = ctx.sim.lastTypedKeyBySide?.[side];
         if (!activeByFinger.some(Boolean) && pulse > 0.35 && lastCode) {
           const km = ctx.KEY_FINGER_MAP[lastCode];
-          if (km && (km.side === side || (km.side === 'space' && ctx.sim.spaceActiveSide === side))) {
+          if (km && resolveKeyScreenSide(lastCode) === side) {
             activeByFinger[km.finger] = lastCode;
           }
         }
-        // Compute compact palm anchor X near active key so idle fingers stay naturally clustered
-        const fMapLocal = side === 'left' ? [15, 7.5, 0, -7.5, -14.5] : [-15, -7.5, 0, 7.5, 14.5];
-        const sideKey = side === 'left' ? 'L' : 'R';
-        let palmAnchorX = Number(ctx.ARM_KINEMATICS[sideKey]?.keyboardHome?.[0] ?? (side === 'left' ? 392 : 608));
-        let palmAnchorY = homeCenterY;
+        // Compute dynamic palm anchor across full 104-key deck (zero edge-key clamp dead zone)
+        const fMapLocal = F_MAP_LOCAL[side];
+        let homeSumX = 0, homeSumY = 0;
+        for (let fi = 1; fi < 5; fi++) {
+          const [hx, hy] = getKeycapStagePos(homeKeys[fi], side);
+          homeSumX += hx - fMapLocal[fi];
+          homeSumY += hy - restLocalY[fi];
+        }
+        let palmAnchorX = homeSumX / 4;
+        let palmAnchorY = homeSumY / 4;
         let actSumX = 0, actSumY = 0, actCnt = 0;
         for (let fi = 0; fi < 5; fi++) {
           if (!activeByFinger[fi]) continue;
           const [kx, ky] = getKeycapStagePos(activeByFinger[fi], side);
           actSumX += kx - fMapLocal[fi];
-          actSumY += ky;
+          actSumY += ky - restLocalY[fi];
           actCnt += 1;
         }
         if (actCnt > 0) {
-          palmAnchorX = ctx.clamp(actSumX / actCnt, side === 'left' ? kbB.minX - 8 : midX + 18, side === 'left' ? midX - 18 : kbB.maxX + 8);
-          palmAnchorY = ctx.clamp(actSumY / actCnt, kbB.minY - 6, kbB.maxY + 12);
+          palmAnchorX = ctx.clamp(actSumX / actCnt, kbB.minX - 28, kbB.maxX + 28);
+          palmAnchorY = ctx.clamp(actSumY / actCnt, kbB.minY - 24, kbB.maxY + 20);
         }
         const anyActive = actCnt > 0;
         const list = ctx.sim.fingers[side];
         for (let fi = 0; fi < 5; fi++) {
           const f = list[fi];
+          const wasActive = Boolean(f.active);
           const actCode = activeByFinger[fi];
-          const [defX, defY] = getKeycapStagePos(ctx.HOME_FINGER_KEYS[side][fi], side);
+          const targetCode = actCode || homeKeys[fi];
+          const [defX, defY] = getKeycapStagePos(homeKeys[fi], side);
           const clusterX = palmAnchorX + fMapLocal[fi];
-          const clusterY = palmAnchorY + ctx.PALM_LOCAL_REST_Y[fi];
-          const [kx, ky] = actCode ? getKeycapStagePos(actCode, side) : [ctx.lerp(defX, clusterX, 0.86), ctx.lerp(defY, clusterY, 0.86)];
+          const clusterY = ctx.clamp(palmAnchorY + restLocalY[fi], kbB.minY - 8, kbB.maxY + 6);
+          const [kx, ky] = actCode
+            ? getKeycapStagePos(actCode, side)
+            : [ctx.lerp(defX, clusterX, anyActive ? 0.94 : 0.28), ctx.lerp(defY, clusterY, anyActive ? 0.94 : 0.28)];
+          const [, uvY] = getKeycapStageUV(targetCode, side);
           const isPressing = Boolean(actCode);
           const liftTgt = !isPressing && anyActive ? 1 : 0;
-          f.x = expRate(f.x, kx, 28);
-          f.y = expRate(f.y, ky, 28);
-          f.press = expRate(f.press, isPressing ? 1 : 0, isPressing ? 42 : 18);
-          f.lift = expRate(f.lift, liftTgt, 20);
-          f.code = actCode || ctx.HOME_FINGER_KEYS[side][fi];
+          const prevImpulse = Number(f.impulse) || 0;
+          if (snap) {
+            f.impulse = 0;
+          } else if (isPressing && !wasActive) {
+            f.impulse = 1.0;
+          } else {
+            f.impulse = prevImpulse * Math.exp(-safeDt * 16);
+          }
+          f.x = expRate(f.x, kx, isPressing ? 46 : 28);
+          f.y = expRate(f.y, ky, isPressing ? 46 : 28);
+          f.press = expRate(f.press, isPressing ? 1 : 0, isPressing ? 58 : 22);
+          f.lift = expRate(f.lift, liftTgt, 24);
+          f.depthV = expRate(Number.isFinite(f.depthV) ? f.depthV : uvY, uvY, 26);
+          f.code = targetCode;
           f.active = isPressing;
         }
       }
@@ -192,23 +290,6 @@
       c.restore();
     }
 
-    function drawScallopedLaceCuff(c, px, py, sc, wx, wy, dirX, dirY, hs) {
-      const fScale = hs.fingerScale || 1.0;
-      const nx = -dirY, ny = dirX;
-      c.save();
-      c.fillStyle = hs.cuffColor || '#f8f5ff';
-      c.strokeStyle = hs.cuffInk || '#4c3566';
-      c.lineWidth = Math.max(0.7, 1.05 * sc);
-      for (let li = -2; li <= 2; li++) {
-        const lx = wx + nx * (li * 6.4 * fScale) - dirX * 1.5;
-        const ly = wy + ny * (li * 6.4 * fScale) - dirY * 1.5;
-        c.beginPath();
-        c.arc(px(lx), py(ly), 4.1 * fScale * sc, 0, Math.PI * 2);
-        c.fill();
-        c.stroke();
-      }
-      c.restore();
-    }
 
     function drawArticulatedAnimeHand(c, opts) {
       if (ctx.isHybridV6Manifest(ctx.activeManifest)) return;
@@ -224,32 +305,74 @@
       if (mode === 'desk') {
         const { joint, fingers, postureMix = 0, kbDrop = 0, tapPulse = 0 } = opts;
         if (!joint || !joint.wrist || !fingers) { c.restore(); return; }
+        const flipped = isKbFlipped180();
         const ang = joint.forearmAngle ?? Math.PI * 0.5;
         const fx = Math.cos(ang), fy = Math.sin(ang);
-        const wx0 = joint.wrist[0] - fx * 3.5, wy0 = joint.wrist[1] - fy * 3.5;
-        let fSumX = 0, fSumY = 0;
-        for (let i = 0; i < 5; i++) { fSumX += fingers[i].x; fSumY += fingers[i].y; }
-        const fCentX = fSumX / 5, fCentY = fSumY / 5;
-        const idlePalmX = wx0 + fx * 15 * fScale, idlePalmY = wy0 + fy * 15 * fScale;
-        const deskPalmX = ctx.lerp(wx0, fCentX, 0.56), deskPalmY = ctx.clamp(wy0 + 16, wy0 + 10, fCentY - 10);
+        const rawWx0 = joint.wrist[0] - fx * 3.5, rawWy0 = joint.wrist[1] - fy * 3.5;
+
+        let wSum = 0, wCentX = 0, wCentY = 0, wDepthSum = 0;
+        let hasActiveOrPress = false;
+        for (let i = 0; i < 5; i++) {
+          const fiObj = fingers[i];
+          if (fiObj.active || fiObj.press > 0.12) hasActiveOrPress = true;
+        }
+        for (let i = 0; i < 5; i++) {
+          const fiObj = fingers[i];
+          const w = hasActiveOrPress ? (fiObj.active ? 4.0 : 0.08 + fiObj.press * 3.0) : 1.0;
+          const dv = Number.isFinite(fiObj.depthV) ? fiObj.depthV : (flipped ? 0.35 : 0.55);
+          wSum += w;
+          wCentX += fiObj.x * w;
+          wCentY += fiObj.y * w;
+          wDepthSum += dv * w;
+        }
+        const fCentX = wCentX / Math.max(1e-4, wSum);
+        const fCentY = wCentY / Math.max(1e-4, wSum);
+        const avgDepthV = ctx.clamp(wDepthSum / Math.max(1e-4, wSum), 0, 1);
+        const perspScale = ctx.lerp(0.93, 1.05, avgDepthV);
+        const handScale = fScale * perspScale;
+
+        let wKnuckleX = 0;
+        for (let i = 0; i < 5; i++) {
+          const fiObj = fingers[i];
+          const w = hasActiveOrPress ? (fiObj.active ? 4.0 : 0.08 + fiObj.press * 3.0) : 1.0;
+          wKnuckleX += sideSign * KNUCKLE_LAYOUT_SIGN[i][0] * handScale * w;
+        }
+        const avgKnuckleX = wKnuckleX / Math.max(1e-4, wSum);
+
+        const idlePalmX = rawWx0 + fx * 15 * fScale, idlePalmY = rawWy0 + fy * 15 * fScale;
+        const palmLeadY = (flipped ? ctx.lerp(25.0, 32.0, avgDepthV) : ctx.lerp(22.0, 30.0, 1 - avgDepthV)) * handScale;
+        const deskPalmX = fCentX - avgKnuckleX;
+        const deskPalmY = fCentY - palmLeadY;
         const palmX = ctx.lerp(idlePalmX, deskPalmX, postureMix);
         const palmY = ctx.lerp(idlePalmY, deskPalmY, postureMix);
-        const tiltRad = ctx.lerp(ang - Math.PI * 0.5, ctx.clamp((fCentX - wx0) * 0.008, -0.20, 0.20), postureMix);
+
+        const sideKey = sideSign < 0 ? 'L' : 'R';
+        const shBase = ctx.ARM_KINEMATICS[sideKey]?.shoulder || (sideSign < 0 ? [386, 454] : [606, 454]);
+        const shShiftX = ctx.clamp((deskPalmX - shBase[0]) * 0.14, -26, 26);
+        const shShiftY = ctx.clamp((deskPalmY - 750) * 0.10, -6, 18);
+        const shEffX = shBase[0] + shShiftX;
+        const deskTiltRad = ctx.clamp(-(deskPalmX - shEffX) * 0.0020, -0.34, 0.34);
+        const tiltRad = ctx.lerp(ang - Math.PI * 0.5, deskTiltRad, postureMix);
         const cR = Math.cos(tiltRad), sR = Math.sin(tiltRad);
-        const rotPt = (lx, ly) => [palmX + (lx * cR - ly * sR) * fScale, palmY + (lx * sR + ly * cR) * fScale];
+        const rotPt = (lx, ly) => [palmX + (lx * cR - ly * sR) * handScale, palmY + (lx * sR + ly * cR) * handScale];
+
+        const wristDist = (18.0 - avgDepthV * 2.5) * handScale;
+        const wxDesk = deskPalmX + Math.sin(deskTiltRad) * wristDist;
+        const wyDesk = deskPalmY - Math.cos(deskTiltRad) * wristDist;
+        const wx0 = ctx.lerp(rawWx0, wxDesk, postureMix);
+        const wy0 = ctx.lerp(rawWy0, wyDesk, postureMix);
 
         if (postureMix > 0.15) {
           c.fillStyle = `rgba(79, 70, 229, ${(0.08 * postureMix).toFixed(3)})`;
           c.beginPath();
-          c.ellipse(px(palmX), py(palmY + 14 + kbDrop), 24 * fScale * sc, 10 * fScale * sc, tiltRad, 0, Math.PI * 2);
+          c.ellipse(px(palmX), py(palmY + 14 * handScale + kbDrop), 24 * handScale * sc, 10 * handScale * sc, tiltRad, 0, Math.PI * 2);
           c.fill();
         }
 
-        // Align wrist width strictly in palm local X frame (prevents bowtie crossing!)
-        let wPerpX = -fy, wPerpY = fx;
-        if (wPerpX * cR + wPerpY * sR < 0) { wPerpX = -wPerpX; wPerpY = -wPerpY; }
-        const wLx = wx0 - wPerpX * 16.0 * fScale, wLy = wy0 - wPerpY * 16.0 * fScale;
-        const wRx = wx0 + wPerpX * 16.0 * fScale, wRy = wy0 + wPerpY * 16.0 * fScale;
+        // Align wrist width strictly in palm local X frame (prevents bowtie crossing at wide edge reaches)
+        const wPerpX = cR, wPerpY = sR;
+        const wLx = wx0 - wPerpX * 16.0 * handScale, wLy = wy0 - wPerpY * 16.0 * handScale;
+        const wRx = wx0 + wPerpX * 16.0 * handScale, wRy = wy0 + wPerpY * 16.0 * handScale;
         const [pRimL0, pRimL1] = rotPt(-22.5, 2);
         const [pRimR0, pRimR1] = rotPt(22.5, 2);
         const [pBotL0, pBotL1] = rotPt(-20.0, 11);
@@ -274,66 +397,71 @@
         const palmBlush = () => {
           c.save();
           c.fillStyle = `rgba(${bR}, ${bG}, ${bB}, 0.14)`;
-          c.beginPath(); c.ellipse(px(palmX), py(palmY + 6), 11 * fScale * sc, 5 * fScale * sc, tiltRad, 0, Math.PI * 2); c.fill();
+          c.beginPath(); c.ellipse(px(palmX), py(palmY + 6 * handScale), 11 * handScale * sc, 5 * handScale * sc, tiltRad, 0, Math.PI * 2); c.fill();
           c.restore();
         };
 
-        const kLayout = [
-          [sideSign * -18.5, 2.0],
-          [sideSign * -11.5, 7.2],
-          [sideSign * -3.2, 8.8],
-          [sideSign * 5.2, 8.0],
-          [sideSign * 13.5, 5.4],
-        ];
-        const restOff = [
-          [sideSign * -5.5, 13.5],
-          [sideSign * -1.8, 19.0],
-          [sideSign * 0.8, 20.5],
-          [sideSign * 2.8, 19.0],
-          [sideSign * 4.5, 15.5],
-        ];
         const fingersRaw = [];
         for (let fi = 0; fi < 5; fi++) {
           const f = fingers[fi];
-          const [kx, ky] = rotPt(kLayout[fi][0], kLayout[fi][1]);
-          const [rx, ry] = rotPt(kLayout[fi][0] + restOff[fi][0], kLayout[fi][1] + restOff[fi][1]);
-          const hoverLift = (1 - f.press) * 7.5 + f.lift * 3.0;
-          const dx = f.x, dy = f.y + kbDrop - hoverLift;
+          const kLocalX = sideSign * KNUCKLE_LAYOUT_SIGN[fi][0];
+          const kLocalY = KNUCKLE_LAYOUT_SIGN[fi][1];
+          const rOffX = sideSign * DESK_REST_OFF_SIGN[fi][0];
+          const rOffY = DESK_REST_OFF_SIGN[fi][1];
+          const [kx, ky] = rotPt(kLocalX, kLocalY);
+          const [rx, ry] = rotPt(kLocalX + rOffX, kLocalY + rOffY);
+          const fDepthV = ctx.clamp(Number.isFinite(f.depthV) ? f.depthV : avgDepthV, 0, 1);
+          const hoverLift = (1 - f.press) * ctx.lerp(8.5, 6.2, fDepthV) + f.lift * 3.0;
+          const impulseDip = (Number(f.impulse) || 0) * 1.4;
+          const dx = f.x;
+          const dy = f.y + kbDrop - hoverLift + impulseDip * 0.25;
           let tx = ctx.lerp(rx, dx, postureMix);
           let ty = ctx.lerp(ry, dy, postureMix);
-          const vdx = tx - kx, vdy = ty - ky;
-          const vLen = Math.hypot(vdx, vdy) || 1;
-          const maxL = ctx.FINGER_MAX_LEN[fi] * fScale;
-          if (vLen > maxL) {
-            tx = kx + (vdx / vLen) * maxL;
-            ty = ky + (vdy / vLen) * maxL;
+          // Zero edge-key dead zone: NEVER clip active/pressing fingertips to FINGER_MAX_LEN
+          const isActiveKey = Boolean(f.active) || f.press > 0.20;
+          if (!isActiveKey) {
+            const vdx = tx - kx, vdy = ty - ky;
+            const vLen = Math.hypot(vdx, vdy) || 1;
+            const softMax = Math.max(ctx.FINGER_MAX_LEN[fi] * 1.85, 68) * handScale;
+            if (vLen > softMax) {
+              tx = kx + (vdx / vLen) * softMax;
+              ty = ky + (vdy / vLen) * softMax;
+            }
           }
-          const archUp = (1 - 0.58 * f.press) * (fi === 0 ? 4.0 : 6.8) * fScale;
-          const mx = ctx.lerp(kx, tx, 0.52);
-          const my = ctx.lerp(ky, ty, 0.52) - archUp;
-          fingersRaw.push({ fi, press: f.press, kx, ky, mx, my, tx, ty, blush: Math.max(f.press, tapPulse * 0.45) });
+          const hoverArch = (fi === 0 ? 5.2 : 8.4) * ctx.lerp(1.18, 0.82, fDepthV);
+          const pressArch = (fi === 0 ? 2.4 : 4.2) * ctx.lerp(1.12, 0.72, fDepthV);
+          const archUp = ctx.lerp(hoverArch, pressArch, f.press) * handScale;
+          const thumbBow = fi === 0 ? -sideSign * (1 - f.press * 0.45) * 2.2 * handScale : 0;
+          const mx = ctx.lerp(kx, tx, 0.50) + thumbBow;
+          const my = ctx.lerp(ky, ty, 0.50) - archUp;
+          fingersRaw.push({
+            fi, press: f.press, kx, ky, mx, my, tx, ty,
+            rMul: perspScale,
+            blush: Math.max(f.press, Number(f.impulse) || 0, tapPulse * 0.45),
+          });
 
           if (postureMix > 0.12) {
+            const surfX = f.x;
             const surfY = f.y + kbDrop;
-            const shAlpha = (0.08 + f.press * 0.22) * postureMix;
-            const shRx = ctx.lerp(7.8, 5.4, f.press) * fScale * sc;
-            const shRy = ctx.lerp(3.4, 2.4, f.press) * fScale * sc;
-            c.fillStyle = `rgba(49, 46, 129, ${shAlpha.toFixed(3)})`;
+            const shAlpha = (0.08 + f.press * 0.24 + (Number(f.impulse) || 0) * 0.12) * postureMix;
+            const shRx = ctx.lerp(7.8, 5.2, f.press) * handScale * sc;
+            const shRy = ctx.lerp(3.4, 2.3, f.press) * handScale * sc;
+            c.fillStyle = `rgba(49, 46, 129, ${Math.min(0.45, shAlpha).toFixed(3)})`;
             c.beginPath();
-            c.ellipse(px(tx), py(surfY + 1.5), shRx, shRy, 0, 0, Math.PI * 2);
+            c.ellipse(px(surfX), py(surfY + 1.2), shRx, shRy, 0, 0, Math.PI * 2);
             c.fill();
             if (f.press > 0.45) {
               c.strokeStyle = sideSign < 0
-                ? `rgba(56, 189, 248, ${(f.press * 0.72).toFixed(3)})`
-                : `rgba(244, 114, 182, ${(f.press * 0.72).toFixed(3)})`;
-              c.lineWidth = Math.max(0.8, 1.2 * sc);
-              c.beginPath(); c.ellipse(px(tx), py(surfY), 7.5 * fScale * sc, 3.6 * fScale * sc, 0, 0, Math.PI * 2); c.stroke();
+                ? `rgba(56, 189, 248, ${(Math.min(1, f.press * 0.48 + (Number(f.impulse) || 0) * 0.25)).toFixed(3)})`
+                : `rgba(244, 114, 182, ${(Math.min(1, f.press * 0.48 + (Number(f.impulse) || 0) * 0.25)).toFixed(3)})`;
+              c.lineWidth = Math.max(0.65, 0.9 * sc);
+              const ringMul = 1 + (Number(f.impulse) || 0) * 0.35;
+              c.beginPath(); c.ellipse(px(surfX), py(surfY), 5.0 * handScale * ringMul * sc, 2.3 * handScale * ringMul * sc, 0, 0, Math.PI * 2); c.stroke();
             }
           }
         }
         fingersRaw.sort((a, b) => a.press - b.press);
         renderUnifiedHand(c, px, py, sc, palmPathFn, palmGradFn, fingersRaw, { palmBlush, handStyle: hs });
-        if (isV6) drawScallopedLaceCuff(c, px, py, sc, wx0, wy0, fx, fy, hs);
       } else if (mode === 'grasp') {
         const { wristPt, aimAng, grabCurl = 0 } = opts;
         const wx = wristPt[0], wy = wristPt[1];
@@ -385,7 +513,6 @@
           fingersRaw.push({ fi, kx, ky, mx, my, tx: mx + Math.cos(hookAng) * seg2Len, ty: my + Math.sin(hookAng) * seg2Len, rMul: 1.08, blush: 0.68 });
         }
         renderUnifiedHand(c, px, py, sc, palmPathFn, palmGradFn, fingersRaw, { palmBlush, handStyle: hs });
-        if (isV6) drawScallopedLaceCuff(c, px, py, sc, wx, wy, ux, uy, hs);
       } else if (mode === 'chin_cup' || mode === 'paw_curl' || mode === 'palm_warm' || mode === 'desk_fold' || mode === 'point_up') {
         const { wristPt, aimAng = -Math.PI * 0.5 } = opts;
         const wx = wristPt[0], wy = wristPt[1];
@@ -499,7 +626,6 @@
           }
         }
         renderUnifiedHand(c, px, py, sc, palmPathFn, palmGradFn, fingersRaw, { palmBlush, handStyle: hs });
-        if (isV6) drawScallopedLaceCuff(c, px, py, sc, wx, wy, ux, uy, hs);
       }
       c.restore();
     }
@@ -597,6 +723,7 @@
           aimAng: Math.atan2(396 - wr[1], 544 - wr[0]), alpha: m, px, py, sc,
         });
       } else if (ia === 'sip_milk_tea' && gMask.right > 0.02) {
+        if (ctx.sim?.activeActionPoseKey === 'pose_sip_tea' && (ctx.sim?.actionPoseMix || 0) >= 0.35) return;
         const m = gMask.right;
         const bobY = Math.sin(iaEl * 3.8) * 4.5;
         const el = [684, 650], wr = (isV6 && wrJointR) ? wrJointR : [576, 494 + bobY];
@@ -657,6 +784,7 @@
           aimAng: Math.atan2(395 - wr[1], 534 - wr[0]), alpha: m, px, py, sc,
         });
       } else if (ia === 'warm_paws') {
+        if (ctx.sim?.activeActionPoseKey === 'pose_warm_paws' && (ctx.sim?.actionPoseMix || 0) >= 0.35) return;
         const m = Math.max(gMask.left, gMask.right);
         if (m > 0.02) {
           const wig = Math.sin(iaEl * 5.6) * 4;
@@ -863,53 +991,88 @@
       rc.restore();
     }
 
+    function poseHasPaintedMouse(manifest) {
+      if (manifest && manifest.materialProfile && manifest.materialProfile.paintedMouse === false) return false;
+      const meta = manifest && manifest.layers && manifest.layers.pose_left_tap;
+      return Boolean(meta && Array.isArray(meta.orig) && (Number(meta.orig[0]) + Number(meta.orig[2])) >= 800);
+    }
+
     function drawDeskMouseAccessory(c, px, py, sc, kbDrop, t) {
       if (ctx.isSmallScaleSimplified()) return;
       if (!ctx.state.mouseTracking && ctx.state.keyHudMode === 'hidden') return;
       const isV6AdultMouse = ctx.isHybridV6Manifest(ctx.activeManifest);
       const grabMix = isV6AdultMouse ? ctx.clamp(ctx.sim.mouseGrabMix || 0, 0, 1) : 0;
+      const grabActive = isV6AdultMouse && (ctx.sim.mouseGrabActive != null ? Boolean(ctx.sim.mouseGrabActive) : grabMix >= 0.5);
+      const paintedMouseInPose = grabActive && poseHasPaintedMouse(ctx.activeManifest);
       const trackOn = ctx.state.mouseTracking !== false;
-      // Click star sparks follow the shoulder-pivoted painted mouse inside pose_left_tap (pivot 604,468 -> mouse 753.4,784.4)
-      if (isV6AdultMouse && grabMix > 0.25 && (ctx.sim.mouseLeftFlash > 0.12 || ctx.sim.mouseRightFlash > 0.12)) {
-        const bs = Math.max(0.5, Number(ctx.sim.milestone?.torsoScale || ctx.sim.milestone?.bodyScale || 1) * Number(ctx.sim.milestone?.overallScale || 1));
-        const waveAng = ctx.clamp(-((ctx.sim.mouseWaveDx || 0) / 24) * 0.052 + (ctx.sim.mouseWaveTilt || 0) * 0.18, -0.058, 0.058) * grabMix;
-        const pvX = 604.0, pvY = 468.0;
-        const rdx = 753.4 - pvX, rdy = 784.4 - pvY;
-        const cA = Math.cos(waveAng), sA = Math.sin(waveAng);
-        const baseMx = pvX + rdx * cA - rdy * sA;
-        const baseMy = pvY + rdx * sA + rdy * cA + (ctx.sim.mouseClickPulse || 0) * 2.8;
-        const wMx = ctx.HIP_ANCHOR[0] + (baseMx - ctx.HIP_ANCHOR[0]) * bs;
-        const wMy = ctx.HIP_ANCHOR[1] + (baseMy - ctx.HIP_ANCHOR[1]) * bs;
-        c.save();
-        if (ctx.sim.mouseLeftFlash > 0.12) {
-          ctx.drawCrystalStar(c, px(wMx - 8), py(wMy - 10), (7.0 + ctx.sim.mouseLeftFlash * 3.5) * sc, t * 6, 0, ctx.sim.mouseLeftFlash);
+      const waveDx = trackOn ? ctx.clamp(Number(ctx.sim.mouseWaveDx) || 0, -32, 32) : 0;
+      const waveDy = trackOn ? ctx.clamp(Number(ctx.sim.mouseWaveDy) || 0, -16, 16) : 0;
+      const waveTilt = trackOn ? ctx.clamp(Number(ctx.sim.mouseWaveTilt) || 0, -0.16, 0.16) : 0;
+      const clickPulse = ctx.clamp(Number(ctx.sim.mouseClickPulse) || 0, 0, 1);
+      // Click star sparks & soft ripple follow the painted mouse inside pose_left_tap only when sprite covers mouse region (xEnd >= 800).
+      if (paintedMouseInPose) {
+        if (ctx.sim.mouseLeftFlash > 0.10 || ctx.sim.mouseRightFlash > 0.10 || clickPulse > 0.10) {
+          const bs = Math.max(0.5, Number(ctx.sim.milestone?.torsoScale || ctx.sim.milestone?.bodyScale || 1) * Number(ctx.sim.milestone?.overallScale || 1));
+          const effWaveDx = ctx.clamp(waveDx, -28, 22);
+          const waveAng = ctx.clamp(-(effWaveDx / 28) * 0.068 + waveTilt * 0.16, -0.072, 0.078);
+          const assistDx = ctx.clamp(effWaveDx * 0.18, -6, 4) * grabMix;
+          const assistDy = ctx.clamp(waveDy * 0.35, -5, 5) * grabMix;
+          const pvX = 604.0, pvY = 468.0;
+          const rdx = 856.0 - pvX, rdy = 804.0 - pvY;
+          const cA = Math.cos(waveAng), sA = Math.sin(waveAng);
+          const baseMx = pvX + rdx * cA - rdy * sA + assistDx;
+          const baseMy = pvY + rdx * sA + rdy * cA + assistDy + clickPulse * 2.8;
+          const wMx = ctx.HIP_ANCHOR[0] + (baseMx - ctx.HIP_ANCHOR[0]) * bs;
+          const wMy = ctx.HIP_ANCHOR[1] + (baseMy - ctx.HIP_ANCHOR[1]) * bs;
+          c.save();
+          if (clickPulse > 0.10) {
+            const rp = 1 - clickPulse;
+            c.strokeStyle = `rgba(129, 140, 248, ${(clickPulse * 0.65).toFixed(3)})`;
+            c.lineWidth = Math.max(1.2, 2.0 * sc);
+            c.beginPath();
+            c.ellipse(px(wMx), py(wMy), (18 + rp * 26) * sc, (10 + rp * 14) * sc, 0, 0, Math.PI * 2);
+            c.stroke();
+          }
+          if (ctx.sim.mouseLeftFlash > 0.12) {
+            ctx.drawCrystalStar(c, px(wMx - 8), py(wMy - 10), (7.5 + ctx.sim.mouseLeftFlash * 4.0) * sc, t * 6, 0, ctx.sim.mouseLeftFlash);
+          }
+          if (ctx.sim.mouseRightFlash > 0.12) {
+            ctx.drawCrystalStar(c, px(wMx + 8), py(wMy - 10), (7.5 + ctx.sim.mouseRightFlash * 4.0) * sc, -t * 6, 1, ctx.sim.mouseRightFlash);
+          }
+          c.restore();
         }
-        if (ctx.sim.mouseRightFlash > 0.12) {
-          ctx.drawCrystalStar(c, px(wMx + 8), py(wMy - 10), (7.0 + ctx.sim.mouseRightFlash * 3.5) * sc, -t * 6, 1, ctx.sim.mouseRightFlash);
-        }
-        c.restore();
+        // Prevent double-mouse ghosting on outfits whose pose_left_tap already includes the painted mouse (starry-dress).
+        return;
       }
-      const mouseFade = ctx.clamp(1 - grabMix * 1.15, 0, 1);
-      if (mouseFade <= 0.01) return;
-      const [mx0, my0] = ctx.activeGeom.deskMouse || [796, 814];
+      // Outfits without a painted mouse in pose_left_tap (e.g. starry-jk) and idle state ALWAYS render standalone prop-desk-mouse.webp.
+      const [mx0, my0] = ctx.activeGeom.deskMouse || [788, 804];
       if (!ctx.deskMouseProp.isLoaded()) return;
       const img = ctx.deskMouseProp.img;
-      const ox = trackOn ? ctx.clamp(ctx.sim.mouseSmoothX, -1, 1) * 14 * sc : 0;
-      const oy = trackOn ? ctx.clamp(ctx.sim.mouseSmoothY, -1, 1) * 6 * sc : 0;
+      // Keep standalone mouse centered in viewer-left-biased right mat zone (clear of compact74 keyboard x<=686 & right gold bevel x=900)
+      const standMx0 = Math.min(mx0, 788);
+      const clampedBx = ctx.clamp(standMx0 + waveDx, 752, 824);
+      const clampedBy = ctx.clamp(my0 + kbDrop + waveDy, 782, 826);
       const w = 56 * sc;
       const h = w * (img.naturalHeight / Math.max(1, img.naturalWidth)) * 0.92;
       c.save();
-      c.globalAlpha *= mouseFade;
-      c.translate(px(mx0) + ox, py(my0 + kbDrop) + oy);
-      c.rotate(0.04 + (trackOn ? ctx.sim.mouseSmoothX * 0.08 : 0));
-      c.fillStyle = 'rgba(49, 46, 129, 0.20)';
+      c.translate(px(clampedBx), py(clampedBy) + clickPulse * 2.5 * sc);
+      c.rotate(0.04 + waveTilt * 0.9 + (trackOn ? (waveDx / 30) * 0.10 : 0));
+      c.fillStyle = 'rgba(49, 46, 129, 0.22)';
       c.beginPath(); c.ellipse(2 * sc, 4 * sc, w * 0.44, h * 0.42, 0, 0, Math.PI * 2); c.fill();
+      if (clickPulse > 0.10) {
+        const rp = 1 - clickPulse;
+        c.strokeStyle = `rgba(56, 189, 248, ${(clickPulse * 0.68).toFixed(3)})`;
+        c.lineWidth = Math.max(1.2, 2.0 * sc);
+        c.beginPath();
+        c.ellipse(0, 0, (w * 0.48 + rp * 22 * sc), (h * 0.44 + rp * 14 * sc), 0, 0, Math.PI * 2);
+        c.stroke();
+      }
       c.drawImage(img, -w * 0.5, -h * 0.5, w, h);
       if (ctx.sim.mouseLeftFlash > 0.15) {
-        ctx.drawCrystalStar(c, -6 * sc, -10 * sc, 6.4 * sc, t * 5, 0, ctx.sim.mouseLeftFlash);
+        ctx.drawCrystalStar(c, -6 * sc, -10 * sc, (7.0 + ctx.sim.mouseLeftFlash * 3.0) * sc, t * 5, 0, ctx.sim.mouseLeftFlash);
       }
       if (ctx.sim.mouseRightFlash > 0.15) {
-        ctx.drawCrystalStar(c, 6 * sc, -10 * sc, 6.4 * sc, -t * 5, 1, ctx.sim.mouseRightFlash);
+        ctx.drawCrystalStar(c, 6 * sc, -10 * sc, (7.0 + ctx.sim.mouseRightFlash * 3.0) * sc, -t * 5, 1, ctx.sim.mouseRightFlash);
       }
       c.restore();
     }
@@ -991,8 +1154,12 @@
       drawDeskMouseAccessory,
       drawExtendedGraspArm,
       drawIdleGestureArms,
+      getHomeFingerKeys,
       getKbBounds,
       getKeycapStagePos,
+      getKeycapStageUV,
+      isKbFlipped180,
+      resolveKeyScreenSide,
       solveTwoBoneIK2D,
       stepTenFingers,
     };

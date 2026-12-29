@@ -5,17 +5,155 @@
     const root = ctx.root;
     let activeMenuFolder = '';
     let menuFolderItems = new Map();
+    let menuLastFocusEl = null;
 
-    function closeContextMenu() {
+    function getActiveFocusEl() {
+      let ae = document.activeElement;
+      while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
+      return ae || null;
+    }
+
+    function restoreMenuFocus() {
+      const target = menuLastFocusEl;
+      menuLastFocusEl = null;
+      if (target && target.isConnected && typeof target.focus === 'function') {
+        try { target.focus(); } catch (_err) {}
+      }
+    }
+
+    function getMenuItems(container) {
+      if (!container) return [];
+      return Array.from(container.querySelectorAll('[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],button:not(:disabled)')).filter((el) => el.offsetParent !== null || el.getClientRects?.().length > 0);
+    }
+
+    function focusMenuEdge(container, last = false) {
+      const items = getMenuItems(container);
+      if (!items.length) return;
+      const el = last ? items[items.length - 1] : items[0];
+      try { el.focus(); } catch (_err) {}
+    }
+
+    function sanitizeMediaUrl(url) {
+      const s = String(url || '').trim();
+      if (!s) return '';
+      if (/^(javascript|vbscript|data):/i.test(s)) return '';
+      return s;
+    }
+
+    function handleMenuKeyDown(e, container, parentTrigger = null, childContainer = null) {
+      const items = getMenuItems(container);
+      const cur = getActiveFocusEl();
+      const idx = items.indexOf(cur);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!items.length) return;
+        const next = idx >= 0 ? items[(idx + 1) % items.length] : items[0];
+        next.focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!items.length) return;
+        const prev = idx >= 0 ? items[(idx - 1 + items.length) % items.length] : items[items.length - 1];
+        prev.focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        e.stopPropagation();
+        focusMenuEdge(container, false);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        e.stopPropagation();
+        focusMenuEdge(container, true);
+      } else if (e.key === 'ArrowRight' && cur && cur.getAttribute?.('aria-haspopup') === 'menu') {
+        e.preventDefault();
+        e.stopPropagation();
+        cur.click();
+        if (childContainer) focusMenuEdge(childContainer, false);
+      } else if (e.key === 'ArrowLeft' && parentTrigger) {
+        e.preventDefault();
+        e.stopPropagation();
+        container.classList.remove('is-open');
+        parentTrigger.setAttribute('aria-expanded', 'false');
+        parentTrigger.focus();
+      } else if ((e.key === 'Enter' || e.key === ' ') && cur && container.contains(cur) && cur.tagName !== 'BUTTON') {
+        e.preventDefault();
+        e.stopPropagation();
+        cur.click();
+        if (cur.getAttribute?.('aria-haspopup') === 'menu' && childContainer) {
+          focusMenuEdge(childContainer, false);
+        }
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeContextMenu(true);
+      }
+    }
+
+    if (ctx.menuEl) {
+      ctx.menuEl.setAttribute('role', 'menu');
+      ctx.menuEl.setAttribute('aria-label', ctx.t ? ctx.t('menuAriaLabel') : 'Gemini Cat Menu');
+      ctx.menuEl.addEventListener('keydown', (e) => handleMenuKeyDown(e, ctx.menuEl, null, ctx.submenuEl));
+    }
+    if (ctx.submenuEl) {
+      ctx.submenuEl.setAttribute('role', 'menu');
+      ctx.submenuEl.addEventListener('keydown', (e) => {
+        const trigger = activeMenuFolder ? menuFolderItems.get(activeMenuFolder) : null;
+        handleMenuKeyDown(e, ctx.submenuEl, trigger, ctx.subsubmenuEl);
+      });
+    }
+    if (ctx.subsubmenuEl) {
+      ctx.subsubmenuEl.setAttribute('role', 'menu');
+      ctx.subsubmenuEl.addEventListener('keydown', (e) => {
+        const trigger = ctx.submenuEl.querySelector('.gcp-mi.is-active');
+        handleMenuKeyDown(e, ctx.subsubmenuEl, trigger, null);
+      });
+    }
+
+    function closeContextMenu(shouldRestoreFocus = false) {
+      const wasOpen = ctx.menuEl.classList.contains('is-open') || ctx.submenuEl.classList.contains('is-open') || ctx.subsubmenuEl.classList.contains('is-open');
       ctx.menuEl.classList.remove('is-open');
       ctx.submenuEl.classList.remove('is-open');
       ctx.subsubmenuEl.classList.remove('is-open');
+      if (ctx.prismMenu && typeof ctx.prismMenu.close === 'function') ctx.prismMenu.close();
       activeMenuFolder = '';
-      for (const el of ctx.menuEl.querySelectorAll('.gcp-mi.is-active')) el.classList.remove('is-active');
-      for (const el of ctx.submenuEl.querySelectorAll('.gcp-mi.is-active')) el.classList.remove('is-active');
+      for (const el of ctx.menuEl.querySelectorAll('.gcp-mi.is-active')) {
+        el.classList.remove('is-active');
+        if (el.getAttribute('aria-haspopup') === 'menu') el.setAttribute('aria-expanded', 'false');
+      }
+      for (const el of ctx.submenuEl.querySelectorAll('.gcp-mi.is-active')) {
+        el.classList.remove('is-active');
+        if (el.getAttribute('aria-haspopup') === 'menu') el.setAttribute('aria-expanded', 'false');
+      }
+      if (shouldRestoreFocus && wasOpen) restoreMenuFocus();
     }
 
-    const isMenuVisible = (e) => !e.only || e.only === 'overlay';
+    function openPrismMenu(anchor = null, opts = {}) {
+      ctx.menuEl.classList.remove('is-open');
+      ctx.submenuEl.classList.remove('is-open');
+      ctx.subsubmenuEl.classList.remove('is-open');
+      if (ctx.prismMenu && typeof ctx.prismMenu.open === 'function') {
+        return ctx.prismMenu.open(anchor, opts);
+      }
+      menuLastFocusEl = getActiveFocusEl();
+      buildContextMenu();
+      ctx.menuEl.classList.add('is-open');
+      focusMenuEdge(ctx.menuEl, false);
+      return true;
+    }
+
+    function togglePrismMenu(anchor = null, opts = {}) {
+      if (ctx.prismMenu && typeof ctx.prismMenu.isOpen === 'function' && ctx.prismMenu.isOpen()) {
+        ctx.prismMenu.close();
+        return false;
+      }
+      return openPrismMenu(anchor, opts);
+    }
+
+    const isMenuVisible = (e) => {
+      if (e.only && e.only !== 'overlay') return false;
+      if (e.ownerOnly && !(ctx.isOwnerMachine && ctx.isOwnerMachine() === true)) return false;
+      return true;
+    };
     function menuText(e, vars = {}) {
       const raw = (ctx.getLocale() === 'en' ? e.en : e.zh) || e.zh || e.en || '';
       return String(raw).replace(/\{(\w+)\}/g, (_, k) => (vars[k] != null ? String(vars[k]) : ''));
@@ -23,33 +161,59 @@
 
     function fillMenuItem(d, text, checked, key) {
       const sp = document.createElement('span');
-      sp.innerHTML = `<span class="gcp-chk">${checked ? '✓' : ''}</span> ` + ctx.escHtml(text);
+      const chk = document.createElement('span');
+      chk.className = 'gcp-chk';
+      chk.setAttribute('aria-hidden', 'true');
+      chk.textContent = checked ? '✓' : '';
+      sp.appendChild(chk);
+      sp.appendChild(document.createTextNode(` ${String(text ?? '')}`));
       d.appendChild(sp);
       if (key) {
         const k = document.createElement('span');
         k.className = 'gcp-kbd';
-        k.textContent = key;
+        k.textContent = String(key);
         d.appendChild(k);
       }
     }
 
+    function applyMenuItemA11y(d, { isFolder = false, checked = null } = {}) {
+      d.tabIndex = -1;
+      if (isFolder) {
+        d.setAttribute('role', 'menuitem');
+        d.setAttribute('aria-haspopup', 'menu');
+        d.setAttribute('aria-expanded', 'false');
+      } else if (checked !== null) {
+        d.setAttribute('role', 'menuitemcheckbox');
+        d.setAttribute('aria-checked', String(Boolean(checked)));
+      } else {
+        d.setAttribute('role', 'menuitem');
+      }
+    }
+
     function appendMenuEntries(targetEl, entries, onAfterClick) {
-      targetEl.innerHTML = '';
+      targetEl.textContent = '';
       for (const entry of entries) {
         const kind = entry[0];
         if (kind === 'folder') {
           const [, text, subItems] = entry;
           const d = document.createElement('div');
           d.className = 'gcp-mi gcp-mfolder';
+          applyMenuItemA11y(d, { isFolder: true });
           fillMenuItem(d, text, null, null);
           const arr = document.createElement('span');
           arr.className = 'gcp-marrow';
-          arr.innerHTML = '<svg viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M3 1.5L8 5L3 8.5Z" fill="currentColor"/></svg>';
+          arr.setAttribute('aria-hidden', 'true');
+          arr.textContent = '›';
           d.appendChild(arr);
           const openSubSub = () => {
-            for (const el of targetEl.querySelectorAll('.gcp-mi.is-active')) el.classList.remove('is-active');
+            for (const el of targetEl.querySelectorAll('.gcp-mi.is-active')) {
+              el.classList.remove('is-active');
+              if (el.getAttribute('aria-haspopup') === 'menu') el.setAttribute('aria-expanded', 'false');
+            }
             d.classList.add('is-active');
+            d.setAttribute('aria-expanded', 'true');
             appendMenuEntries(ctx.subsubmenuEl, specToEntries(subItems, getMenuHandlers()), onAfterClick);
+            ctx.subsubmenuEl.setAttribute('aria-label', String(text || 'Submenu'));
             ctx.subsubmenuEl.classList.add('is-open');
             const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
             const ar = d.getBoundingClientRect();
@@ -66,18 +230,69 @@
           continue;
         }
         if (kind === 'sep') {
-          const sep = document.createElement('div'); sep.className = 'gcp-msep'; targetEl.appendChild(sep);
+          const sep = document.createElement('div');
+          sep.className = 'gcp-msep';
+          sep.setAttribute('role', 'separator');
+          targetEl.appendChild(sep);
           continue;
         }
         if (kind === 'label') {
           const lab = document.createElement('div'); lab.className = 'gcp-mlab'; lab.textContent = entry[1]; targetEl.appendChild(lab);
           continue;
         }
+        if (kind === 'wardrobeGrid') {
+          const grid = document.createElement('div');
+          grid.className = 'gcp-wardrobe-grid';
+          const loc = ctx.getLocale();
+          const curOutfit = ctx.state.outfit || 'starry-dress';
+          const manifest = ctx.getOutfitManifest ? ctx.getOutfitManifest() : null;
+          const items = (manifest && Array.isArray(manifest.outfits) && manifest.outfits.length > 0)
+            ? manifest.outfits
+            : [
+                { id: 'starry-dress', labelZh: '星穹礼服', labelEn: 'Starry Dress', descZh: '经典深藏青星空礼服与荷叶边星链（默认）', descEn: 'Signature starry navy dress with ruffled cuffs & star chains (default)', portraitUrl: 'outfit-starry-dress.webp' },
+                { id: 'starry-jk', labelZh: '星穹 JK', labelEn: 'Starry JK', descZh: '深蓝针织开衫、白衬衫、金色星形领带与藏青百褶裙', descEn: 'Dark navy knit cardigan, white shirt, golden star tie & pleated skirt', portraitUrl: 'outfit-starry-jk.webp' },
+              ];
+          for (const item of items) {
+            const oid = String(item.id || '');
+            if (!oid) continue;
+            const active = oid === curOutfit;
+            const card = document.createElement('button');
+            card.type = 'button';
+            card.className = 'gcp-outfit-card' + (active ? ' is-active' : '');
+            card.title = loc === 'en' ? String(item.descEn || item.labelEn || oid) : String(item.descZh || item.labelZh || oid);
+            const rawPortSrc = ctx.resolveMediaUrl ? ctx.resolveMediaUrl(String(item.portraitUrl || `outfit-${oid}.webp`)) : `./outfit-${oid}.webp`;
+            const portSrc = sanitizeMediaUrl(rawPortSrc);
+            const img = document.createElement('img');
+            if (portSrc) img.src = portSrc;
+            img.alt = loc === 'en' ? String(item.labelEn || oid) : String(item.labelZh || oid);
+            img.loading = 'lazy';
+            const titleEl = document.createElement('span');
+            titleEl.className = 'gcp-outfit-title';
+            titleEl.textContent = loc === 'en' ? String(item.labelEn || oid) : String(item.labelZh || oid);
+            const badge = document.createElement('span');
+            badge.className = 'gcp-outfit-badge';
+            const menuI18n = ctx.BOOT_I18N?.menu?.[loc];
+            badge.textContent = active
+              ? (menuI18n?.outfitActive || (loc === 'en' ? 'Active' : '✓ 当前'))
+              : (menuI18n?.outfitSwitch || (loc === 'en' ? 'Switch' : '点击换装'));
+            card.appendChild(img);
+            card.appendChild(titleEl);
+            card.appendChild(badge);
+            card.addEventListener('click', (e) => {
+              e.stopPropagation();
+              if (onAfterClick) onAfterClick();
+              if (ctx.setOutfit) ctx.setOutfit(oid);
+            });
+            grid.appendChild(card);
+          }
+          targetEl.appendChild(grid);
+          continue;
+        }
         if (kind === 'idleActionGrid') {
           const grid = document.createElement('div');
           grid.className = 'gcp-idle-grid';
           const loc = ctx.getLocale();
-          const perch = ctx.isCompactPerchActive();
+          const perch = Boolean(ctx.isCompactPerchActive && ctx.isCompactPerchActive());
           for (const act of ctx.IDLE_MICRO_ACTIONS) {
             if (perch && !act.perchOk) continue;
             const b = document.createElement('button');
@@ -97,10 +312,11 @@
         const [, text, fn, checked = null, key = null] = entry;
         const d = document.createElement('div');
         d.className = 'gcp-mi';
+        applyMenuItemA11y(d, { checked });
         fillMenuItem(d, text, checked, key);
         d.addEventListener('click', (e) => {
           e.stopPropagation();
-          if (onAfterClick) onAfterClick();
+          if (onAfterClick) onAfterClick(true);
           fn();
         });
         targetEl.appendChild(d);
@@ -140,6 +356,10 @@
           },
           checked: ctx.state.framing === 'capsule',
         },
+        roadmap: {
+          run: () => ctx.toggleRoadmapPanel && ctx.toggleRoadmapPanel(),
+          vars: { count: ctx.getRoadmapMenuCount ? ctx.getRoadmapMenuCount() : '' },
+        },
         privacy: { run: () => ctx.showPrivacyNotice() },
         ownerStyleStatusLabel: { vars: { status: ctx.getOwnerStyleStatusText() } },
         ownerStyleOpen: { run: () => ctx.toggleOwnerMemCard(true) },
@@ -175,6 +395,7 @@
             ctx.saveState({ scale: ctx.state.scale, scaleCompactMigrated: true, scaleHalfMigrated: true, scale125Migrated: true, scale09Migrated: true, scale110Migrated: true });
             ctx.resizeCanvas();
             ctx.renderFrame();
+            if (ctx.prismMenu && typeof ctx.prismMenu.refresh === 'function') ctx.prismMenu.refresh();
             const pct = Math.round(ctx.state.scale * 100);
             ctx.setWhisper(ctx.t('scaleWhisper', { pct }), 2.0, 'happy');
           },
@@ -205,6 +426,8 @@
         tailPet: { run: () => ctx.triggerTailPet() },
         cuteFists: { run: () => ctx.triggerCuteFistPose() },
         randomIdle: { run: () => ctx.triggerIdleAction(null, { fromPreview: true, cyclePreview: true }) },
+        roamIdle: { run: () => ctx.triggerDeskIdleRoam && ctx.triggerDeskIdleRoam(null) },
+        autoIdleRoam: { run: () => ctx.saveState({ autoIdleRoam: !(ctx.state.autoIdleRoam !== false) }), checked: ctx.state.autoIdleRoam !== false },
         roamWord: { run: () => ctx.triggerComposerRoam(true) },
         autoRoam: { run: () => ctx.saveState({ autoComposerRoam: !ctx.state.autoComposerRoam }), checked: ctx.state.autoComposerRoam },
         goodnight: { run: () => ctx.startGoodnightRitual(ctx.sim.goodnightSummary) },
@@ -214,6 +437,7 @@
         bugSwat: { run: () => ctx.triggerBugSwat() },
         fishFeast: { run: () => ctx.triggerStarlightFishFeast(Math.max(10, (Math.floor(ctx.state.lifetimeTokens / 10_000_000) || 1) * 10)) },
         entrance: { run: () => ctx.startEntrance() },
+        wardrobeGallery: (entry) => [['label', menuText(entry)], ['wardrobeGrid']],
         idleActions: (entry) => [['label', menuText(entry)], ['idleActionGrid']],
         language: {
           select: (id) => { ctx.saveState({ language: id }); ctx.detectAntigravityLocale(true); ctx.applyLocaleToStaticDom(); ctx.scanAndApplyWelcomeGreetings(); },
@@ -223,7 +447,58 @@
           run: () => { ctx.saveState({ catgirlWelcome: !ctx.state.catgirlWelcome }); ctx.installWelcomeGreetingObserver(); },
           checked: ctx.state.catgirlWelcome !== false,
         },
+        sfxMute: {
+          run: () => { ctx.saveState({ sfxEnabled: !ctx.state.sfxEnabled }); },
+          checked: !ctx.state.sfxEnabled,
+        },
+        sfxVolume: {
+          select: (id) => {
+            const volMap = { v25: 0.25, v50: 0.5, v75: 0.75, v100: 1.0 };
+            ctx.saveState({ sfxVolume: volMap[id] ?? 0.65 });
+          },
+          current: (() => {
+            const v = Number(ctx.state.sfxVolume ?? 0.65);
+            if (v <= 0.37) return 'v25';
+            if (v <= 0.62) return 'v50';
+            if (v <= 0.87) return 'v75';
+            return 'v100';
+          })(),
+        },
+        sfxTyping: {
+          run: () => {
+            const ch = { typing: true, purr: true, chime: true, ...(ctx.state.sfxChannels || {}) };
+            ch.typing = !ch.typing;
+            ctx.saveState({ sfxChannels: ch });
+          },
+          checked: ctx.state.sfxChannels?.typing !== false,
+        },
+        sfxPurr: {
+          run: () => {
+            const ch = { typing: true, purr: true, chime: true, ...(ctx.state.sfxChannels || {}) };
+            ch.purr = !ch.purr;
+            ctx.saveState({ sfxChannels: ch });
+          },
+          checked: ctx.state.sfxChannels?.purr !== false,
+        },
+        sfxChime: {
+          run: () => {
+            const ch = { typing: true, purr: true, chime: true, ...(ctx.state.sfxChannels || {}) };
+            ch.chime = !ch.chime;
+            ctx.saveState({ sfxChannels: ch });
+          },
+          checked: ctx.state.sfxChannels?.chime !== false,
+        },
+        reducedMotion: {
+          run: () => { ctx.saveState({ reducedMotion: !ctx.state.reducedMotion }); },
+          checked: Boolean(ctx.state.reducedMotion),
+        },
+        onboarding: {
+          run: () => { if (typeof ctx.showOnboardingGuide === 'function') ctx.showOnboardingGuide(); },
+        },
         reset: { run: () => ctx.resetPosAndScale(true) },
+        ...(ctx.isOwnerMachine && ctx.isOwnerMachine() === true
+          ? { debugInspector: { run: () => ctx.toggleDebugInspector && ctx.toggleDebugInspector() } }
+          : {}),
       };
     }
 
@@ -287,10 +562,15 @@
       ctx.subsubmenuEl.classList.remove('is-open');
       const list = specToEntries(folder.items, getMenuHandlers());
       activeMenuFolder = folderId;
-      for (const el of ctx.menuEl.querySelectorAll('.gcp-mi.is-active')) el.classList.remove('is-active');
+      for (const el of ctx.menuEl.querySelectorAll('.gcp-mi.is-active')) {
+        el.classList.remove('is-active');
+        if (el.getAttribute('aria-haspopup') === 'menu') el.setAttribute('aria-expanded', 'false');
+      }
       anchorEl.classList.add('is-active');
+      anchorEl.setAttribute('aria-expanded', 'true');
 
       appendMenuEntries(ctx.submenuEl, list, closeContextMenu);
+      ctx.submenuEl.setAttribute('aria-label', menuText(folder) || folderId);
       ctx.submenuEl.classList.add('is-open');
 
       const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
@@ -313,7 +593,23 @@
     }
 
     function openMenuFolder(folderId) {
+      if (ctx.prismMenu && typeof ctx.prismMenu.open === 'function') {
+        activeMenuFolder = folderId || 'actions';
+        const map = {
+          wardrobe: { tab: 'actions', filter: 'outfits' },
+          interact: { tab: 'actions', filter: 'idle' },
+          more: { tab: 'actions', filter: 'demos' },
+          growth: { tab: 'actions', filter: 'all' },
+          look: { tab: 'settings' },
+          scalePreset: { tab: 'settings' },
+          ownerStyle: { tab: 'settings' },
+          advanced: { tab: 'settings' },
+        };
+        ctx.prismMenu.open(null, map[folderId] || { tab: 'actions', filter: 'all' });
+        return;
+      }
       if (!ctx.menuEl.classList.contains('is-open')) {
+        menuLastFocusEl = getActiveFocusEl();
         buildContextMenu();
         ctx.menuEl.classList.add('is-open');
         const r = ctx.stageWrap.getBoundingClientRect();
@@ -323,6 +619,7 @@
         const anchorY = r.height > 0 ? Math.max(8, r.top - 8) : vh - 280;
         ctx.menuEl.style.left = `${Math.round(ctx.clamp(anchorX, 8, Math.max(8, vw - mw - 8)))}px`;
         ctx.menuEl.style.top = `${Math.round(ctx.clamp(anchorY, 8, Math.max(8, vh - mh - 8)))}px`;
+        focusMenuEdge(ctx.menuEl, false);
       }
       const item = menuFolderItems.get(folderId);
       if (item) { openFolderSubmenu(folderId, item); return; }
@@ -345,7 +642,7 @@
     }
 
     function buildContextMenu() {
-      ctx.menuEl.innerHTML = '';
+      ctx.menuEl.textContent = '';
       ctx.submenuEl.classList.remove('is-open');
       activeMenuFolder = '';
       menuFolderItems = new Map();
@@ -354,11 +651,13 @@
         const d = document.createElement('div');
         d.className = 'gcp-mi' + (opts.folderId ? ' gcp-mfolder' : '');
         if (opts.folderId) d.dataset.folder = opts.folderId;
+        applyMenuItemA11y(d, { isFolder: Boolean(opts.folderId), checked: opts.folderId ? null : (opts.checked ?? null) });
         fillMenuItem(d, text, opts.checked ?? null, opts.key || null);
         if (opts.folderId) {
           const arr = document.createElement('span');
           arr.className = 'gcp-marrow';
-          arr.innerHTML = '<svg viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M3 1.5L8 5L3 8.5Z" fill="currentColor"/></svg>';
+          arr.setAttribute('aria-hidden', 'true');
+          arr.textContent = '›';
           d.appendChild(arr);
           menuFolderItems.set(opts.folderId, d);
           d.addEventListener('mouseenter', () => openFolderSubmenu(opts.folderId, d));
@@ -368,10 +667,13 @@
             ctx.submenuEl.classList.remove('is-open');
             ctx.subsubmenuEl.classList.remove('is-open');
             activeMenuFolder = '';
-            for (const el of ctx.menuEl.querySelectorAll('.gcp-mi.is-active')) el.classList.remove('is-active');
+            for (const el of ctx.menuEl.querySelectorAll('.gcp-mi.is-active')) {
+              el.classList.remove('is-active');
+              if (el.getAttribute('aria-haspopup') === 'menu') el.setAttribute('aria-expanded', 'false');
+            }
             for (const el of ctx.menuEl.querySelectorAll('.gcp-marrow.is-left')) el.classList.remove('is-left');
           });
-          d.addEventListener('click', (e) => { e.stopPropagation(); closeContextMenu(); fn(); });
+          d.addEventListener('click', (e) => { e.stopPropagation(); closeContextMenu(true); fn(); });
         }
         ctx.menuEl.appendChild(d);
       };
@@ -380,7 +682,10 @@
       for (const e of (ctx.MENU_SPEC && ctx.MENU_SPEC.root) || []) {
         if (!isMenuVisible(e)) continue;
         if (e.type === 'sep') {
-          const sep = document.createElement('div'); sep.className = 'gcp-msep'; ctx.menuEl.appendChild(sep);
+          const sep = document.createElement('div');
+          sep.className = 'gcp-msep';
+          sep.setAttribute('role', 'separator');
+          ctx.menuEl.appendChild(sep);
         } else if (e.type === 'folder') {
           addRootItem(menuText(e), null, { folderId: e.id });
         } else {
@@ -396,6 +701,8 @@
       buildContextMenu,
       closeContextMenu,
       openMenuFolder,
+      openPrismMenu,
+      togglePrismMenu,
     };
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);

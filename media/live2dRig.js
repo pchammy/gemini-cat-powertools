@@ -22,7 +22,7 @@
 
     let BASE_W = 1024;
     let BASE_H = 1024;
-    let atlasSize = [2048, 1920];
+    let atlasSize = [2048, 1776];
     let pivots = {};
     let irisTravel = { maxX: 3.8, maxY: 2.4 };
     let cameras = {};
@@ -41,7 +41,7 @@
     function applyManifest(nextManifest) {
       manifest = nextManifest || manifest;
       [BASE_W, BASE_H] = manifest.baseSize || [1024, 1024];
-      atlasSize = manifest.atlasSize || [2048, 1920];
+      atlasSize = manifest.atlasSize || [2048, 1776];
       pivots = manifest.pivots || {};
       irisTravel = manifest.irisTravel || { maxX: 3.8, maxY: 2.4 };
       cameras = manifest.cameras || {
@@ -113,24 +113,62 @@
     }
 
     const HAIR_WEIGHT_LAYERS = ['head_base', 'torso_body', 'idle_hand_L', 'idle_hand_R', 'pose_left_tap', 'pose_right_tap', 'pose_both_tap', 'pose_knead_kb', 'pose_cute_fists'];
+    const hairWeightImgCache = new WeakMap();
+    const hairWeightSrcCache = new Map();
+
+    function getHairWeightCacheKey(w, h) {
+      const mKey = String(manifest?.rigRevision || manifest?.outfit || manifest?.style || 'default');
+      return `${mKey}|${atlasSize[0]}x${atlasSize[1]}|${w}x${h}`;
+    }
+
+    function getHairWeightSrcSig(img, cacheKey) {
+      const src = typeof img?.src === 'string' ? img.src : '';
+      if (!src) return '';
+      const tail = src.length > 64 ? src.slice(-64) : '';
+      return `${cacheKey}|${src.length}|${src.slice(0, 64)}|${tail}`;
+    }
+
+    function applyCachedHairWeights(cached) {
+      if (!cached) return false;
+      for (const name of HAIR_WEIGHT_LAYERS) {
+        if (meshes[name]) meshes[name].hairWeight = cached[name] || null;
+      }
+      return true;
+    }
 
     function computeHairWeightsForMeshes(img) {
       if (!img || typeof document === 'undefined') return;
       const w = Number(img.naturalWidth || img.width) || 0;
       const h = Number(img.naturalHeight || img.height) || 0;
       if (w <= 0 || h <= 0) return;
+      const cacheKey = getHairWeightCacheKey(w, h);
+      const imgMap = hairWeightImgCache.get(img);
+      if (imgMap && imgMap.has(cacheKey)) {
+        applyCachedHairWeights(imgMap.get(cacheKey));
+        return;
+      }
+      const srcSig = getHairWeightSrcSig(img, cacheKey);
+      if (srcSig && hairWeightSrcCache.has(srcSig)) {
+        applyCachedHairWeights(hairWeightSrcCache.get(srcSig));
+        return;
+      }
+      let off = null;
       let pixels = null;
       try {
-        const off = document.createElement('canvas');
+        off = document.createElement('canvas');
         off.width = w;
         off.height = h;
         const octx = off.getContext('2d');
         if (!octx) return;
         octx.drawImage(img, 0, 0, w, h);
         pixels = octx.getImageData(0, 0, w, h).data;
-      } catch {
+      } catch (err) {
+        warnRig('hairWeightReadback', err);
+        if (off) { off.width = 0; off.height = 0; }
         return;
       }
+      const computedMap = {};
+      try {
       const geom = manifest.geometry || {};
       const eyeL0 = eyeAperture.L || { cx: eyeL[0], cy: eyeL[1], rx: 16.5, ry: 13.5 };
       const eyeR0 = eyeAperture.R || { cx: eyeR[0], cy: eyeR[1], rx: 16.5, ry: 13.5 };
@@ -249,10 +287,48 @@
           srcW = dstW;
         }
         m.hairWeight = smoothed;
+        computedMap[name] = smoothed;
+      }
+      if (typeof img === 'object') {
+        let mapForImg = hairWeightImgCache.get(img);
+        if (!mapForImg) {
+          mapForImg = new Map();
+          hairWeightImgCache.set(img, mapForImg);
+        }
+        mapForImg.set(cacheKey, computedMap);
+      }
+      if (srcSig) {
+        if (hairWeightSrcCache.size >= 4) {
+          const oldest = hairWeightSrcCache.keys().next().value;
+          if (oldest !== undefined) hairWeightSrcCache.delete(oldest);
+        }
+        hairWeightSrcCache.set(srcSig, computedMap);
+      }
+      } finally {
+        if (off) {
+          off.width = 0;
+          off.height = 0;
+          off = null;
+        }
+        pixels = null;
       }
     }
 
+    let _lastRigWarnByScope = new Map();
+    function warnRig(scope, err) {
+      const now = Date.now();
+      const prev = _lastRigWarnByScope.get(scope) || 0;
+      if (now - prev < 10000) return;
+      _lastRigWarnByScope.set(scope, now);
+      try {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[GeminiCat]', `[rig:${scope}]`, err);
+        }
+      } catch (_ignored) {}
+    }
+
     let gl = null;
+    let glAcquired = false;
     let hasStencil = false;
     let texProg = null;
     let maskProg = null;
@@ -271,8 +347,65 @@
     let maskBuf = null;
     let fxBuf = null;
     let rendererType = '2d';
+    let fallbackCanvas = null;
     let ctx2d = null;
     let moc3Adapter = null;
+    let contextLost = false;
+    let lastRenderSig = '';
+    let atlasVersion = 0;
+
+    function ensureFallbackCanvas2d() {
+      if (ctx2d && fallbackCanvas) return fallbackCanvas;
+      if (!glAcquired && canvas && typeof canvas.getContext === 'function') {
+        try {
+          const direct = canvas.getContext('2d');
+          if (direct) {
+            ctx2d = direct;
+            return canvas;
+          }
+        } catch (err) {
+          warnRig('direct2d', err);
+        }
+      }
+      if (!fallbackCanvas && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        fallbackCanvas = document.createElement('canvas');
+        fallbackCanvas.className = `${canvas.className || ''} gcp-gl-fallback-2d`.trim();
+        fallbackCanvas.setAttribute('aria-hidden', 'true');
+        fallbackCanvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:none';
+        if (canvas.parentNode && typeof canvas.parentNode.insertBefore === 'function') {
+          canvas.parentNode.insertBefore(fallbackCanvas, canvas.nextSibling);
+        }
+      }
+      if (fallbackCanvas && !ctx2d) {
+        try {
+          ctx2d = fallbackCanvas.getContext('2d');
+        } catch (err) {
+          warnRig('fallback2d', err);
+        }
+      }
+      return fallbackCanvas || canvas;
+    }
+
+    function syncFallbackCanvasLayout(showFallback) {
+      if (!fallbackCanvas) return;
+      if (showFallback) {
+        const w = Math.max(1, canvas.width || BASE_W);
+        const h = Math.max(1, canvas.height || BASE_H);
+        if (fallbackCanvas.width !== w) fallbackCanvas.width = w;
+        if (fallbackCanvas.height !== h) fallbackCanvas.height = h;
+        if (canvas.style) {
+          if (canvas.style.width) fallbackCanvas.style.width = canvas.style.width;
+          if (canvas.style.height) fallbackCanvas.style.height = canvas.style.height;
+          fallbackCanvas.style.opacity = canvas.style.opacity || '';
+          fallbackCanvas.style.transform = canvas.style.transform || '';
+          fallbackCanvas.style.display = canvas.style.display === 'none' ? 'none' : 'block';
+          canvas.style.visibility = 'hidden';
+        }
+      } else {
+        fallbackCanvas.style.display = 'none';
+        if (canvas.style) canvas.style.visibility = '';
+      }
+    }
 
     function initWebGL() {
       try {
@@ -281,15 +414,17 @@
           premultipliedAlpha: true,
           antialias: true,
           stencil: true,
-          preserveDrawingBuffer: true,
+          preserveDrawingBuffer: Boolean(opts.preserveDrawingBuffer),
         };
         const gl2 = canvas.getContext('webgl2', glOpts);
         if (gl2) {
           gl = gl2;
+          glAcquired = true;
           rendererType = 'webgl2';
         } else {
           gl = canvas.getContext('webgl', glOpts) || canvas.getContext('experimental-webgl', glOpts);
           if (!gl) return false;
+          glAcquired = true;
           rendererType = 'webgl';
         }
         hasStencil = Boolean(gl.getContextAttributes && gl.getContextAttributes().stencil);
@@ -324,14 +459,73 @@
         maskBuf = gl.createBuffer();
         fxBuf = gl.createBuffer();
         return true;
-      } catch {
+      } catch (err) {
+        warnRig('initWebGL', err);
         gl = null;
         return false;
       }
     }
 
+    const onContextLost = (ev) => {
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      contextLost = true;
+      lastRenderSig = '';
+      ensureFallbackCanvas2d();
+      syncFallbackCanvasLayout(true);
+      rendererType = '2d';
+      warnRig('webglcontextlost', 'WebGL context lost; switched to sibling 2D fallback canvas');
+    };
+    const onContextRestored = () => {
+      if (rigState.destroyed) return;
+      contextLost = false;
+      lastRenderSig = '';
+      atlasTex = null;
+      deskTableTex = null;
+      deskPosBuf = null;
+      deskUvBuf = null;
+      deskIdxBuf = null;
+      kbOverlayTex = null;
+      kbOverlayPosBuf = null;
+      kbOverlayRectKey = '';
+      maskBuf = null;
+      fxBuf = null;
+      texProg = null;
+      maskProg = null;
+      fxProg = null;
+      for (const m of Object.values(meshes)) {
+        m.glPosBuf = null;
+        m.glUvBuf = null;
+        m.glIdxBuf = null;
+        m._lastPos = null;
+      }
+      if (!initWebGL()) {
+        contextLost = true;
+        ensureFallbackCanvas2d();
+        syncFallbackCanvasLayout(true);
+        rendererType = '2d';
+        warnRig('webglcontextrestored', 'WebGL restore failed; staying on sibling 2D fallback canvas');
+        return;
+      }
+      syncFallbackCanvasLayout(false);
+      rebuildMeshes();
+      if (lastAtlasImg && lastAtlasImg.complete && (lastAtlasImg.naturalWidth || lastAtlasImg.width) > 0) {
+        uploadAtlasTexture(lastAtlasImg);
+      }
+      if (rigState.deskTableImage && rigState.deskTableImage.complete && rigState.deskTableImage.naturalWidth > 0) {
+        uploadDeskTableTexture(rigState.deskTableImage);
+      }
+      if (rigState.kbOverlayImage && rigState.kbOverlayRect) {
+        setKeyboardOverlay(rigState.kbOverlayImage, rigState.kbOverlayRect);
+      }
+    };
+    if (typeof canvas.addEventListener === 'function') {
+      canvas.addEventListener('webglcontextlost', onContextLost, false);
+      canvas.addEventListener('webglcontextrestored', onContextRestored, false);
+    }
+
     if (!initWebGL()) {
-      ctx2d = canvas.getContext('2d');
+      ensureFallbackCanvas2d();
+      syncFallbackCanvasLayout(true);
       rendererType = '2d';
     }
 
@@ -372,6 +566,7 @@
       ahogeSpring: { pos: 0, vel: 0 },
       chairBounceSpring: { pos: 0, vel: 0 },
       hairChains: null,
+      hairCurtain: null,
       prevHeadPose: null,
       happyMix: 0,
       blinkMix: 0,
@@ -395,7 +590,9 @@
       if (!img || rigState.destroyed) return;
       lastAtlasImg = img;
       rigState.atlasImage = img;
-      if (gl) {
+      atlasVersion += 1;
+      lastRenderSig = '';
+      if (gl && !contextLost) {
         if (!atlasTex) atlasTex = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, atlasTex);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
@@ -498,6 +695,7 @@
         applyManifest(nextManifest);
         rebuildMeshes();
       }
+      lastRenderSig = '';
       if (img) {
         if (img.complete && img.naturalWidth > 0) {
           uploadAtlasTexture(img);
@@ -798,6 +996,7 @@
       get atlasTex() { return atlasTex; },
       buildInternalParams: (...args) => buildInternalParams(...args),
       get canvas() { return canvas; },
+      get activeCanvas2d() { return fallbackCanvas || canvas; },
       get clamp() { return clamp; },
       get ctx2d() { return ctx2d; },
       get deskIdxBuf() { return deskIdxBuf; },
@@ -843,16 +1042,43 @@
     function render(timeSec, dt, reduceMotion) {
       if (!rigState.ready || rigState.destroyed) return;
       const safeDt = Math.min(0.05, Math.max(0.001, dt || 0.016));
+      const rm = Boolean(reduceMotion || (rigState.externalParams && rigState.externalParams.reduceMotion));
+      const glLostNow = Boolean(gl && (contextLost || (typeof gl.isContextLost === 'function' && gl.isContextLost())));
+      if (glLostNow && !contextLost) {
+        contextLost = true;
+        rendererType = '2d';
+        lastRenderSig = '';
+      }
+      if (glLostNow) {
+        ensureFallbackCanvas2d();
+        syncFallbackCanvasLayout(true);
+        if (ctx2d) {
+          const frame2d = computeDeformedState(timeSec, safeDt, rm);
+          renderCanvas2D(frame2d, safeDt);
+        }
+        return;
+      }
+      if (rm && rigState.sparkles.length === 0 && !rigState.debugOverride) {
+        const ext = rigState.externalParams;
+        const sig = `${rendererType}|${atlasVersion}|${canvas.width}x${canvas.height}|${ext ? (ext.activeBaseExpr || '') + ':' + (ext.idleAction || '') + ':' + Math.round((ext.lookX || 0) * 50) + ':' + Math.round((ext.lookY || 0) * 50) + ':' + (ext.leftDown ? 1 : 0) + (ext.rightDown ? 1 : 0) + ':' + (ext.mouseGrabActive ? 1 : 0) + ':' + (ext.catAlpha ?? 1) + ':' + (ext.camera?.scale ?? 1) : Math.round((rigState.lookX || 0) * 50) + ':' + Math.round((rigState.lookY || 0) * 50)}`;
+        if (sig === lastRenderSig && rigState.lastFrame) return;
+        lastRenderSig = sig;
+      } else {
+        lastRenderSig = '';
+      }
       if (moc3Adapter && typeof moc3Adapter.isAvailable === 'function' && moc3Adapter.isAvailable()) {
-        const cubismParams = mapParamsToCubism(rigState.externalParams || buildInternalParams(timeSec, safeDt, Boolean(reduceMotion)));
+        const cubismParams = mapParamsToCubism(rigState.externalParams || buildInternalParams(timeSec, safeDt, rm));
         if (typeof moc3Adapter.render === 'function' && moc3Adapter.render(gl || ctx2d, cubismParams, getCameraProjection(), safeDt)) {
           return;
         }
       }
-      const frame = computeDeformedState(timeSec, safeDt, Boolean(reduceMotion));
-      if (gl && atlasTex) {
+      const frame = computeDeformedState(timeSec, safeDt, rm);
+      if (gl && atlasTex && !contextLost) {
+        syncFallbackCanvasLayout(false);
         renderWebGL(frame, safeDt);
       } else {
+        ensureFallbackCanvas2d();
+        syncFallbackCanvasLayout(true);
         renderCanvas2D(frame, safeDt);
       }
     }
@@ -957,24 +1183,55 @@
 
     function destroy() {
       rigState.destroyed = true;
+      if (typeof canvas.removeEventListener === 'function') {
+        canvas.removeEventListener('webglcontextlost', onContextLost, false);
+        canvas.removeEventListener('webglcontextrestored', onContextRestored, false);
+      }
+      hairWeightSrcCache.clear();
+      _lastRigWarnByScope.clear();
+      lastAtlasImg = null;
+      rigState.atlasImage = null;
+      rigState.deskTableImage = null;
+      rigState.kbOverlayImage = null;
+      rigState.kbOverlayRect = null;
+      lastRenderSig = '';
+      if (fallbackCanvas) {
+        try { fallbackCanvas.remove(); } catch (_err) {}
+        fallbackCanvas.width = 0;
+        fallbackCanvas.height = 0;
+        fallbackCanvas = null;
+      }
+      ctx2d = null;
       if (gl) {
-        if (atlasTex) gl.deleteTexture(atlasTex);
-        if (deskTableTex) gl.deleteTexture(deskTableTex);
-        if (kbOverlayTex) gl.deleteTexture(kbOverlayTex);
-        if (kbOverlayPosBuf) gl.deleteBuffer(kbOverlayPosBuf);
-        if (deskPosBuf) gl.deleteBuffer(deskPosBuf);
-        if (deskUvBuf) gl.deleteBuffer(deskUvBuf);
-        if (deskIdxBuf) gl.deleteBuffer(deskIdxBuf);
-        if (maskBuf) gl.deleteBuffer(maskBuf);
-        if (fxBuf) gl.deleteBuffer(fxBuf);
-        if (texProg) gl.deleteProgram(texProg);
-        if (maskProg) gl.deleteProgram(maskProg);
-        if (fxProg) gl.deleteProgram(fxProg);
-        for (const m of Object.values(meshes)) {
-          if (m.glPosBuf) gl.deleteBuffer(m.glPosBuf);
-          if (m.glUvBuf) gl.deleteBuffer(m.glUvBuf);
-          if (m.glIdxBuf) gl.deleteBuffer(m.glIdxBuf);
+        try {
+          if (atlasTex) gl.deleteTexture(atlasTex);
+          if (deskTableTex) gl.deleteTexture(deskTableTex);
+          if (kbOverlayTex) gl.deleteTexture(kbOverlayTex);
+          if (kbOverlayPosBuf) gl.deleteBuffer(kbOverlayPosBuf);
+          if (deskPosBuf) gl.deleteBuffer(deskPosBuf);
+          if (deskUvBuf) gl.deleteBuffer(deskUvBuf);
+          if (deskIdxBuf) gl.deleteBuffer(deskIdxBuf);
+          if (maskBuf) gl.deleteBuffer(maskBuf);
+          if (fxBuf) gl.deleteBuffer(fxBuf);
+          if (texProg) gl.deleteProgram(texProg);
+          if (maskProg) gl.deleteProgram(maskProg);
+          if (fxProg) gl.deleteProgram(fxProg);
+          for (const m of Object.values(meshes)) {
+            if (m.glPosBuf) gl.deleteBuffer(m.glPosBuf);
+            if (m.glUvBuf) gl.deleteBuffer(m.glUvBuf);
+            if (m.glIdxBuf) gl.deleteBuffer(m.glIdxBuf);
+            m.glPosBuf = null;
+            m.glUvBuf = null;
+            m.glIdxBuf = null;
+            m._lastPos = null;
+          }
+        } catch (err) {
+          warnRig('destroyGl', err);
         }
+        atlasTex = deskTableTex = kbOverlayTex = null;
+        kbOverlayPosBuf = deskPosBuf = deskUvBuf = deskIdxBuf = maskBuf = fxBuf = null;
+        texProg = maskProg = fxProg = null;
+        gl = null;
       }
     }
 
@@ -1000,6 +1257,8 @@
       isHeadRegion,
       isChairRegion,
       getRendererType: () => rendererType,
+      isContextLost: () => contextLost,
+      getFallbackCanvas: () => fallbackCanvas,
       isReady: () => rigState.ready,
       destroy,
     };

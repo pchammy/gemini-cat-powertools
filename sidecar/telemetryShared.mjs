@@ -1,6 +1,118 @@
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export function resolveDefaultBrainDir(customBrainDir) {
+  if (customBrainDir) return resolve(customBrainDir);
+  const appData =
+    process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
+  return join(resolve(appData), 'brain');
+}
+
+export function isPathInsideDir(targetPath, rootDir) {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
+  if (typeof rootDir !== 'string' || !rootDir.trim()) return false;
+  try {
+    const realRoot = realpathSync(resolve(rootDir));
+    const realTarget = realpathSync(resolve(targetPath));
+    const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const rel = relative(norm(realRoot), norm(realTarget));
+    return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
+const __sharedModuleDir = dirname(fileURLToPath(import.meta.url));
+const _mediaJsonCache = new Map();
+
+export function resolveMediaJsonPath(filename) {
+  for (const candidate of [
+    resolve(__sharedModuleDir, '..', 'media', filename),
+    resolve(__sharedModuleDir, '..', '..', 'media', filename),
+  ]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return resolve(__sharedModuleDir, '..', 'media', filename);
+}
+
+export function loadMediaJsonCached(filename, fallback = null) {
+  const filePath = resolveMediaJsonPath(filename);
+  try {
+    if (!existsSync(filePath)) return fallback;
+    const st = statSync(filePath);
+    const sig = `${Math.round(st.mtimeMs)}:${st.size}`;
+    const cached = _mediaJsonCache.get(filePath);
+    if (cached && cached.sig === sig) return cached.data;
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    _mediaJsonCache.set(filePath, { sig, data: parsed });
+    return parsed;
+  } catch {
+    return fallback;
+  }
+}
+
+export function loadSharedRulesJson() {
+  const data = loadMediaJsonCached('sharedRules.json', null);
+  return data && typeof data === 'object' ? data : {};
+}
+
+export function loadPricingTableJson() {
+  const data = loadMediaJsonCached('pricingTable.json', null);
+  return data && typeof data === 'object' ? data : null;
+}
+
+const FALLBACK_REDACTION_PATTERNS = [
+  { id: 'pem_private_key', pattern: '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)', flags: 'gi', mode: 'replace', replacement: '[redacted]' },
+  { id: 'bearer_token', pattern: '\\bBearer\\s+[A-Za-z0-9._~+/=-]{12,}', flags: 'gi', mode: 'replace', replacement: '[redacted]' },
+  { id: 'basic_auth', pattern: '\\bBasic\\s+[A-Za-z0-9+/=]{8,}', flags: 'gi', mode: 'replace', replacement: '[redacted]' },
+  { id: 'cookie_header', pattern: '(\\b(?:Set-)?Cookie\\s*:\\s*)[^\\r\\n]+', flags: 'gi', mode: 'preserve_group1', replacement: '$1[redacted]' },
+  { id: 'kv_secret', pattern: '(\\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|secret|password|passwd|pwd|token)\\s*[:=]\\s*["\']?)[^\\s"\'&,;}{)]{4,}', flags: 'gi', mode: 'preserve_group1', replacement: '$1[redacted]' },
+];
+
+const _compiledRedactionCache = new WeakMap();
+
+function getCompiledRedactionEntries() {
+  const rules = loadSharedRulesJson();
+  const cached = _compiledRedactionCache.get(rules);
+  if (cached) return cached;
+  const rawList = Array.isArray(rules?.redactionPatterns) && rules.redactionPatterns.length > 0
+    ? rules.redactionPatterns
+    : FALLBACK_REDACTION_PATTERNS;
+  const compiled = [];
+  for (const item of rawList) {
+    if (!item || typeof item.pattern !== 'string' || !item.pattern) continue;
+    try {
+      const flags = typeof item.flags === 'string' && item.flags ? item.flags : 'g';
+      const normalizedFlags = flags.includes('g') ? flags : `${flags}g`;
+      compiled.push({
+        id: String(item.id || ''),
+        re: new RegExp(item.pattern, normalizedFlags),
+        mode: String(item.mode || 'replace'),
+      });
+    } catch {}
+  }
+  _compiledRedactionCache.set(rules, compiled);
+  return compiled;
+}
+
+export function redactTextWithSharedRules(text, { token = '[redacted]', skipIds = [] } = {}) {
+  let out = String(text || '');
+  const skip = skipIds.length > 0 ? new Set(skipIds) : null;
+  for (const entry of getCompiledRedactionEntries()) {
+    if (skip && skip.has(entry.id)) continue;
+    entry.re.lastIndex = 0;
+    if (entry.mode === 'preserve_group1_suffix') {
+      out = out.replace(entry.re, `$1${token}@`);
+    } else if (entry.mode === 'preserve_group1') {
+      out = out.replace(entry.re, `$1${token}`);
+    } else {
+      out = out.replace(entry.re, token);
+    }
+  }
+  return out;
+}
 
 export function resolvePluginDataDir(customDir) {
   if (customDir) return customDir;
@@ -21,9 +133,16 @@ export function readJsonSafe(filePath, fallback) {
   }
 }
 
+export const MAX_TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
+
 export function readTranscriptHeadAndTailSteps(
   transcriptPath,
-  { headBytes = 65536, maxHeadBytes = 262144, initialTailBytes = 262144 } = {},
+  {
+    headBytes = 65536,
+    maxHeadBytes = 262144,
+    initialTailBytes = 262144,
+    maxTailBytes = MAX_TRANSCRIPT_TAIL_BYTES,
+  } = {},
 ) {
   const st = statSync(transcriptPath);
   const size = st.size;
@@ -31,6 +150,7 @@ export function readTranscriptHeadAndTailSteps(
     return parseJsonLines(readFileSync(transcriptPath, 'utf8'));
   }
 
+  const effectiveMaxTail = Math.max(initialTailBytes, Math.min(size, maxTailBytes));
   const fd = openSync(transcriptPath, 'r');
   try {
     let curHeadBytes = Math.min(headBytes, size);
@@ -46,7 +166,7 @@ export function readTranscriptHeadAndTailSteps(
     }
 
     let tailSteps = [];
-    let tailWindow = Math.min(initialTailBytes, size);
+    let tailWindow = Math.min(initialTailBytes, effectiveMaxTail);
     while (true) {
       const offset = Math.max(0, size - tailWindow);
       const len = size - offset;
@@ -59,10 +179,10 @@ export function readTranscriptHeadAndTailSteps(
       }
       tailSteps = parseJsonLines(rawTail);
       const hasUserInTail = tailSteps.some(isRealUserInputStep);
-      if (hasUserInTail || offset === 0 || tailWindow >= size) {
+      if (hasUserInTail || offset === 0 || tailWindow >= effectiveMaxTail) {
         break;
       }
-      tailWindow = Math.min(size, tailWindow * 2);
+      tailWindow = Math.min(effectiveMaxTail, tailWindow * 2);
     }
 
     if (tailWindow >= size) {

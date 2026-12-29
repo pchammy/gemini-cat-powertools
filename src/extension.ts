@@ -7,11 +7,22 @@ interface WebviewMessage {
   type: string;
 }
 
-class GeminiCatWebviewBridge implements vscode.WebviewViewProvider {
+class GeminiCatWebviewBridge implements vscode.WebviewViewProvider, vscode.Disposable {
   private sidebarView?: vscode.WebviewView;
   private floatingPanel?: vscode.WebviewPanel;
+  private readonly disposables: vscode.Disposable[] = [];
 
   constructor(private readonly extensionUri: vscode.Uri) {}
+
+  public dispose(): void {
+    const panel = this.floatingPanel;
+    this.floatingPanel = undefined;
+    panel?.dispose();
+    this.sidebarView = undefined;
+    while (this.disposables.length > 0) {
+      this.disposables.pop()?.dispose();
+    }
+  }
 
   public resolveWebviewView(webviewView: vscode.WebviewView): void {
     this.sidebarView = webviewView;
@@ -29,7 +40,7 @@ class GeminiCatWebviewBridge implements vscode.WebviewViewProvider {
       if (this.sidebarView === webviewView) {
         this.sidebarView = undefined;
       }
-    });
+    }, null, this.disposables);
   }
 
   public openDashboardPanel(): void {
@@ -60,7 +71,7 @@ class GeminiCatWebviewBridge implements vscode.WebviewViewProvider {
       if (this.floatingPanel === panel) {
         this.floatingPanel = undefined;
       }
-    });
+    }, null, this.disposables);
   }
 
   public broadcast(payload: unknown): void {
@@ -71,9 +82,9 @@ class GeminiCatWebviewBridge implements vscode.WebviewViewProvider {
   private wireWebview(webview: vscode.Webview): void {
     webview.onDidReceiveMessage((msg: WebviewMessage) => {
       if (msg.type === 'ready') {
-        webview.postMessage({ type: 'init' });
+        webview.postMessage({ type: 'init', version: 1 });
       }
-    });
+    }, null, this.disposables);
   }
 
   private buildHtml(webview: vscode.Webview): string {
@@ -90,13 +101,10 @@ class GeminiCatWebviewBridge implements vscode.WebviewViewProvider {
 
     const mediaUri = (fileName: string) =>
       webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'media', fileName)).toString();
-    const assetUri = (fileName: string) =>
-      webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'assets', fileName)).toString();
 
     return rawHtml
       .replace('<!-- CSP_META -->', `<meta http-equiv="Content-Security-Policy" content="${csp}">`)
       .replace('<!-- SIDECAR_BOOT -->', '')
-      .replace('./logo.svg', assetUri('logo.svg'))
       .replace('./gemini-cat-avatar.png', mediaUri('gemini-cat-avatar.png'))
       .replace(/<script\s+/g, `<script nonce="${nonce}" `);
   }
@@ -105,7 +113,87 @@ class GeminiCatWebviewBridge implements vscode.WebviewViewProvider {
 export function activate(context: vscode.ExtensionContext): void {
   const bridge = new GeminiCatWebviewBridge(context.extensionUri);
 
+  let prevErrorCount = 0;
+  let diagTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastDiagEmitMs = 0;
+  const countWorkspaceErrors = (): number => {
+    let total = 0;
+    for (const [, diags] of vscode.languages.getDiagnostics()) {
+      for (const d of diags) {
+        if (d.severity === vscode.DiagnosticSeverity.Error) total += 1;
+      }
+    }
+    return total;
+  };
+  prevErrorCount = countWorkspaceErrors();
+
+  const diagDisp = vscode.languages.onDidChangeDiagnostics(() => {
+    if (diagTimer) clearTimeout(diagTimer);
+    diagTimer = setTimeout(() => {
+      diagTimer = undefined;
+      const nowMs = Date.now();
+      const nextCount = countWorkspaceErrors();
+      const delta = nextCount - prevErrorCount;
+      const hadErrors = prevErrorCount > 0;
+      prevErrorCount = nextCount;
+      if (hadErrors && nextCount === 0) {
+        lastDiagEmitMs = nowMs;
+        bridge.broadcast({ type: 'ide-event', kind: 'error_cleared', errorCount: 0, delta });
+      } else if (delta >= 3 && nowMs - lastDiagEmitMs >= 5000) {
+        lastDiagEmitMs = nowMs;
+        bridge.broadcast({ type: 'ide-event', kind: 'error_surge', errorCount: nextCount, delta });
+      }
+    }, 600);
+  });
+
+  const extraDisposables: vscode.Disposable[] = [
+    diagDisp,
+    {
+      dispose: () => {
+        if (diagTimer) {
+          clearTimeout(diagTimer);
+          diagTimer = undefined;
+        }
+      },
+    },
+  ];
+
+  // Optional terminal shell-execution exit hook (guarded for VS Code API >= 1.93 compatibility).
+  const winAny = vscode.window as unknown as {
+    onDidEndTerminalShellExecution?: (
+      listener: (e: { exitCode?: number; execution?: { commandLine?: { value?: string } } }) => void,
+    ) => vscode.Disposable;
+  };
+  if (typeof winAny.onDidEndTerminalShellExecution === 'function') {
+    extraDisposables.push(
+      winAny.onDidEndTerminalShellExecution((e) => {
+        if (typeof e?.exitCode === 'number') {
+          bridge.broadcast({
+            type: 'ide-event',
+            kind: 'terminal_exit',
+            exitCode: e.exitCode,
+          });
+        }
+      }),
+    );
+  }
+
+  // Optional git commit watcher (zero extra deps; fires when COMMIT_EDITMSG updates).
+  const gitWatcher = vscode.workspace.createFileSystemWatcher('**/.git/COMMIT_EDITMSG');
+  let lastCommitEmitMs = 0;
+  const emitGitCommit = () => {
+    const nowMs = Date.now();
+    if (nowMs - lastCommitEmitMs < 3000) return;
+    lastCommitEmitMs = nowMs;
+    bridge.broadcast({ type: 'ide-event', kind: 'git_commit', ts: nowMs });
+  };
+  gitWatcher.onDidChange(emitGitCommit, null, extraDisposables);
+  gitWatcher.onDidCreate(emitGitCommit, null, extraDisposables);
+  extraDisposables.push(gitWatcher);
+
   context.subscriptions.push(
+    bridge,
+    ...extraDisposables,
     vscode.window.registerWebviewViewProvider('geminiCat.panelView', bridge, {
       webviewOptions: { retainContextWhenHidden: true },
     }),

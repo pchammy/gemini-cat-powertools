@@ -30,18 +30,18 @@ python -m unittest tests.desktop_pet_test
 python -m py_compile desktop/*.py
 ```
 
-On Windows PowerShell 5.1, use `npm.cmd` instead of `npm` if script execution policy blocks `npm.ps1`, and list Python files explicitly when running `py_compile`:
+On Windows PowerShell 5.1, use `npm.cmd` instead of `npm` if script execution policy blocks `npm.ps1`, and enumerate all `desktop/*.py` files dynamically when running `py_compile`:
 
 ```powershell
-python -m py_compile desktop/gemini_cat_pet.py desktop/pet_core.py desktop/pet_menu.py desktop/pet_mesh_renderer.py desktop/pet_moc3_adapter.py desktop/pet_overlays.py desktop/qa_capture_pet.py desktop/quota_bubble_popup.py
+Get-ChildItem desktop/*.py | Sort-Object Name | ForEach-Object { python -m py_compile $_.FullName }
 ```
 
 ## Project Conventions
 
 - **Keep changes minimal and focused**: avoid unrelated refactors or unused dependencies.
-- **Single source of truth**: keep shared constants in `media/sharedRules.json`, menu entries in `media/menuSpec.json`, and bilingual copy in `media/i18n.json`.
+- **Single source of truth**: keep shared constants (including `atlasExpectedSizesByOutfit`) in `media/sharedRules.json`, menu entries in `media/menuSpec.json`, outfit metadata in `media/outfitManifest.json`, and bilingual copy in `media/i18n.json`.
 - **Privacy & security**: never commit personal paths, API keys, transcripts, or local `plugin_data/` files. All secret redaction rules must remain covered by tests.
-- **Art assets**: only the active `grown-adult` form (`assets/rig-sources/v6-adult/`) is tracked. Do not re-introduce retired `chibi` or `v4` academy assets or unverified `<svg>` illustrations.
+- **Art assets**: only active `grown-adult` sources (`assets/rig-sources/v6-adult/` and `assets/rig-sources/v6-adult-jk/`) are tracked. Retired `v4` / `v6-chibi` references are archived locally in gitignored `_archive_refs/`; do not re-introduce them or unverified `<svg>` illustrations.
 - **Plugin deployment**: `scripts/deploy-antigravity-plugin.mjs` must exclude `agents/`, `rig-sources/`, and `exports/` to keep the deployed Antigravity bundle lean.
 
 ## Submitting a Pull Request

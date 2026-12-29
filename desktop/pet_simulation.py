@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime
 import json
 import locale
@@ -20,48 +21,59 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pet_core import (BELLY_PET_QUOTES, BELLY_PET_QUOTES_EN, CENTER_HIGHLIGHT_CODES, DESK_KEY_BY_CODE, EXTENDED_KEYS, HEADPAT_QUOTES, HEADPAT_QUOTES_EN, HOME_FINGER_KEYS, IDLE_MICRO_ACTIONS, IDLE_MICRO_ACTION_BY_ID, KEY_BY_CODE, KEY_FINGER_MAP, PART_HIT_QUOTES_EN, PART_HIT_QUOTES_ZH, PART_HIT_ZONES, PART_TO_LEGACY_REGION, SQUEEZE_QUOTES, TAIL_PET_QUOTES, TAIL_PET_QUOTES_EN, VALID_EXPRESSIONS, VALID_LANGUAGES, VALID_SCENES, _SPEECH_PAUSE_CHARS, _char_to_viseme, _clamp, _exp_blend, _get_idle_gesture_arm_mask, _solve_arm_ik_joints, compute_mouse_arm_transform, fbm_noise, get_keycap_stage_pos, is_hybrid_v6_manifest, resolve_language)
+from pet_core import (ACTION_FRAME_FOR_EVENT, ACTION_FRAME_FOR_IDLE_ACTION, ACTION_TRANSITIONS, BELLY_PET_QUOTES, BELLY_PET_QUOTES_EN, CENTER_HIGHLIGHT_CODES, DESK_KEY_BY_CODE, DESK_KEY_BY_CODE_104, DESK_KEYS_104, EXTENDED_KEYS, HEADPAT_QUOTES, HEADPAT_QUOTES_EN, HOME_FINGER_KEYS, IDLE_MICRO_ACTIONS, IDLE_MICRO_ACTION_BY_ID, KEY_BY_CODE, KEY_FINGER_MAP, PART_HIT_QUOTES_EN, PART_HIT_QUOTES_ZH, PART_HIT_ZONES, PART_TO_LEGACY_REGION, SHARED_RULES, SQUEEZE_QUOTES, TAIL_PET_QUOTES, TAIL_PET_QUOTES_EN, VALID_EXPRESSIONS, VALID_LANGUAGES, VALID_SCENES, _SPEECH_PAUSE_CHARS, _char_to_viseme, _clamp, _exp_blend, _get_idle_gesture_arm_mask, _solve_arm_ik_joints, compute_mouse_arm_transform, fbm_noise, get_keycap_stage_pos, is_hybrid_v6_manifest, pick_squeeze_quote, resolve_desk_keys, resolve_language)
 from pet_platform import (resolve_milestone_stage)
 
+_CPM_CFG = SHARED_RULES.get("cpm") or {}
+_CPM_KEY_RE = re.compile(str(_CPM_CFG.get("keyCodePattern") or r"^(?:Key[A-Z]|Digit[0-9]|Space)$"))
+_CPM_WINDOW_SEC = float(_CPM_CFG.get("windowSec") or 10.0)
+_CPM_MIN_SPAN_SEC = float(_CPM_CFG.get("minSpanSec") or 2.0)
+_CPM_DECAY_START_SEC = float(_CPM_CFG.get("decayStartSec") or 3.0)
+_CPM_DECAY_DUR_SEC = float(_CPM_CFG.get("decayDurSec") or 3.5)
 
-@dataclass
-class SpringValue:
-    pos: float = 0.0
-    vel: float = 0.0
+_SLOUCH_CFG = SHARED_RULES.get("slouch") or {}
+_SLOUCH_START_SEC = float(_SLOUCH_CFG.get("startSec") or 25.0)
+_SLOUCH_FULL_SEC = float(_SLOUCH_CFG.get("fullSec") or 55.0)
+_SLOUCH_POSE_THRESH = float(_SLOUCH_CFG.get("poseBlendThreshold") or 0.55)
 
-    def step(self, target: float, stiffness: float, damping: float, dt: float) -> float:
-        acc = (target - self.pos) * stiffness - self.vel * damping
-        self.vel += acc * dt
-        self.pos += self.vel * dt
-        return self.pos
+_BEATS_CFG = SHARED_RULES.get("multiPhaseBeats") or {}
+_PT_RELEASE_P = float((_BEATS_CFG.get("play_tail") or {}).get("releaseP") or 0.48)
+_PM_WINK_START_P = float((_BEATS_CFG.get("peek_master") or {}).get("winkStartP") or 0.45)
+_PM_WINK_END_P = float((_BEATS_CFG.get("peek_master") or {}).get("winkEndP") or 0.85)
+_PM_WINK_DUR_SEC = float((_BEATS_CFG.get("peek_master") or {}).get("winkParticleDurSec") or 1.85)
+_LA_LEFT_END_P = float((_BEATS_CFG.get("look_around") or {}).get("leftEndP") or 0.40)
+_LA_SWAP_P = float((_BEATS_CFG.get("look_around") or {}).get("swapP") or 0.50)
+_LA_RIGHT_START_P = float((_BEATS_CFG.get("look_around") or {}).get("rightStartP") or 0.60)
+_LA_RETURN_START_P = float((_BEATS_CFG.get("look_around") or {}).get("returnStartP") or 0.82)
+_CS_CATCH_P = float((_BEATS_CFG.get("catch_star") or {}).get("catchP") or 0.54)
+_SP_WIGGLE_START_P = float((_BEATS_CFG.get("shift_posture") or {}).get("wiggleStartP") or 0.22)
+_SP_WIGGLE_END_P = float((_BEATS_CFG.get("shift_posture") or {}).get("wiggleEndP") or 0.72)
 
-@dataclass
-class SparkleParticle:
-    x: float
-    y: float
-    vx: float
-    vy: float
-    size: float
-    rot: float
-    palette: int
-    dur: float
-    age: float = 0.0
+_ACTIONS_DIR = Path(__file__).resolve().parent.parent / "media" / "actions"
 
-@dataclass
-class KeyTrailItem:
-    code: str
-    side: str
-    start_t: float
-    end_t: float | None = None
 
-@dataclass
-class KeyBubblePop:
-    label: str
-    side: str
-    start_t: float
-    x_norm: float
-    y_norm: float
-    dur: float = 1.4
+def _catch_star_pos_sim(ia_p: float) -> tuple[float, float]:
+    """Matches pet_overlays_stage._catch_star_stage_pos -> pose_catch_star.webp palm midpoint (502.5, 163.2)."""
+    p = max(0.0, min(1.0, float(ia_p)))
+    if p <= 0.56:
+        u = p / 0.56
+        ease = 1.0 - (1.0 - u) * (1.0 - u)
+        return (
+            728.0 + (502.5 - 728.0) * ease - math.sin(u * math.pi) * 44.0,
+            28.0 + (163.2 - 28.0) * (u * u * 0.72 + u * 0.28) - math.sin(u * math.pi) * 18.0,
+        )
+    u = (p - 0.56) / 0.44
+    return (502.5 + math.sin(u * math.pi * 2.0) * 6.0, 163.2 - math.sin(u * math.pi) * 16.0)
+
+
+from pet_types import (
+    POSE_LAYER_ALIASES,
+    KeyBubblePop,
+    KeyTrailItem,
+    SparkleParticle,
+    SpringValue,
+    resolve_pose_layer_alias,
+)
 
 class RigSimulation:
     """60fps animation, gaze, key-tap, camera framing & particle state matching live2dRig.js."""
@@ -160,6 +172,7 @@ class RigSimulation:
         self.ear_blush_until = -10.0
         self.language = "auto"
         self.mouse_tracking = True
+        self.reduced_motion = False
         self._last_head_tx = 0.0
         self._last_head_ty = 0.0
         self.cute_fists_until = -10.0
@@ -169,7 +182,26 @@ class RigSimulation:
         self.fish_progress = 0.0
         self.fish_bites = 0
         self.fish_crumbs: list[dict[str, Any]] = []
+        self._last_fish_bite = 0
         self._fish_bloom_triggered = False
+        self._pending_sfx: list[str] = []
+        # Companion care & scrub-petting state
+        self.affection_xp = 0
+        self.feeds_today = 0
+        self.pet_count_today = 0
+        self.last_care_date = datetime.now().strftime("%Y-%m-%d")
+        self._stroke_energy = 0.0
+        self._overrub_sec = 0.0
+        self._last_overrub_whisper_t = -30.0
+        self._last_purr_sfx_t = -10.0
+        self.purr_level = 0.0
+        self.break_reminder_interval_sec = 3000.0
+        self._last_break_reminder_sec = 0.0
+        self._last_head_rot_deg = 0.0
+        self._last_body_tx = 0.0
+        self._last_body_ty = 0.0
+        self._last_squash_x = 1.0
+        self._last_squash_y = 1.0
         self._tail_angle_springs = [SpringValue() for _ in range(5)]
         self._tail_x_springs = [SpringValue() for _ in range(5)]
         self._tail_y_springs = [SpringValue() for _ in range(5)]
@@ -275,7 +307,28 @@ class RigSimulation:
             },
         }
 
-        # 16 idle micro-actions scheduler
+        # 16 idle micro-actions scheduler with sharedRules LRU window, per-action cooldown, and mood coupling
+        idle_cfg = SHARED_RULES.get("idleCooldowns") or {}
+        lru_n = max(3, min(5, int(idle_cfg.get("lruWindowSize") or 4)))
+        self._idle_lru_size = lru_n
+        self._idle_min_gap_sec = float(idle_cfg.get("minGapSec") or 12.0)
+        self._idle_max_gap_sec = max(self._idle_min_gap_sec + 1.0, float(idle_cfg.get("maxGapSec") or 21.0))
+        self._idle_default_cooldown_sec = float(idle_cfg.get("defaultCooldownSec") or 35.0)
+        self._idle_per_action_cooldown: dict[str, float] = {
+            str(k): float(v) for k, v in (idle_cfg.get("perActionCooldownSec") or {}).items()
+        }
+        self._idle_mood_weights: dict[str, dict[str, float]] = {
+            str(m): {str(ak): float(av) for ak, av in (mv or {}).items()}
+            for m, mv in (idle_cfg.get("moodWeights") or {}).items()
+            if isinstance(mv, dict)
+        }
+        self._idle_history: deque[str] = deque(maxlen=lru_n)
+        self._idle_action_last_played: dict[str, float] = {}
+        self.peak_cpm = 0
+        self.speed_unit = "wpm"
+        self.longest_focus_sec = 0.0
+        self.errors_fixed = 0
+        self._current_focus_streak_sec = 0.0
         self.focus_mode = False
         self.idle_action = "none"
         self._idle_action_start = -10.0
@@ -284,6 +337,72 @@ class RigSimulation:
         self._next_idle_action_at = 9.0
         self._last_idle_action_id = ""
         self._idle_double_blink_done = False
+        self._peek_wink_spawned = False
+        self._play_tail_freed = False
+        self._catch_star_caught = False
+        self.slouch_factor = 0.0
+        self._slouch_rise_start_val = 0.0
+        self._slouch_reset_at = 0.0
+        self._action_sprite_cache: dict[str, tuple[bool, float]] = {}
+        self.event_pose_key: str | None = None
+        self.event_pose_until = -10.0
+        self.action_pose_mix = 0.0
+        self._active_action_pose_key: str | None = None
+        # 4-beat articulated transition state machine (anticipation -> binary peak_swap -> overshoot -> settle)
+        self._pose_tr_phase = "idle"
+        self._pose_tr_class = "desk_to_pose"
+        self._pose_tr_from: str | None = None
+        self._pose_tr_to: str | None = None
+        self._pose_tr_elapsed = 0.0
+        self._pose_tr_ant_dur = 0.11
+        self._pose_tr_ovr_dur = 0.195
+        self._pose_tr_settle_dur = 0.06
+        self._pose_tr_swapped = False
+        self._pose_tr_squash_in = (1.05, 0.93)
+        self._pose_tr_squash_peak = (0.96, 1.05)
+        self._pose_tr_offset_in = (0.0, 6.0)
+        self._pose_tr_rot_in = 0.0
+        self._pose_tr_blink_mask = False
+        self._pose_tr_vfx = "sparkle"
+        self._pose_tr_spring_imp: dict[str, float] = {}
+        self._pose_tr_squash_x = 1.0
+        self._pose_tr_squash_y = 1.0
+        self._pose_tr_dx = 0.0
+        self._pose_tr_dy = 0.0
+        self._pose_tr_rot_deg = 0.0
+        self._pose_tr_blink_val = 0.0
+        # rig_to_rig cute_fists 4-beat transition state
+        self._cf_tr_active = False
+        self._cf_tr_target = False
+        self._cf_tr_elapsed = 0.0
+        self._cf_tr_swapped = False
+        self._cf_squash_x = 1.0
+        self._cf_squash_y = 1.0
+        # Mouse grab midpoint ramp (binary handoff at 0.5)
+        self._mouse_grab_prog = 0.0
+        # Blink-masked single-winner expression transition state
+        self._committed_base_expr = ""
+        self._expr_blink_active = False
+        self._expr_blink_target = ""
+        self._expr_blink_elapsed = 0.0
+        self._expr_blink_swapped = False
+        # Outfit switch 200ms subtle squat + blink quick-swap (zero flash curtain)
+        self._outfit_tr_active = False
+        self._outfit_tr_elapsed = 0.0
+        self._outfit_tr_swapped = False
+        self._outfit_tr_callback: Any = None
+        self._outfit_squash_x = 1.0
+        self._outfit_squash_y = 1.0
+        self._outfit_blink_val = 0.0
+        self._clicked_key_until: dict[str, float] = {}
+        # Lightweight transition particle buffer (sparkle/dust/steam/zzz/heart/paw)
+        self.transition_particles: list[dict[str, Any]] = []
+        # Owner debug inspector in-memory state (never persisted to pet-config.json)
+        self.debug_time_scale = 1.0
+        self.debug_preview_active = False
+        self._debug_forced_action: str | None = None
+        self._debug_seq: dict[str, Any] | None = None
+        self.roaming_away = False
         self._quote_bags: dict[str, list[str]] = {}
         self._last_picked_quote: dict[str, str] = {}
 
@@ -299,6 +418,7 @@ class RigSimulation:
         self._last_key_down_t = -10.0
         self._last_streak_whisper_t = -20.0
         self._key_press_timestamps: list[float] = []
+        self._cpm_timestamps: list[float] = []
         self._was_cozy_idle = False
 
         # v3 Entrance choreography (steady 'live' by default for backward compatibility)
@@ -311,6 +431,7 @@ class RigSimulation:
         self._entrance_triggered_walk = True
         self._entrance_triggered_sit = True
         self._entrance_triggered_zoom = True
+        self._entrance_end_preset = "full"
 
         # v3 Wholesome milestones, scene persona & squeezed edge state
         self.milestone: dict[str, Any] = resolve_milestone_stage(0)
@@ -412,8 +533,12 @@ class RigSimulation:
         )
         self.desk_kb_quad = tuple(
             tuple(float(v) for v in pt)
-            for pt in (geom.get("deskKbQuad") or [[292.0, 796.0], [732.0, 796.0], [758.0, 894.0], [266.0, 894.0]])
+            for pt in (geom.get("deskKbQuad") or [[198.0, 780.0], [698.0, 780.0], [718.0, 864.0], [178.0, 864.0]])
         )
+        self.desk_keys = resolve_desk_keys(self.manifest)
+        self._desk_key_by_code: dict[str, dict[str, Any]] = {str(k["code"]): k for k in self.desk_keys if k.get("code")}
+        if hasattr(self, "_action_sprite_cache"):
+            self._action_sprite_cache.clear()
         raw_arms = self.manifest.get("armKinematics") or {}
         self.arm_kinematics: dict[str, dict[str, Any]] = {
             "L": raw_arms.get("L")
@@ -509,14 +634,438 @@ class RigSimulation:
         self.chair_bounce_spring.vel -= 75.0 * bounce
         self.ahoge_spring.vel -= 95.0 * bounce
 
+    def _is_kb_flipped(self) -> bool:
+        k_a = self._desk_key_by_code.get("KeyA")
+        if k_a is not None:
+            return str(k_a.get("side") or "") == "right"
+        k_esc = self._desk_key_by_code.get("Escape")
+        k_sp = self._desk_key_by_code.get("Space")
+        if k_esc is not None and k_sp is not None:
+            return float(k_esc["v"]) > float(k_sp["v"])
+        return False
+
+    def set_outfit_id(self, outfit: str | None) -> None:
+        val = str(outfit or "").strip().lower()
+        self.outfit_id = val if val in ("starry-dress", "starry-jk") else None
+        if hasattr(self, "_action_sprite_cache"):
+            self._action_sprite_cache.clear()
+
+    def _has_action_sprite(self, pose_key: str | None) -> bool:
+        if not pose_key:
+            return False
+        raw_oid = getattr(self, "outfit_id", None) or self.manifest.get("outfit") or "starry-dress"
+        outfit = str(raw_oid).strip().lower()
+        if outfit not in ("starry-dress", "starry-jk"):
+            outfit = "starry-dress"
+        cache_id = f"{outfit}:{pose_key}"
+        now_m = time.monotonic()
+        cached = self._action_sprite_cache.get(cache_id)
+        if cached is not None:
+            exists, checked_at = cached
+            if exists or (now_m - checked_at) < 2.0:
+                return exists
+        p = _ACTIONS_DIR / outfit / f"{pose_key}.webp"
+        exists = p.exists() and p.stat().st_size > 128
+        self._action_sprite_cache[cache_id] = (exists, now_m)
+        return exists
+
+    def _resolve_idle_action_pose_key(self) -> str | None:
+        ia = self.idle_action
+        p = self.idle_action_progress
+        phases = (ACTION_TRANSITIONS.get("actionFramePhases") or {}).get(ia)
+        if isinstance(phases, list) and phases:
+            for ph in phases:
+                if not isinstance(ph, dict):
+                    continue
+                if float(ph.get("fromP", 0.0)) <= p <= float(ph.get("toP", 1.0)) + 1e-6:
+                    want = ph.get("pose")
+                    if not want:
+                        return None
+                    return str(want) if self._has_action_sprite(str(want)) else None
+        want = ACTION_FRAME_FOR_IDLE_ACTION.get(ia)
+        if not want:
+            return None
+        if self._has_action_sprite(want):
+            return want
+        # Multi-phase actions fall back to live rig (so tilt->wink / left->right / catch_star / slouch always animate!)
+        if ia in ("look_around", "peek_master", "catch_star", "shift_posture"):
+            return None
+        fb_map = {
+            "pose_ear_radar": "pose_chin_rest",
+            "pose_count_stars": "pose_chin_rest",
+            "pose_double_blink": "pose_groom_paw",
+            "pose_slouch": None,
+        }
+        fb = fb_map.get(want, want)
+        return fb if (fb and self._has_action_sprite(fb)) else None
+
     def _cancel_idle_action(self) -> None:
         self.idle_action = "none"
         self._idle_action_start = -10.0
         self._idle_action_dur = 0.0
         self.idle_action_progress = 0.0
         self._idle_double_blink_done = False
+        self._peek_wink_spawned = False
+        self._play_tail_freed = False
+        self._catch_star_caught = False
+
+    def _spawn_transition_vfx(self, kind: str, *, dir_x: float = 0.0) -> None:
+        vfx = str(kind or "sparkle").strip().lower()
+        palette = {
+            "sparkle": (196, 181, 253),
+            "dust": (226, 232, 240),
+            "steam": (241, 245, 249),
+            "zzz": (165, 180, 252),
+            "heart": (244, 114, 182),
+            "paw": (249, 168, 212),
+        }.get(vfx, (196, 181, 253))
+        if vfx == "dust":
+            base_x, base_y, count = 512.0, 868.0, 7
+        elif vfx in ("steam", "zzz"):
+            base_x = 560.0 if vfx == "zzz" else 490.0
+            base_y = 260.0 if vfx == "zzz" else 560.0
+            count = 4
+        elif vfx == "heart":
+            # Spawn hearts in upper peripheral sky flanking her ears (never over her face)
+            base_x, base_y, count = 512.0, 165.0, 5
+        else:
+            base_x, base_y, count = 512.0, 195.0, 6
+        for i in range(count):
+            ang = (i / max(1, count)) * math.pi * 2.0 + random.uniform(-0.3, 0.3)
+            spd = random.uniform(22.0, 56.0) if vfx != "dust" else random.uniform(18.0, 48.0)
+            vx = math.cos(ang) * spd + dir_x * 26.0
+            vy = (-abs(math.sin(ang)) * spd - 20.0) if vfx in ("steam", "zzz", "heart") else math.sin(ang) * spd * 0.7 - 12.0
+            if vfx == "dust":
+                vx = (-1.0 if i % 2 == 0 else 1.0) * random.uniform(26.0, 68.0) + dir_x * 20.0
+                vy = random.uniform(-34.0, -8.0)
+            px_spawn = base_x + random.uniform(-24.0, 24.0)
+            if vfx in ("heart", "sparkle"):
+                side_s = -1.0 if (i % 2 == 0) else 1.0
+                px_spawn = base_x + side_s * random.uniform(155.0, 215.0)
+                vx = side_s * random.uniform(10.0, 28.0)
+                vy = -random.uniform(22.0, 46.0)
+            self.transition_particles.append({
+                "kind": vfx,
+                "x": px_spawn,
+                "y": base_y + random.uniform(-20.0, 20.0),
+                "vx": vx,
+                "vy": vy,
+                "size": random.uniform(6.0, 13.0) if vfx != "zzz" else random.uniform(10.0, 14.0),
+                "rot": random.uniform(0.0, math.pi),
+                "dur": random.uniform(0.32, 0.62) if vfx != "zzz" else 0.78,
+                "age": 0.0,
+                "rgb": palette,
+            })
+        if len(self.transition_particles) > 36:
+            self.transition_particles = self.transition_particles[-36:]
+
+    def _apply_spring_impulse(self, imp: dict[str, Any] | None) -> None:
+        if not isinstance(imp, dict):
+            return
+        ah = float(imp.get("ahoge") or 0.0)
+        hr = float(imp.get("hair") or 0.0)
+        tl = float(imp.get("tail") or 0.0)
+        sb = float(imp.get("sitBounce") or 0.0)
+        er = float(imp.get("ear") or 0.0)
+        self.ahoge_spring.vel += ah * 85.0
+        self.hair_back_spring.vel += hr * 42.0
+        self.hair_back_y_spring.vel -= abs(hr) * 28.0
+        self.lock_l_spring.vel += hr * 32.0
+        self.lock_r_spring.vel -= hr * 32.0
+        self.chair_bounce_spring.vel -= sb * 72.0
+        self.ear_l_spring.vel -= er * 68.0
+        self.ear_r_spring.vel += er * 68.0
+        for idx, sp_x in enumerate(self._tail_x_springs):
+            sp_x.vel += tl * (16.0 + idx * 9.0)
+
+    def _start_pose_transition(self, target_pose: str | None) -> None:
+        cur = self._active_action_pose_key
+        t_classes = ACTION_TRANSITIONS.get("transitionClasses") or {}
+        profiles = ACTION_TRANSITIONS.get("poseProfiles") or {}
+        if cur is None and target_pose is not None:
+            prof = profiles.get(target_pose) or {}
+            tcls = t_classes.get("desk_to_pose") or {}
+            self._pose_tr_class = "desk_to_pose"
+            self._pose_tr_ant_dur = max(0.05, float(prof.get("anticipationMs") or tcls.get("anticipationMs") or 110) / 1000.0)
+            self._pose_tr_ovr_dur = max(0.09, float(prof.get("overshootMs") or tcls.get("overshootMs") or 195) / 1000.0)
+            self._pose_tr_settle_dur = 0.06
+            sq_in = prof.get("squashIn") or [1.05, 0.93]
+            sq_pk = prof.get("squashPeak") or [0.96, 1.05]
+            off_in = prof.get("offsetIn") or [0.0, 6.0]
+            self._pose_tr_rot_in = float(prof.get("rotDegIn") or 0.0)
+            self._pose_tr_blink_mask = bool(prof.get("blinkMask", False))
+            self._pose_tr_vfx = str(prof.get("vfx") or tcls.get("vfx") or "sparkle")
+            self._pose_tr_spring_imp = dict(prof.get("springImpulse") or {})
+        elif cur is not None and target_pose is not None:
+            prof_b = profiles.get(target_pose) or {}
+            tcls = t_classes.get("pose_to_pose") or {}
+            self._pose_tr_class = "pose_to_pose"
+            self._pose_tr_ant_dur = max(0.05, float(tcls.get("anticipationMs") or 90) / 1000.0)
+            self._pose_tr_ovr_dur = max(0.09, float(tcls.get("overshootMs") or 160) / 1000.0)
+            self._pose_tr_settle_dur = 0.05
+            sq_in = tcls.get("squashIn") or [1.05, 0.93]
+            sq_pk = tcls.get("squashPeak") or [0.96, 1.04]
+            off_in = prof_b.get("offsetIn") or [0.0, 5.0]
+            self._pose_tr_rot_in = float(prof_b.get("rotDegIn") or 1.4) * 0.75
+            self._pose_tr_blink_mask = bool(prof_b.get("blinkMask", False))
+            self._pose_tr_vfx = str(prof_b.get("vfx") or tcls.get("vfx") or "sparkle")
+            self._pose_tr_spring_imp = dict(prof_b.get("springImpulse") or {"ahoge": 0.4, "hair": 0.35, "tail": 0.4, "sitBounce": 0.45, "ear": 0.35})
+        else:
+            prof_a = profiles.get(cur or "") or {}
+            tcls = t_classes.get("desk_to_pose") or {}
+            self._pose_tr_class = "pose_to_desk"
+            self._pose_tr_ant_dur = max(0.05, float(prof_a.get("exitAnticipationMs") or tcls.get("exitAnticipationMs") or 85) / 1000.0)
+            self._pose_tr_ovr_dur = max(0.09, float(prof_a.get("exitSettleMs") or tcls.get("exitSettleMs") or 165) / 1000.0)
+            self._pose_tr_settle_dur = 0.05
+            sq_in = [1.04, 0.95]
+            sq_pk = [0.98, 1.03]
+            off_in = [0.0, 4.0]
+            self._pose_tr_rot_in = -float(prof_a.get("rotDegIn") or 0.0) * 0.5
+            self._pose_tr_blink_mask = bool(prof_a.get("blinkMask", False))
+            self._pose_tr_vfx = "sparkle"
+            self._pose_tr_spring_imp = {"ahoge": 0.55, "hair": 0.45, "tail": 0.35, "sitBounce": 0.65, "ear": 0.35}
+        self._pose_tr_squash_in = (float(sq_in[0]), float(sq_in[1]))
+        self._pose_tr_squash_peak = (float(sq_pk[0]), float(sq_pk[1]))
+        self._pose_tr_offset_in = (float(off_in[0]), float(off_in[1]))
+        self._pose_tr_from = cur
+        self._pose_tr_to = target_pose
+        self._pose_tr_elapsed = 0.0
+        self._pose_tr_swapped = False
+        self._pose_tr_phase = "anticipation"
+
+    def trigger_outfit_switch_transition(self, swap_callback: Any = None) -> None:
+        """Start 200ms subtle squat + blink quick-swap with zero flash curtain or VFX burst."""
+        self._outfit_tr_active = True
+        self._outfit_tr_elapsed = 0.0
+        self._outfit_tr_swapped = False
+        self._outfit_tr_callback = swap_callback
+
+    def trigger_desk_key_click(self, code: str, *, hold_sec: float = 0.16) -> bool:
+        """Depress a clicked keycap on the 104-key desk keyboard and trigger finger tap reaction."""
+        meta = self._desk_key_by_code.get(code) or DESK_KEY_BY_CODE_104.get(code)
+        if meta is None:
+            return False
+        self.last_activity_at = self.t
+        self._cancel_idle_action()
+        self.hit_counts[code] = int(self.hit_counts.get(code, 0)) + 1
+        self._clicked_key_until[code] = self.t + max(0.08, float(hold_sec))
+        self.key_press_anim[code] = max(float(self.key_press_anim.get(code, 0.0)), 1.0)
+        self._key_press_start[code] = self.t
+        side = str(meta.get("side") or "right")
+        if side == "space":
+            self._space_hand_toggle = not self._space_hand_toggle
+            active_side = "right" if self._space_hand_toggle else "left"
+            self._space_active_side = active_side
+        else:
+            active_side = "right" if side == "right" else "left"
+        key_pt = get_keycap_stage_pos(self.desk_kb_quad, code, active_side, desk_keys=self.desk_keys)
+        if active_side == "right":
+            self._right_key_target = key_pt
+            self._right_tap_code = code
+            self._right_active_key_code = code
+            self._right_tap_start_t = self.t
+            self.right_tap_hold_until = max(self.right_tap_hold_until, self.t + hold_sec)
+            self._right_linger_until = max(self._right_linger_until, self.t + 0.5)
+            self._last_right_typing_at = self.t
+            self.right_tap_pulse = 1.0
+        else:
+            self._left_key_target = key_pt
+            self._left_tap_code = code
+            self._left_active_key_code = code
+            self._left_tap_start_t = self.t
+            self.left_tap_hold_until = max(self.left_tap_hold_until, self.t + hold_sec)
+            self._left_linger_until = max(self._left_linger_until, self.t + 0.5)
+            self.left_tap_pulse = 1.0
+        self.kb_tap_spring.vel += 22.0
+        self._queue_sfx("tick")
+        return True
+
+    def set_debug_time_scale(self, scale: float) -> None:
+        self.debug_time_scale = _clamp(float(scale), 0.1, 2.0)
+
+    def _resolve_debug_id(self, raw_id: str) -> tuple[str, str]:
+        aid = str(raw_id or "idle").strip()
+        if not aid or aid == "idle":
+            return ("rig", "idle")
+        if aid in ("pose_left_tap", "pose_right_tap", "pose_cute_fists"):
+            return ("rig", aid)
+        if aid.startswith("rig:"):
+            return ("rig", aid[4:])
+        if aid.startswith("idle:"):
+            sub = aid[5:]
+            mapped = ACTION_FRAME_FOR_IDLE_ACTION.get(sub)
+            return ("pose", mapped) if mapped else ("idle_micro", sub)
+        if aid.startswith("event:"):
+            sub = aid[6:]
+            mapped = ACTION_FRAME_FOR_EVENT.get(sub)
+            return ("pose", mapped) if mapped else ("rig", "idle")
+        if aid.startswith("expr:"):
+            return ("expr", aid[5:])
+        if aid.startswith("scene:"):
+            return ("scene", aid[6:])
+        if aid.startswith("roam:"):
+            return ("roam", aid[5:])
+        if aid in ACTION_FRAME_FOR_IDLE_ACTION:
+            return ("pose", ACTION_FRAME_FOR_IDLE_ACTION[aid])
+        if aid in ACTION_FRAME_FOR_EVENT:
+            return ("pose", ACTION_FRAME_FOR_EVENT[aid])
+        if aid.startswith("pose_"):
+            return ("pose", aid)
+        return ("rig", "idle")
+
+    def _snap_debug_state(self, raw_id: str) -> None:
+        kind, val = self._resolve_debug_id(raw_id)
+        self._pose_tr_phase = "idle"
+        self._pose_tr_swapped = False
+        self._pose_tr_squash_x = 1.0
+        self._pose_tr_squash_y = 1.0
+        self._pose_tr_dx = 0.0
+        self._pose_tr_dy = 0.0
+        self._pose_tr_rot_deg = 0.0
+        self._pose_tr_blink_val = 0.0
+        self._cf_tr_active = False
+        self._cf_squash_x = 1.0
+        self._cf_squash_y = 1.0
+        if kind == "pose":
+            self.cute_fists_until = -10.0
+            self.cute_fists_mix = 0.0
+            self._mouse_grab_prog = 0.0
+            self.mouse_grab_mix = 0.0
+            self._active_action_pose_key = val
+            self.action_pose_mix = 1.0
+            self._debug_forced_action = raw_id
+        elif kind == "rig" and val == "pose_cute_fists":
+            self._active_action_pose_key = None
+            self.action_pose_mix = 0.0
+            self._mouse_grab_prog = 0.0
+            self.mouse_grab_mix = 0.0
+            self.cute_fists_until = self.t + 60.0
+            self.cute_fists_mix = 1.0
+            self._debug_forced_action = raw_id
+        elif kind == "rig" and val == "pose_left_tap":
+            self._active_action_pose_key = None
+            self.action_pose_mix = 0.0
+            self.cute_fists_until = -10.0
+            self.cute_fists_mix = 0.0
+            self.mouse_active_until = self.t + 60.0
+            self._mouse_grab_prog = 1.0
+            self.mouse_grab_mix = 1.0
+            self._debug_forced_action = raw_id
+        elif kind == "expr":
+            self.set_expression(val if val in VALID_EXPRESSIONS else "auto", 60.0)
+            self._debug_forced_action = None
+        else:
+            self.cute_fists_until = -10.0
+            self.cute_fists_mix = 0.0
+            self._mouse_grab_prog = 0.0
+            self.mouse_grab_mix = 0.0
+            self._active_action_pose_key = None
+            self.action_pose_mix = 0.0
+            self._debug_forced_action = None
+
+    def start_debug_action(self, action_id: str) -> None:
+        self.debug_preview_active = True
+        self._debug_seq = None
+        kind, val = self._resolve_debug_id(action_id)
+        if kind == "expr":
+            self.set_expression(val if val in VALID_EXPRESSIONS else "auto", 12.0)
+            self._debug_forced_action = None
+        elif kind == "scene":
+            self.set_scene_override(val if val in VALID_SCENES else "auto")
+            self._debug_forced_action = None
+        elif kind == "rig" and val == "pose_cute_fists":
+            self._debug_forced_action = None
+            self._active_action_pose_key = None
+            self.action_pose_mix = 0.0
+            self.cute_fists_until = self.t + 8.0
+        elif kind == "rig" and val == "pose_left_tap":
+            self._debug_forced_action = action_id
+            self.cute_fists_until = -10.0
+            self.mouse_active_until = self.t + 8.0
+        elif kind == "rig" and val == "idle":
+            self._debug_forced_action = None
+            self.cute_fists_until = -10.0
+            self.event_pose_until = -10.0
+            self._cancel_idle_action()
+        elif kind == "idle_micro":
+            self._debug_forced_action = None
+            self.trigger_idle_action(val, whisper=True)
+        elif kind == "pose":
+            self._debug_forced_action = action_id
+            self.cute_fists_until = -10.0
+
+    def start_debug_transition(self, from_id: str, to_id: str, dwell_ms: int = 800) -> None:
+        self.debug_preview_active = True
+        self._snap_debug_state(from_id)
+        self._debug_seq = {
+            "from_id": str(from_id or "idle"),
+            "to_id": str(to_id or "idle"),
+            "dwell_sec": max(0.08, min(5.0, float(dwell_ms) / 1000.0)),
+            "elapsed": 0.0,
+            "switched": False,
+        }
+
+    def reset_debug_preview(self) -> None:
+        self.debug_time_scale = 1.0
+        self.debug_preview_active = False
+        self._debug_forced_action = None
+        self._debug_seq = None
+        self.cute_fists_until = -10.0
+        self.event_pose_key = None
+        self.event_pose_until = -10.0
+        self._cancel_idle_action()
+        self.set_expression("auto", 0.1)
+
+    def trigger_event_pose(self, event_key: str, duration_sec: float = 2.6) -> str | None:
+        pose = ACTION_FRAME_FOR_EVENT.get(str(event_key or "").strip())
+        if not pose:
+            return None
+        self.event_pose_key = pose
+        self.event_pose_until = max(self.event_pose_until, self.t + max(0.8, float(duration_sec)))
+        return pose
+
+    def set_roaming_away(self, away: bool) -> None:
+        target = bool(away)
+        was_away = self.roaming_away
+        self.roaming_away = target
+        if target:
+            self._cancel_idle_action()
+            self.cat_visible = False
+            self.event_pose_key = None
+            self.event_pose_until = -10.0
+            self.action_pose_mix = 0.0
+            self._active_action_pose_key = None
+            self._pose_tr_phase = "idle"
+            self._spawn_transition_vfx("dust", dir_x=-0.8)
+        else:
+            if not self._entrance_active or self.entrance_phase != "empty_chair":
+                self.cat_visible = True
+            if was_away:
+                self.chair_bounce_spring.vel -= 95.0
+                self.squash_y_spring.vel -= 1.25
+                self.squash_x_spring.vel += 1.05
+                self._spawn_transition_vfx("dust")
+                roam_back_cls = (ACTION_TRANSITIONS.get("transitionClasses") or {}).get("roam_to_desk") or {}
+                if bool(roam_back_cls.get("forceUnsqueezedPose", False)):
+                    self.trigger_event_pose("unsqueezed", 2.4)
+
+    def _resolve_idle_mood(self) -> str:
+        """Couple idle action weighting to recent errors, fatigue, focus mode, or celebration."""
+        if self.focus_mode:
+            return "focus"
+        if getattr(self, "happy_until", -10.0) > self.t or getattr(self, "cute_fists_mix", 0.0) > 0.2:
+            return "celebrate"
+        if self.active_scene == "comfort":
+            return "comfort"
+        if self.active_scene == "night" or self.slouch_factor >= 0.45 or self.active_work_sec >= 45 * 60:
+            return "tired"
+        if self.active_scene == "academic":
+            return "focus"
+        return "neutral"
 
     def trigger_idle_action(self, action_id: str | None = None, *, whisper: bool = True) -> str:
+        if self.roaming_away:
+            return "none"
         chosen: dict[str, Any] | None = (
             IDLE_MICRO_ACTION_BY_ID.get(str(action_id)) if action_id else None
         )
@@ -535,17 +1084,29 @@ class RigSimulation:
                 if self.scene_override != "auto"
                 else self.active_scene
             )
-            candidates = [
-                a
-                for a in IDLE_MICRO_ACTIONS
+            mood = self._resolve_idle_mood()
+            mood_tbl = self._idle_mood_weights.get(mood) or {}
+            base_pool = [
+                a for a in IDLE_MICRO_ACTIONS
                 if (not self.compact_perch or a.get("perch_ok", True))
-                and a["id"] != self._last_idle_action_id
             ] or list(IDLE_MICRO_ACTIONS)
+            recent_set = set(self._idle_history)
+            if self._last_idle_action_id:
+                recent_set.add(self._last_idle_action_id)
+            not_recent = [a for a in base_pool if a["id"] not in recent_set]
+            pool_no_lru = not_recent or [a for a in base_pool if a["id"] != self._last_idle_action_id] or base_pool
+            cooled = [
+                a for a in pool_no_lru
+                if (self.t - self._idle_action_last_played.get(str(a["id"]), -1e9))
+                >= float(self._idle_per_action_cooldown.get(str(a["id"]), self._idle_default_cooldown_sec))
+            ]
+            candidates = cooled or pool_no_lru
             weights = [
                 max(
                     0.05,
                     float(a["time_weights"].get(tod, 1.0))
-                    * float(a["scene_weights"].get(scene, 1.0)),
+                    * float(a["scene_weights"].get(scene, 1.0))
+                    * float(mood_tbl.get(str(a["id"]), 1.0)),
                 )
                 for a in candidates
             ]
@@ -553,26 +1114,30 @@ class RigSimulation:
 
         self.idle_action = str(chosen["id"])
         self._last_idle_action_id = self.idle_action
+        self._idle_history.append(self.idle_action)
+        self._idle_action_last_played[self.idle_action] = self.t
         self._idle_action_start = self.t
         self._idle_action_dur = max(0.8, float(chosen["duration_sec"]))
         self.idle_action_progress = 0.0
         self._idle_double_blink_done = False
-        self._next_idle_action_at = self.t + self._idle_action_dur + 7.5 + random.random() * 6.5
+        self._peek_wink_spawned = False
+        self._play_tail_freed = False
+        self._catch_star_caught = False
+        if self.idle_action == "shift_posture":
+            self._slouch_rise_start_val = max(0.35, self.slouch_factor)
+        gap_span = max(0.5, self._idle_max_gap_sec - self._idle_min_gap_sec)
+        self._next_idle_action_at = self.t + self._idle_action_dur + self._idle_min_gap_sec + random.random() * gap_span
 
         pose = chosen.get("pose") or {}
         if pose.get("double_blink"):
             self.blink_start = self.t
             self._double_blink_pending_at = self.t + 0.24
         if pose.get("prop") == "star":
-            self.spawn_sparkles(self.anchor_head[0] - 85.0, self.anchor_head[1] + 55.0, count=6, speed=40.0)
-        elif pose.get("tail_play"):
-            self.spawn_sparkles(self.anchor_tail[0], self.anchor_tail[1], count=5, speed=38.0)
+            self.spawn_sparkles(728.0, 36.0, count=5, speed=38.0)
 
         if whisper:
             wtxt = chosen["whisper_en"] if self._resolved_lang() == "en" else chosen["whisper_zh"]
-            self.set_whisper(str(wtxt), min(3.4, self._idle_action_dur), "happy" if pose.get("happy") else "cozy")
-        if pose.get("tail_play"):
-            self.tail_wag_boost_until = max(self.tail_wag_boost_until, self.t + self._idle_action_dur)
+            self.set_whisper(str(wtxt), min(3.6, self._idle_action_dur), "happy" if pose.get("happy") else "cozy")
         return self.idle_action
 
     def _resolved_lang(self) -> str:
@@ -584,6 +1149,14 @@ class RigSimulation:
     def set_language(self, lang: str) -> None:
         if lang in VALID_LANGUAGES:
             self.language = lang
+
+    def set_reduced_motion(self, enabled: bool) -> None:
+        """Enable or disable reduced-motion mode (calms breathing, sway, ear twitch, idle fidgets, particles)."""
+        self.reduced_motion = bool(enabled)
+        if self.reduced_motion:
+            self.sparkles.clear()
+            self.transition_particles.clear()
+            self.twitch_start = -10.0
 
     def set_mouse_tracking(self, enabled: bool) -> None:
         self.mouse_tracking = bool(enabled)
@@ -611,10 +1184,131 @@ class RigSimulation:
         self.fish_progress = 0.0
         self.fish_bites = 0
         self.fish_crumbs = []
+        self._last_fish_bite = 0
         self._fish_bloom_triggered = False
+        self._record_care_event(feed=True)
+        self._queue_sfx("chirp")
         self.happy_until = max(self.happy_until, self.t + 3.8)
         self.spawn_sparkles(self.anchor_head[0] + 90.0, self.anchor_head[1] - 40.0, count=7, speed=48.0)
         self.set_whisper(self._tr("哇喵！星光传送门召唤出香喷喷小鱼干啦 ✨🐟", "Yay nya! A starry portal summoned crispy fish treats ✨🐟"), 3.4, "happy")
+
+    def _queue_sfx(self, name: str) -> None:
+        if name and len(self._pending_sfx) < 8:
+            self._pending_sfx.append(name)
+
+    def pop_pending_sfx(self) -> list[str]:
+        if not self._pending_sfx:
+            return []
+        out = list(self._pending_sfx)
+        self._pending_sfx.clear()
+        return out
+
+    def _roll_care_day(self) -> str:
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self.last_care_date != today:
+            self.last_care_date = today
+            self.feeds_today = 0
+            self.pet_count_today = 0
+        return today
+
+    def _record_care_event(self, *, feed: bool = False, pet: bool = False) -> None:
+        self._roll_care_day()
+        if feed:
+            self.feeds_today += 1
+            self.affection_xp += 12
+        if pet:
+            self.pet_count_today += 1
+            self.affection_xp += 3
+
+    def get_companion_state(self) -> dict[str, Any]:
+        self._roll_care_day()
+        return {
+            "version": 1,
+            "affectionXp": max(0, int(self.affection_xp)),
+            "feedsToday": max(0, int(self.feeds_today)),
+            "petCountToday": max(0, int(self.pet_count_today)),
+            "lastCareDate": self.last_care_date,
+        }
+
+    def load_companion_state(self, data: dict[str, Any] | None) -> None:
+        if not isinstance(data, dict):
+            return
+        try:
+            self.affection_xp = max(0, int(data.get("affectionXp") or 0))
+        except (TypeError, ValueError):
+            self.affection_xp = 0
+        today = datetime.now().strftime("%Y-%m-%d")
+        if str(data.get("lastCareDate") or "") == today:
+            self.last_care_date = today
+            try:
+                self.feeds_today = max(0, int(data.get("feedsToday") or 0))
+                self.pet_count_today = max(0, int(data.get("petCountToday") or 0))
+            except (TypeError, ValueError):
+                self.feeds_today = self.pet_count_today = 0
+        else:
+            self.last_care_date = today
+            self.feeds_today = self.pet_count_today = 0
+
+    def reset_hit_counts(self) -> None:
+        self.hit_counts.clear()
+        self.total_presses = 0
+
+    def _spawn_fish_crumbs(self, count: int = 5) -> None:
+        cx, cy = float(self.anchor_head[0]) + 18.0, float(self.anchor_head[1]) + 195.0
+        for _ in range(count):
+            self.fish_crumbs.append({
+                "x": cx + (random.random() - 0.5) * 28.0,
+                "y": cy + (random.random() - 0.5) * 12.0,
+                "vx": (random.random() - 0.5) * 95.0,
+                "vy": -35.0 - random.random() * 55.0,
+                "r": 2.2 + random.random() * 2.4,
+                "life": 0.45 + random.random() * 0.35,
+            })
+        if len(self.fish_crumbs) > 24:
+            del self.fish_crumbs[: len(self.fish_crumbs) - 24]
+
+    def feed_pet_scrub(self, part_id: str, speed_px_per_sec: float, dt: float) -> str | None:
+        """React to continuous cursor stroking over head/ears/tail/belly with purr escalation."""
+        if part_id not in ("forehead_bangs", "ahoge", "ear_left", "ear_right", "cheek_left", "cheek_right", "belly_torso", "tail"):
+            return None
+        safe_dt = max(0.0, min(0.1, float(dt)))
+        spd = max(0.0, float(speed_px_per_sec))
+        if spd < 25.0:
+            return None
+        self.last_activity_at = self.t
+        self._stroke_energy = min(2.0, self._stroke_energy + safe_dt * (1.2 if spd < 900.0 else 1.8))
+        self.purr_level = min(1.0, self._stroke_energy * 0.55)
+        self.happy_until = max(self.happy_until, self.t + 0.9)
+        self.ear_blush_until = max(self.ear_blush_until, self.t + 1.0)
+        if part_id in ("forehead_bangs", "ahoge", "ear_left", "ear_right"):
+            self.headpat_until = max(self.headpat_until, self.t + 0.6)
+            self.bangs_x_spring.vel += (14.0 if random.random() < 0.5 else -14.0)
+        elif part_id == "tail":
+            self.tail_pet_until = max(self.tail_pet_until, self.t + 0.6)
+            self.tail_wag_boost_until = max(self.tail_wag_boost_until, self.t + 1.0)
+        elif part_id == "belly_torso":
+            self.belly_pet_until = max(self.belly_pet_until, self.t + 0.6)
+        if (self.t - self._last_purr_sfx_t) >= 0.85:
+            self._last_purr_sfx_t = self.t
+            self._queue_sfx("purr")
+            self._record_care_event(pet=True)
+        if spd > 650.0:
+            self._overrub_sec += safe_dt
+        else:
+            self._overrub_sec = max(0.0, self._overrub_sec - safe_dt * 0.6)
+        if self._overrub_sec >= 2.2 and (self.t - self._last_overrub_whisper_t) >= 8.0:
+            self._overrub_sec = 0.0
+            self._last_overrub_whisper_t = self.t
+            self._queue_sfx("chirp")
+            self.ear_l_spring.vel -= 140.0
+            self.ear_r_spring.vel += 140.0
+            self.set_whisper(
+                self._tr("唔喵~ 搓得太快耳朵都要冒火星啦！温柔一点嘛 (>_<)", "Eep nya~ Too fast, my ears are getting dizzy! Be gentle (>_<)"),
+                2.8,
+                "normal",
+            )
+            return "overrub"
+        return "purr"
 
     def set_fish_feast_snapshot(self, phase: str, progress: float = 0.5) -> None:
         p = max(0.0, min(1.0, float(progress)))
@@ -632,6 +1326,7 @@ class RigSimulation:
             self.fish_progress = 0.0
             self.fish_bites = 0
             self.fish_crumbs = []
+            self._last_fish_bite = 0
             return
         self._sync_fish_feast_state(trigger_events=False)
 
@@ -641,6 +1336,7 @@ class RigSimulation:
             self.fish_phase = "portal"
             self.fish_progress = max(0.0, min(1.0, el / 0.70))
             self.fish_bites = 0
+            self._last_fish_bite = 0
         elif el < 1.50:
             self.fish_phase = "glide"
             self.fish_progress = max(0.0, min(1.0, (el - 0.70) / 0.80))
@@ -648,7 +1344,12 @@ class RigSimulation:
         elif el < 2.90:
             self.fish_phase = "munch"
             self.fish_progress = max(0.0, min(1.0, (el - 1.50) / 1.40))
-            self.fish_bites = min(3, int(self.fish_progress * 3.4))
+            new_bites = min(3, int(self.fish_progress * 3.4))
+            if trigger_events and new_bites > self._last_fish_bite:
+                self._last_fish_bite = new_bites
+                self._spawn_fish_crumbs(5)
+                self._queue_sfx("crunch")
+            self.fish_bites = new_bites
             self.happy_until = max(self.happy_until, self.t + 0.5)
         elif el < 3.80:
             self.fish_phase = "bloom"
@@ -657,6 +1358,7 @@ class RigSimulation:
             if trigger_events and not self._fish_bloom_triggered:
                 self._fish_bloom_triggered = True
                 self.tail_wag_boost_until = max(self.tail_wag_boost_until, self.t + 2.2)
+                self._queue_sfx("chime")
                 self.spawn_sparkles(self.anchor_head[0], self.anchor_head[1] - 10.0, count=10, speed=54.0)
                 self.set_whisper(self._tr("嚼嚼嚼~ 星光小鱼干能量补满，继续冲刺喵 ✨", "Crunch munch~ Starlight fish recharge complete nya ✨"), 2.8, "happy")
         else:
@@ -664,6 +1366,7 @@ class RigSimulation:
             self.fish_elapsed = 0.0
             self.fish_progress = 0.0
             self.fish_bites = 0
+            self._last_fish_bite = 0
             self.fish_crumbs = []
 
     def set_target_gaze(self, nx: float, ny: float) -> None:
@@ -671,6 +1374,8 @@ class RigSimulation:
         self.target_look_y = max(-1.0, min(1.0, float(ny)))
 
     def spawn_sparkles(self, x: float, y: float, count: int = 5, *, speed: float = 42.0) -> None:
+        if getattr(self, "reduced_motion", False):
+            return
         sx, sy = float(x), float(y)
         mid_x = float(getattr(self, "mid_x", 500.0))
         crown_y = float(getattr(self, "crown_y", 160.0))
@@ -709,11 +1414,15 @@ class RigSimulation:
         if len(self.sparkles) > 36:
             del self.sparkles[: len(self.sparkles) - 36]
 
-    def set_focus_mode(self, enabled: bool) -> None:
+    def set_focus_mode(self, enabled: bool, *, silent: bool = False) -> None:
         self.focus_mode = bool(enabled)
         if self.focus_mode:
             self._cancel_idle_action()
             self.whisper_until = -10.0
+            if not silent:
+                self.trigger_event_pose("focus_on", 2.8)
+        elif not silent:
+            self.trigger_event_pose("focus_off", 2.2)
 
     def set_whisper(self, text: str, duration_sec: float = 3.2, kind: str = "normal", *, force: bool = False) -> None:
         if self.focus_mode and not force:
@@ -760,9 +1469,13 @@ class RigSimulation:
             self.spawn_sparkles(self.anchor_head[0], self.anchor_head[1], count=6)
         if whisper:
             self.set_whisper(whisper, min(3.4, duration_sec))
+        if self.expression_override == "blink":
+            self.trigger_event_pose("exp3", min(3.4, duration_sec))
+        elif self.expression_override == "cozy":
+            self.trigger_event_pose("exp4", min(4.0, duration_sec))
 
-    def start_entrance(self) -> None:
-        """Start the 3.65s startup choreography from empty chair -> walk in -> sit bounce -> zoom in -> live."""
+    def start_entrance(self, end_preset: str | None = None) -> None:
+        """Start the 3.65s startup choreography from empty chair -> walk in -> sit bounce -> settle -> live."""
         self._entrance_active = True
         self.entrance_elapsed = 0.0
         self.entrance_phase = "empty_chair"
@@ -772,6 +1485,7 @@ class RigSimulation:
         self._entrance_triggered_walk = False
         self._entrance_triggered_sit = False
         self._entrance_triggered_zoom = False
+        self._entrance_end_preset = end_preset if end_preset in ("full", "half", "micro") else "full"
         self.last_activity_at = self.t
         self.set_camera_preset("full", instant=True)
 
@@ -787,7 +1501,7 @@ class RigSimulation:
         self._entrance_triggered_sit = True
         self._entrance_triggered_zoom = True
 
-    def set_entrance_snapshot(self, phase: str, progress: float = 0.5) -> None:
+    def set_entrance_snapshot(self, phase: str, progress: float = 0.5, *, end_preset: str | None = None) -> None:
         """Jump directly to a deterministic entrance phase & normalized progress [0..1] for QA/tests."""
         p = max(0.0, min(1.0, float(progress)))
         if phase == "empty_chair":
@@ -820,12 +1534,13 @@ class RigSimulation:
             self._entrance_triggered_walk = True
             self._entrance_triggered_sit = True
             self._entrance_triggered_zoom = False
+            target_preset = end_preset if end_preset in ("full", "half", "micro") else self._entrance_end_preset
             full_cam = self.cameras.get("full", {"scale": 1.0, "centerX": 512.0, "centerY": 520.0})
-            half_cam = self.cameras.get("half", {"scale": 1.54, "centerX": 470.0, "centerY": 348.0})
+            end_cam = self.cameras.get(target_preset, full_cam)
             self._sync_entrance_state(trigger_events=True)
-            self.cur_scale = float(full_cam["scale"]) + (float(half_cam["scale"]) - float(full_cam["scale"])) * p
-            self.cur_cx = float(full_cam["centerX"]) + (float(half_cam["centerX"]) - float(full_cam["centerX"])) * p
-            self.cur_cy = float(full_cam["centerY"]) + (float(half_cam["centerY"]) - float(full_cam["centerY"])) * p
+            self.cur_scale = float(full_cam["scale"]) + (float(end_cam["scale"]) - float(full_cam["scale"])) * p
+            self.cur_cx = float(full_cam["centerX"]) + (float(end_cam["centerX"]) - float(full_cam["centerX"])) * p
+            self.cur_cy = float(full_cam["centerY"]) + (float(end_cam["centerY"]) - float(full_cam["centerY"])) * p
         else:
             self.skip_entrance()
 
@@ -845,16 +1560,18 @@ class RigSimulation:
             p = max(0.0, min(1.0, (e - 0.65) / 1.50))
             ease = 1.0 - (1.0 - p) ** 3
             self.entrance_offset_x = 360.0 * (1.0 - ease)
-            self.entrance_hop_y = -abs(math.sin(p * math.pi * 4.0)) * 26.0
-            self.walk_stride_phase = (p * 4.0) % 1.0
-            stride_wave = math.sin(p * math.pi * 4.0)
-            self.hip_sway = stride_wave * 6.5
-            self.arm_swing = stride_wave * 18.0
+            dist_px = 360.0 * ease
+            stride_rad = (dist_px / 48.0) * math.pi
+            s_wave = math.sin(stride_rad)
+            self.entrance_hop_y = -(s_wave * s_wave) * 14.0 * math.sin(p * math.pi)
+            self.walk_stride_phase = stride_rad
+            self.hip_sway = s_wave * 5.2
+            self.arm_swing = s_wave * 16.0
             if trigger_events and not self._entrance_triggered_walk:
                 self._entrance_triggered_walk = True
                 self.last_activity_at = self.t
                 self.happy_until = max(self.happy_until, self.t + 1.5)
-                self.set_whisper("喵呜~ 主人回来啦！本猫先去坐上电竞椅开工喵 ✨", 2.8, "happy")
+                self.set_whisper(self._tr("喵呜~ 主人回来啦！本猫先去坐上电竞椅开工喵 ✨", "Meow~ Welcome back! Heading to my gaming chair nya ✨"), 2.8, "happy")
         elif e < 2.75:
             self.entrance_phase = "sit_bounce"
             self.cat_visible = True
@@ -866,6 +1583,7 @@ class RigSimulation:
             if trigger_events and not self._entrance_triggered_sit:
                 self._entrance_triggered_sit = True
                 self.last_activity_at = self.t
+                self.trigger_event_pose("entrance_wave", 2.4)
                 self.chair_bounce_spring.vel -= 150.0
                 self.ahoge_spring.vel -= 95.0
                 self.squash_y_spring.vel -= 1.5
@@ -889,7 +1607,7 @@ class RigSimulation:
                 self.chair_bounce_spring.vel -= 150.0
             if trigger_events and not self._entrance_triggered_zoom:
                 self._entrance_triggered_zoom = True
-                self.set_camera_preset("compact_perch" if self.compact_perch else "half")
+                self.set_camera_preset("compact_perch" if self.compact_perch else self._entrance_end_preset)
         else:
             self.entrance_phase = "live"
             self.cat_visible = True
@@ -901,7 +1619,7 @@ class RigSimulation:
             self._entrance_active = False
             if trigger_events and not self._entrance_triggered_zoom:
                 self._entrance_triggered_zoom = True
-                self.set_camera_preset("compact_perch" if self.compact_perch else "half")
+                self.set_camera_preset("compact_perch" if self.compact_perch else self._entrance_end_preset)
 
     def set_milestone_stage(self, stage_dict: dict[str, Any]) -> None:
         if not isinstance(stage_dict, dict):
@@ -941,12 +1659,13 @@ class RigSimulation:
                 self.set_whisper(self.squeeze_quote, 4.0, "cozy")
                 self.last_activity_at = self.t
             elif not was_squeezed or not self.squeeze_quote:
-                self.squeeze_quote = SQUEEZE_QUOTES[self._squeeze_quote_idx % len(SQUEEZE_QUOTES)]
+                self.squeeze_quote = pick_squeeze_quote(self.language, self._squeeze_quote_idx)
                 self._squeeze_quote_idx += 1
                 self.set_whisper(self.squeeze_quote, 4.0, "cozy")
                 self.last_activity_at = self.t
         elif was_squeezed:
             self.chair_bounce_spring.vel -= 110.0
+            self.trigger_event_pose("unsqueezed", 2.8)
             self.spawn_sparkles(self.anchor_head[0], self.anchor_head[1], count=6, speed=42.0)
             self.set_whisper(
                 self._tr(
@@ -962,8 +1681,33 @@ class RigSimulation:
         self._key_press_timestamps = [ts for ts in self._key_press_timestamps if ts >= cutoff]
         return len(self._key_press_timestamps)
 
+    def get_cpm(self) -> int:
+        """Rolling real-time CPM matching sharedRules.cpm (only Key[A-Z], Digit[0-9], Space)."""
+        cutoff = self.t - _CPM_WINDOW_SEC
+        self._cpm_timestamps = [ts for ts in self._cpm_timestamps if ts >= cutoff]
+        cnt = len(self._cpm_timestamps)
+        if cnt == 0:
+            return 0
+        oldest = self._cpm_timestamps[0]
+        last_ts = self._cpm_timestamps[-1]
+        idle_for = max(0.0, self.t - last_ts)
+        if idle_for >= _CPM_DECAY_START_SEC + _CPM_DECAY_DUR_SEC:
+            return 0
+        span_sec = _clamp(max(self.t - oldest, _CPM_MIN_SPAN_SEC), _CPM_MIN_SPAN_SEC, _CPM_WINDOW_SEC)
+        raw_cpm = (cnt * 60.0) / span_sec
+        decay = 1.0 if idle_for <= _CPM_DECAY_START_SEC else max(0.0, 1.0 - (idle_for - _CPM_DECAY_START_SEC) / _CPM_DECAY_DUR_SEC)
+        return int(round(raw_cpm * decay))
+
+    @property
+    def peak_wpm(self) -> int:
+        return int(round(int(getattr(self, "peak_cpm", 0)) / 5.0))
+
+    def set_speed_unit(self, unit: str) -> None:
+        val = str(unit or "wpm").strip().lower()
+        self.speed_unit = val if val in ("wpm", "cpm") else "wpm"
+
     def get_wpm(self) -> int:
-        return int(round(self.get_keys_per_5s() * 12.0 / 5.0))
+        return int(round(self.get_cpm() / 5.0))
 
     def notify_mouse_click(self) -> None:
         if not self.mouse_tracking or self.squeezed or self.compact_perch or self.goodnight_phase != "none":
@@ -991,10 +1735,16 @@ class RigSimulation:
         self.last_activity_at = self.t
         self.headpat_until = self.t + 2.4
         self.happy_until = max(self.happy_until, self.t + 2.4)
-        self.bangs_y_spring.vel += 75.0
-        self.bangs_x_spring.vel += 25.0
-        self.ahoge_spring.vel -= 60.0
-        self.spawn_sparkles(512.0, 130.0, count=7, speed=48.0)
+        self.bangs_y_spring.vel += 82.0
+        self.bangs_x_spring.vel += 30.0
+        self.ahoge_spring.vel -= 72.0
+        self._apply_spring_impulse({"ahoge": -0.65, "hair": 0.48, "tail": 0.5, "sitBounce": 0.95, "ear": 0.85})
+        self.trigger_event_pose("headpat", 2.5)
+        self._record_care_event(pet=True)
+        self._queue_sfx("chirp")
+        self.spawn_sparkles(self.anchor_head[0], self.anchor_head[1] + 10.0, count=7, speed=48.0)
+        self._spawn_transition_vfx("heart")
+        self._spawn_transition_vfx("sparkle")
         pool = HEADPAT_QUOTES_EN if self._resolved_lang() == "en" else HEADPAT_QUOTES
         line = self._pick_persona_line("headpat") or self._pick_next_quote("headpat", pool)
         self.set_whisper(line, 2.8, "happy")
@@ -1004,6 +1754,9 @@ class RigSimulation:
         self.last_activity_at = self.t
         self.belly_pet_until = self.t + 2.6
         self.belly_spring.vel -= 160.0
+        self.trigger_event_pose("belly_pet", 2.6)
+        self._record_care_event(pet=True)
+        self._queue_sfx("purr")
         cx, cy = self.belly_center
         self.spawn_sparkles(cx, cy, count=8, speed=46.0)
         pool = BELLY_PET_QUOTES_EN if self._resolved_lang() == "en" else BELLY_PET_QUOTES
@@ -1015,6 +1768,9 @@ class RigSimulation:
         self.last_activity_at = self.t
         self.tail_pet_until = self.t + 2.4
         self.tail_wag_boost_until = max(self.tail_wag_boost_until, self.t + 2.4)
+        self.trigger_event_pose("tail_pet", 2.5)
+        self._record_care_event(pet=True)
+        self._queue_sfx("purr")
         for idx, sp_a in enumerate(self._tail_angle_springs):
             sp_a.vel += (0.85 + idx * 0.35) * (1.0 if idx % 2 == 0 else -1.0)
         self.spawn_sparkles(self.anchor_tail[0], self.anchor_tail[1], count=7, speed=46.0)
@@ -1026,6 +1782,8 @@ class RigSimulation:
         self._cancel_idle_action()
         self.last_activity_at = self.t
         self.happy_until = max(self.happy_until, self.t + 2.6)
+        self.trigger_event_pose("task_complete", 3.4)
+        self._queue_sfx("chime")
         self.ahoge_spring.vel -= 115.0
         self.spawn_sparkles(self.anchor_head[0], self.anchor_head[1] - 6.0, count=8, speed=52.0)
         custom_tc = self._pick_persona_line("taskComplete", cost=f"${cost_usd:.2f}" if cost_usd > 0 else "")
@@ -1055,6 +1813,7 @@ class RigSimulation:
         self.ahoge_spring.vel += 140.0
         self.lock_l_spring.vel -= 90.0
         self.lock_r_spring.vel += 90.0
+        self.trigger_event_pose("dizzy", 2.8)
         self.spawn_sparkles(self.anchor_head[0], self.anchor_head[1] - 18.0, count=6, speed=44.0)
         self.set_whisper(self._tr("呜喵…眼睛变成圈圈、头顶星星都在转啦，耳朵也跟着晕乎乎喵 💫", "Whoa nya... spiral eyes, orbiting stars and wobbly ears 💫"), 3.2, "normal")
 
@@ -1124,6 +1883,7 @@ class RigSimulation:
         pool = quotes_map.get(pid)
         if pool:
             self.set_whisper(self._pick_next_quote(f"part_{pid}", pool), 2.6, "happy" if pid in ("ahoge", "star_hairpin", "cheek_left", "cheek_right") else "normal")
+        self.trigger_event_pose(f"part_{pid}", 2.4)
         return pid
 
     def set_cursor_stage_target(self, bx: float, by: float) -> None:
@@ -1203,6 +1963,7 @@ class RigSimulation:
         self.bug_error_hint = str(error_hint or "").strip()
         self._bug_slap_triggered = False
         self._bug_victory_triggered = False
+        self.trigger_event_pose("error_comfort", 5.2)
         self.ahoge_spring.vel -= 120.0
         self.set_whisper(self._tr("嗅嗅…有讨厌的红虫子钻进键盘区了喵！站住别跑！", "Sniff sniff... spotted a sneaky red bug on the desk nya!"), 2.2, "normal")
 
@@ -1244,7 +2005,10 @@ class RigSimulation:
                 self.happy_until = max(self.happy_until, self.t + 2.0)
                 self.spawn_sparkles(self.bug_x, self.bug_y - 10.0, count=9, speed=52.0)
                 self.set_whisper(
-                    "啪叽！抓到一只偷溜出来的 Bug 喵 ✨ 主人别慌，我们一条一条收拾掉喵~",
+                    self._tr(
+                        "啪叽！抓到一只偷溜出来的 Bug 喵 ✨ 主人别慌，我们一条一条收拾掉喵~",
+                        "Bonk! Caught a sneaky bug nya ✨ Don't worry, we'll squash them one by one~",
+                    ),
                     3.2,
                     "happy",
                 )
@@ -1255,19 +2019,53 @@ class RigSimulation:
             self.bug_elapsed = 0.0
             self.bug_progress = 0.0
 
-    def record_work_activity(self, dt: float) -> None:
+    def record_work_activity(self, dt: float) -> bool:
+        """Track sustained focus time and emit a gentle non-blocking break reminder."""
         idle_sec = self.t - self.last_activity_at
         if idle_sec < 60.0:
             self.active_work_sec += max(0.0, float(dt))
+            if self.active_work_sec > self.longest_focus_sec:
+                self.longest_focus_sec = self.active_work_sec
+            if (
+                self.break_reminder_interval_sec > 0.0
+                and (self.active_work_sec - self._last_break_reminder_sec) >= self.break_reminder_interval_sec
+                and not self.focus_mode
+                and not self.squeezed
+                and self.goodnight_phase == "none"
+            ):
+                self._last_break_reminder_sec = self.active_work_sec
+                mins = max(1, round(self.active_work_sec / 60.0))
+                self._queue_sfx("chime")
+                self.set_whisper(
+                    self._tr(
+                        f"已经专注工作 {mins} 分钟啦喵~ 喝口水伸个懒腰休息一下吧 💧",
+                        f"Focused for {mins} min nya~ Sip some water and stretch your shoulders 💧",
+                    ),
+                    4.2,
+                    "cozy",
+                )
+                return True
         elif idle_sec >= 300.0:
             self.active_work_sec = 0.0
+            self._last_break_reminder_sec = 0.0
+        return False
 
     def start_goodnight_ritual(self, today_summary: dict[str, Any] | None = None) -> None:
-        self.goodnight_summary = dict(
+        base_summary = dict(
             today_summary
             if isinstance(today_summary, dict)
             else {"task_count": 0, "total_tokens": 0, "total_cost_usd": 0.0}
         )
+        base_summary.setdefault("peak_cpm", int(getattr(self, "peak_cpm", 0)))
+        base_summary["peak_cpm"] = max(int(base_summary.get("peak_cpm") or 0), int(getattr(self, "peak_cpm", 0)))
+        base_summary["peak_wpm"] = int(round(int(base_summary["peak_cpm"]) / 5.0))
+        base_summary.setdefault("speed_unit", self.speed_unit)
+        base_summary["longest_focus_ms"] = max(
+            int(base_summary.get("longest_focus_ms") or base_summary.get("max_duration_ms") or 0),
+            round(float(getattr(self, "longest_focus_sec", 0.0)) * 1000.0),
+        )
+        base_summary["errors_fixed"] = max(int(base_summary.get("errors_fixed") or 0), int(getattr(self, "errors_fixed", 0)))
+        self.goodnight_summary = base_summary
         self.goodnight_elapsed = 0.0
         self.goodnight_phase = "recap"
         self.goodnight_alpha = 1.0
@@ -1275,7 +2073,10 @@ class RigSimulation:
         self._goodnight_wave_whispered = False
         n = int(self.goodnight_summary.get("task_count", 0))
         self.set_whisper(
-            f"今天主人超厉害的喵！一起拿下了 {n} 次任务喵 ✨ 剩下的明天再战喵~",
+            self._tr(
+                f"今天主人超厉害的喵！一起拿下了 {n} 次任务喵 ✨ 剩下的明天再战喵~",
+                f"Awesome work today nya! We finished {n} tasks together ✨ Rest up for tomorrow~",
+            ),
             2.4,
             "happy",
         )
@@ -1354,17 +2155,30 @@ class RigSimulation:
                 self.pressed_codes.add(code)
             self._cancel_idle_action()
             newly_pressed.append(code)
-            meta = valid_map[code]
-            side = meta["side"]
+            meta = self._desk_key_by_code.get(code) or valid_map[code]
+            side = str(meta.get("side") or "left")
             if side == "space":
-                self._space_hand_toggle = not self._space_hand_toggle
-                self._space_active_side = "right" if self._space_hand_toggle else "left"
+                has_other_l = any(
+                    c != code and str((self._desk_key_by_code.get(c) or valid_map.get(c) or {}).get("side") or "") == "left"
+                    for c in next_set
+                )
+                has_other_r = any(
+                    c != code and str((self._desk_key_by_code.get(c) or valid_map.get(c) or {}).get("side") or "") == "right"
+                    for c in next_set
+                )
+                if has_other_r and not has_other_l:
+                    self._space_active_side = "left"
+                elif has_other_l and not has_other_r:
+                    self._space_active_side = "right"
+                else:
+                    self._space_hand_toggle = not self._space_hand_toggle
+                    self._space_active_side = "right" if self._space_hand_toggle else "left"
                 active_side = self._space_active_side
             else:
                 active_side = "right" if side == "right" else "left"
 
             if "u" in meta and "v" in meta and len(self.desk_kb_quad) == 4:
-                key_pt = get_keycap_stage_pos(self.desk_kb_quad, code, active_side)
+                key_pt = get_keycap_stage_pos(self.desk_kb_quad, code, active_side, desk_keys=self.desk_keys)
             else:
                 home = self.arm_kinematics["R" if active_side == "right" else "L"]["keyboardHome"]
                 key_pt = (float(home[0]), float(home[1]))
@@ -1391,6 +2205,9 @@ class RigSimulation:
             self._last_typed_code_by_side[active_side] = code
             self.proximity_chase_until = -10.0
             self._key_press_timestamps.append(self.t)
+            if _CPM_KEY_RE.match(code):
+                self._cpm_timestamps.append(self.t)
+            self._queue_sfx("tick")
             self.trails.append(KeyTrailItem(code=code, side=side, start_t=self.t - 0.035))
             if len(self.trails) > 30:
                 del self.trails[0]
@@ -1434,14 +2251,29 @@ class RigSimulation:
                     burst_line = self._pick_persona_line("typingBurst") or self._tr("哇喵~ 主人手速起飞啦，本猫摇尾巴给你应援喵 ✨", "Whoa nya~ Typing streak on fire! Wagging my tail to cheer you on ✨")
                     self.set_whisper(burst_line, 2.6, "happy")
 
+        # Smart Space hand routing when Space is held alongside alpha keys: keep Space on the free hand
+        if "Space" in self.extended_pressed_codes:
+            has_l = any(
+                c != "Space" and str((self._desk_key_by_code.get(c) or DESK_KEY_BY_CODE.get(c) or KEY_BY_CODE.get(c) or {}).get("side") or "") == "left"
+                for c in self.extended_pressed_codes
+            )
+            has_r = any(
+                c != "Space" and str((self._desk_key_by_code.get(c) or DESK_KEY_BY_CODE.get(c) or KEY_BY_CODE.get(c) or {}).get("side") or "") == "right"
+                for c in self.extended_pressed_codes
+            )
+            if has_r and not has_l:
+                self._space_active_side = "left"
+            elif has_l and not has_r:
+                self._space_active_side = "right"
+
         self.desk_active_keys = sorted(self.extended_pressed_codes)
         self.left_down = any(
-            (s := (DESK_KEY_BY_CODE.get(c) or KEY_BY_CODE[c])["side"]) == "left"
+            (s := str((self._desk_key_by_code.get(c) or DESK_KEY_BY_CODE.get(c) or KEY_BY_CODE[c])["side"])) == "left"
             or (s == "space" and self._space_active_side == "left")
             for c in self.extended_pressed_codes
         )
         self.right_down = any(
-            (s := (DESK_KEY_BY_CODE.get(c) or KEY_BY_CODE[c])["side"]) == "right"
+            (s := str((self._desk_key_by_code.get(c) or DESK_KEY_BY_CODE.get(c) or KEY_BY_CODE[c])["side"])) == "right"
             or (s == "space" and self._space_active_side == "right")
             for c in self.extended_pressed_codes
         )
@@ -1451,7 +2283,7 @@ class RigSimulation:
         return self._apply_key_codes(codes, valid_map=KEY_BY_CODE)
 
     def apply_extended_pressed_codes(self, codes: set[str] | list[str]) -> list[str]:
-        return self._apply_key_codes(codes, valid_map=DESK_KEY_BY_CODE)
+        return self._apply_key_codes(codes, valid_map=(self._desk_key_by_code or DESK_KEY_BY_CODE))
 
     def get_camera_projection(self, canvas_w: float, canvas_h: float) -> tuple[float, float, float, float]:
         """Return (scale_px_x, scale_px_y, cx_base, cy_base) matching live2dRig.js aspect logic."""
@@ -1481,22 +2313,40 @@ class RigSimulation:
         return bx / self.base_w, by / self.base_h
 
     def hit_test_part(self, wx: float, wy: float, canvas_w: float, canvas_h: float) -> str:
-        """Match fine-grained hit zones after inverse milestone scaling & head translation."""
+        """Match fine-grained hit zones after inverse milestone scaling, squash, rotation & translation."""
         bnx, bny = self.widget_to_base_norm(wx, wy, canvas_w, canvas_h)
         bx = bnx * self.base_w
         by = bny * self.base_h
         hs = max(0.35, float(self.milestone.get("head_scale", 1.0)))
         bs = max(0.35, float(self.milestone.get("body_scale", 1.0)))
+        sqx = max(0.5, float(getattr(self, "_last_squash_x", 1.0)))
+        sqy = max(0.5, float(getattr(self, "_last_squash_y", 1.0)))
         neck_x, neck_y = self.neck_anchor
         hip_x, hip_y = self.hip_anchor
         neck_shift_y = (neck_y - hip_y) * (bs - 1.0)
+        btx = float(getattr(self, "_last_body_tx", 0.0))
+        bty = float(getattr(self, "_last_body_ty", 0.0))
 
-        # Invert head transform: (neck + (raw - neck)*hs + head_tx/ty + neck_shift_y) -> raw
-        hbx = (neck_x + ((bx - self._last_head_tx) - neck_x) / hs) / self.base_w
-        hby = (neck_y + ((by - self._last_head_ty - neck_shift_y) - neck_y) / hs) / self.base_h
-        # Invert body transform: (hip + (raw - hip)*bs) -> raw
-        ubx = (hip_x + (bx - hip_x) / bs) / self.base_w
-        uby = (hip_y + (by - hip_y) / bs) / self.base_h
+        # Invert volume-preserving squash around hip_anchor
+        sbx = hip_x + (bx - hip_x) / sqx
+        sby = hip_y + (by - hip_y) / sqy
+
+        # Invert head translation, rotation around neck_anchor, and milestone head_scale
+        dhx = (sbx - self._last_head_tx) - neck_x
+        dhy = (sby - self._last_head_ty - neck_shift_y) - neck_y
+        rot_rad = -math.radians(float(getattr(self, "_last_head_rot_deg", 0.0)))
+        if abs(rot_rad) > 1e-4:
+            cr, sr = math.cos(rot_rad), math.sin(rot_rad)
+            rdx = dhx * cr - dhy * sr
+            rdy = dhx * sr + dhy * cr
+        else:
+            rdx, rdy = dhx, dhy
+        hbx = (neck_x + rdx / hs) / self.base_w
+        hby = (neck_y + rdy / hs) / self.base_h
+
+        # Invert body translation and milestone body_scale around hip_anchor
+        ubx = (hip_x + ((sbx - btx) - hip_x) / bs) / self.base_w
+        uby = (hip_y + ((sby - bty) - hip_y) / bs) / self.base_h
 
         has_custom_zones = "partHitZones" in self.manifest
         for part_id, (x0, y0, x1, y1), space in self.part_hit_zones:
@@ -1572,6 +2422,9 @@ class RigSimulation:
             self._idle_double_blink_done = True
             self.blink_start = self.t
             self._double_blink_pending_at = self.t + 0.23
+        if self.idle_action == "peek_master":
+            # Suppress random full blinks during sequential head-tilt -> wink choreography
+            blink_mix = 0.0
         if idle_pose.get("eye_close"):
             blink_mix = max(blink_mix, float(idle_pose["eye_close"]) * math.sin(idle_prog * math.pi))
         if self.expression_override == "blink":
@@ -1593,7 +2446,16 @@ class RigSimulation:
         """Update 5-node coupled spring chain along tailSpine with progressive lag (decoupled from generic happy_mix)."""
         wag_amp = 0.085
         wag_freq = 1.65
-        if tail_pet_active or idle_pose.get("tail_play"):
+        if self.idle_action == "play_tail":
+            if self.idle_action_progress < _PT_RELEASE_P:
+                # Phase 1: gently petting/holding tail
+                wag_amp = 0.075
+                wag_freq = 1.9
+            else:
+                # Phase 2: tail suddenly springs free & wags energetically on its own!
+                wag_amp = 0.36
+                wag_freq = 7.6
+        elif tail_pet_active:
             wag_amp = 0.26
             wag_freq = 4.6
         elif tail_boost_active:
@@ -1645,24 +2507,37 @@ class RigSimulation:
 
     def _step_ten_fingers(self, safe_dt: float) -> None:
         kb_min_x, kb_max_x, kb_min_y, kb_max_y = self._kb_bounds()
-        _, home_fy = get_keycap_stage_pos(self.desk_kb_quad, "KeyF", "left")
-        _, home_jy = get_keycap_stage_pos(self.desk_kb_quad, "KeyJ", "right")
+        is_flipped = self._is_kb_flipped()
+        f_side = "right" if is_flipped else "left"
+        j_side = "left" if is_flipped else "right"
+        _, home_fy = get_keycap_stage_pos(self.desk_kb_quad, "KeyF", f_side, desk_keys=self.desk_keys)
+        _, home_jy = get_keycap_stage_pos(self.desk_kb_quad, "KeyJ", j_side, desk_keys=self.desk_keys)
         home_cy = (home_fy + home_jy) * 0.5
-        rest_y_off = (16.0, -2.0, -6.0, -1.0, 5.0)
+        # Shared IK contract (#13): thumb rests at top Space on flipped deck instead of below home row
+        rest_y_off = (-18.0, 1.5, 4.0, 1.5, -4.0) if is_flipped else (16.0, -2.0, -6.0, -1.0, 5.0)
+        home_map = (
+            {"left": HOME_FINGER_KEYS["right"], "right": HOME_FINGER_KEYS["left"]}
+            if is_flipped
+            else HOME_FINGER_KEYS
+        )
         for side in ("left", "right"):
             active_by_finger: list[str | None] = [None] * 5
             for c in self.extended_pressed_codes:
                 km = KEY_FINGER_MAP.get(c)
                 if not km:
                     continue
-                resolved = self._space_active_side if km[0] == "space" else km[0]
+                kmeta = self._desk_key_by_code.get(c)
+                k_side = str((kmeta or {}).get("side") or km[0])
+                resolved = self._space_active_side if k_side == "space" else k_side
                 if resolved == side:
                     active_by_finger[km[1]] = c
             pulse = self.left_tap_pulse if side == "left" else self.right_tap_pulse
             last_code = self._last_typed_code_by_side.get(side)
             if not any(active_by_finger) and pulse > 0.35 and last_code:
                 km = KEY_FINGER_MAP.get(last_code)
-                if km and (km[0] == side or (km[0] == "space" and self._space_active_side == side)):
+                kmeta = self._desk_key_by_code.get(last_code)
+                k_side = str((kmeta or {}).get("side") or (km[0] if km else ""))
+                if km and (k_side == side or (k_side == "space" and self._space_active_side == side)):
                     active_by_finger[km[1]] = last_code
             f_local = (15.0, 7.5, 0.0, -7.5, -14.5) if side == "left" else (-15.0, -7.5, 0.0, 7.5, 14.5)
             side_key = "L" if side == "left" else "R"
@@ -1671,34 +2546,40 @@ class RigSimulation:
             sx, sy, scnt = 0.0, 0.0, 0
             for fi in range(5):
                 if active_by_finger[fi] is not None:
-                    akx, aky = get_keycap_stage_pos(self.desk_kb_quad, active_by_finger[fi], side)
+                    akx, aky = get_keycap_stage_pos(self.desk_kb_quad, active_by_finger[fi], side, desk_keys=self.desk_keys)
                     sx += akx - f_local[fi]
                     sy += aky
                     scnt += 1
             if scnt > 0:
-                if side == "left":
-                    palm_x = _clamp(sx / scnt, kb_min_x - 6.0, self.mid_x + 42.0)
-                else:
-                    palm_x = _clamp(sx / scnt, self.mid_x - 16.0, kb_max_x + 6.0)
-                palm_y = _clamp(sy / scnt, kb_min_y - 4.0, kb_max_y + 12.0)
+                # Shared IK contract (#13): zero edge-key clamp dead zone across full 104-key deck
+                palm_x = _clamp(sx / scnt, kb_min_x - 28.0, kb_max_x + 28.0)
+                palm_y = _clamp(sy / scnt, kb_min_y - 24.0, kb_max_y + 20.0)
             any_active = scnt > 0
             flist = self.fingers[side]
             for fi in range(5):
                 f = flist[fi]
                 act = active_by_finger[fi]
+                was_active = bool(f.get("active", False))
                 if act is not None:
-                    kx, ky = get_keycap_stage_pos(self.desk_kb_quad, act, side)
+                    kx, ky = get_keycap_stage_pos(self.desk_kb_quad, act, side, desk_keys=self.desk_keys)
                 else:
-                    dx, dy = get_keycap_stage_pos(self.desk_kb_quad, HOME_FINGER_KEYS[side][fi], side)
-                    kx = dx + (palm_x + f_local[fi] - dx) * 0.86
-                    ky = dy + (palm_y + rest_y_off[fi] - dy) * 0.86
+                    dx, dy = get_keycap_stage_pos(self.desk_kb_quad, home_map[side][fi], side, desk_keys=self.desk_keys)
+                    idle_blend = 0.94 if any_active else 0.28
+                    kx = dx + (palm_x + f_local[fi] - dx) * idle_blend
+                    ky = dy + (palm_y + rest_y_off[fi] - dy) * idle_blend
                 is_press = act is not None
                 lift_tgt = 1.0 if (not is_press and any_active) else 0.0
-                f["x"] = _exp_blend(float(f["x"]), kx, safe_dt, 0.036)
-                f["y"] = _exp_blend(float(f["y"]), ky, safe_dt, 0.036)
-                f["press"] = _exp_blend(float(f["press"]), 1.0 if is_press else 0.0, safe_dt, 0.024 if is_press else 0.055)
+                pos_tau = (1.0 / 46.0) if is_press else (1.0 / 28.0)
+                press_tau = (1.0 / 58.0) if is_press else (1.0 / 22.0)
+                f["x"] = _exp_blend(float(f["x"]), kx, safe_dt, pos_tau)
+                f["y"] = _exp_blend(float(f["y"]), ky, safe_dt, pos_tau)
+                f["press"] = _exp_blend(float(f["press"]), 1.0 if is_press else 0.0, safe_dt, press_tau)
                 f["lift"] = _exp_blend(float(f["lift"]), lift_tgt, safe_dt, 0.05)
-                f["code"] = act or HOME_FINGER_KEYS[side][fi]
+                if is_press and not was_active:
+                    f["impulse"] = 1.0
+                else:
+                    f["impulse"] = float(f.get("impulse", 0.0)) * math.exp(-safe_dt * 16.0)
+                f["code"] = act or home_map[side][fi]
                 f["active"] = is_press
 
     def _step_arms(
@@ -1740,88 +2621,84 @@ class RigSimulation:
             if (self.typing_posture_mix > 0.02 or (self.is_hybrid_v6 and (effective_left_down or effective_right_down))) and not self.compact_perch and self.reach_mix < 0.35 and self.bug_phase != "slap":
                 l_pts, r_pts = [], []
                 for c in self.extended_pressed_codes:
-                    km = DESK_KEY_BY_CODE.get(c)
+                    km = self._desk_key_by_code.get(c) or DESK_KEY_BY_CODE.get(c)
                     if not km:
                         continue
                     s_name = km.get("side")
                     if s_name == "right" or (s_name == "space" and self._space_active_side == "right"):
-                        r_pts.append(get_keycap_stage_pos(self.desk_kb_quad, c, "right"))
+                        r_pts.append(get_keycap_stage_pos(self.desk_kb_quad, c, "right", desk_keys=self.desk_keys))
                     else:
-                        l_pts.append(get_keycap_stage_pos(self.desk_kb_quad, c, "left"))
+                        l_pts.append(get_keycap_stage_pos(self.desk_kb_quad, c, "left", desk_keys=self.desk_keys))
                 if self.is_hybrid_v6:
-                    l_x_lo, l_x_hi = kb_min_x - 6.0, mid_x + 42.0
-                    r_x_lo, r_x_hi = mid_x - 16.0, kb_max_x + 6.0
-                    kb_y_lo, kb_y_hi = kb_min_y - 2.0, kb_max_y + 2.0
+                    # Ergonomic Bongo-Cat comfort zones: both hands stay neatly under their shoulders (zero cross-body lunge / sleeve shear)
+                    rest_lx = float(arm_l_meta.get("tipRest", l_idle)[0])
+                    rest_ly = float(arm_l_meta.get("tipRest", l_idle)[1])
+                    rest_rx = float(arm_r_meta.get("tipRest", r_idle)[0])
+                    rest_ry = float(arm_r_meta.get("tipRest", r_idle)[1])
+
+                    def _comfort_zone(side_k: str, kx: float, ky: float, rx0: float, ry0: float) -> list[float]:
+                        # Direct 1:1 keycap tracking inside ergonomic sleeve bounds (zero tanh undershoot)
+                        rdx = kx - rx0
+                        rdy = ky - ry0
+                        dx = _clamp(rdx, -128.0, 204.0) if side_k == "L" else _clamp(rdx, -125.0, 128.0)
+                        dy = _clamp(rdy, -14.0, 74.0)
+                        return [rx0 + dx, ry0 + dy]
+
                     if l_pts:
                         lx = sum(p[0] for p in l_pts) / len(l_pts)
                         ly = sum(p[1] for p in l_pts) / len(l_pts)
-                        l_goal = [_clamp(lx, l_x_lo, l_x_hi), _clamp(ly, kb_y_lo, kb_y_hi)]
+                        l_goal = _comfort_zone("L", lx, ly, rest_lx, rest_ly)
                     elif self._left_key_target is not None and (self.t < self.left_tap_hold_until or self.t < self._left_linger_until):
-                        l_goal = [_clamp(self._left_key_target[0], l_x_lo, l_x_hi), _clamp(self._left_key_target[1], kb_y_lo, kb_y_hi)]
+                        l_goal = _comfort_zone("L", self._left_key_target[0], self._left_key_target[1], rest_lx, rest_ly)
                     else:
-                        l_goal = [_clamp(float(l_home[0]), l_x_lo, l_x_hi), _clamp(float(l_home[1]), kb_y_lo, kb_y_hi)]
+                        l_goal = [rest_lx + 8.0, rest_ly]
                     if r_pts:
                         rx = sum(p[0] for p in r_pts) / len(r_pts)
                         ry = sum(p[1] for p in r_pts) / len(r_pts)
-                        r_goal = [_clamp(rx, r_x_lo, r_x_hi), _clamp(ry, kb_y_lo, kb_y_hi)]
+                        r_goal = _comfort_zone("R", rx, ry, rest_rx, rest_ry)
                     elif self._right_key_target is not None and (self.t < self.right_tap_hold_until or self.t < self._right_linger_until):
-                        r_goal = [_clamp(self._right_key_target[0], r_x_lo, r_x_hi), _clamp(self._right_key_target[1], kb_y_lo, kb_y_hi)]
+                        r_goal = _comfort_zone("R", self._right_key_target[0], self._right_key_target[1], rest_rx, rest_ry)
                     else:
-                        r_goal = [_clamp(float(r_home[0]), r_x_lo, r_x_hi), _clamp(float(r_home[1]), kb_y_lo, kb_y_hi)]
+                        r_goal = [rest_rx - 8.0, rest_ry]
                     m_tp = self.typing_posture_mix
-                    m_l = 1.0 if effective_left_down else m_tp
-                    m_r = 1.0 if effective_right_down else m_tp
+                    # Hover slightly above keycap; active finger-dip bend presses individual fingertip flush onto keycap
+                    l_dy = -4.0 + 2.0 * self._tap_depth_l
+                    r_dy = -4.0 + 2.0 * self._tap_depth_r
                     if effective_left_down:
-                        dist_xl = abs(l_goal[0] - self._left_hand_target[0])
-                        arc_l = _clamp((dist_xl - 16.0) / 48.0, 0.0, 1.0)
-                        arrive_l = 1.0 - _clamp((dist_xl - 12.0) / 28.0, 0.0, 1.0)
-                        press_l = max(self.left_tap_pulse, 0.85 if self.left_down else 0.0)
-                        l_dip = 11.0 * self.left_tap_pulse + 4.0 * (1.0 - self.left_tap_pulse) * (1.0 if self.left_down else 0.0)
-                        l_dy = -5.5 - 6.0 * arc_l + arrive_l * max(l_dip, 8.5 * press_l if self.left_tap_pulse > 0.25 else l_dip)
-                        is_ctr_l = bool(self._left_tap_code in CENTER_HIGHLIGHT_CODES)
-                        tilt_l = (-6.5 if is_ctr_l else -4.8) * arrive_l * press_l
-                        self._left_center_reach = 1.0 if is_ctr_l else 0.0
+                        tilt_l = -2.5 * self._tap_depth_l
+                        self._left_center_reach = 0.0
                     else:
-                        l_dy = -5.5
                         self._left_center_reach = 0.0
                     if effective_right_down:
-                        dist_xr = abs(r_goal[0] - self._right_hand_target[0])
-                        arc_r = _clamp((dist_xr - 16.0) / 48.0, 0.0, 1.0)
-                        arrive_r = 1.0 - _clamp((dist_xr - 12.0) / 28.0, 0.0, 1.0)
-                        press_r = max(self.right_tap_pulse, 0.85 if self.right_down else 0.0)
-                        r_dip = 11.0 * self.right_tap_pulse + 4.0 * (1.0 - self.right_tap_pulse) * (1.0 if self.right_down else 0.0)
-                        r_dy = -5.5 - 6.0 * arc_r + arrive_r * max(r_dip, 8.5 * press_r if self.right_tap_pulse > 0.25 else r_dip)
-                        is_ctr_r = bool(self._right_tap_code in CENTER_HIGHLIGHT_CODES)
-                        tilt_r = (6.5 if is_ctr_r else 4.8) * arrive_r * press_r
-                        self._right_center_reach = 1.0 if is_ctr_r else 0.0
+                        tilt_r = 2.5 * self._tap_depth_r
+                        self._right_center_reach = 0.0
                     else:
-                        r_dy = -5.5
                         self._right_center_reach = 0.0
                     target_l = [
-                        target_l[0] + (l_goal[0] - target_l[0]) * m_l,
-                        target_l[1] + (l_goal[1] + l_dy - target_l[1]) * m_l,
+                        target_l[0] + (l_goal[0] - target_l[0]) * m_tp,
+                        target_l[1] + (l_goal[1] + l_dy - target_l[1]) * m_tp,
                     ]
                     target_r = [
-                        target_r[0] + (r_goal[0] - target_r[0]) * m_r,
-                        target_r[1] + (r_goal[1] + r_dy - target_r[1]) * m_r,
+                        target_r[0] + (r_goal[0] - target_r[0]) * m_tp,
+                        target_r[1] + (r_goal[1] + r_dy - target_r[1]) * m_tp,
                     ]
                 else:
-                    kb_y_lo = kb_min_y - 4.0
-                    kb_y_hi = kb_max_y + 10.0
+                    kb_y_lo = kb_min_y - 16.0
+                    kb_y_hi = kb_max_y + 20.0
                     kb_y_off = 12.0
                     tap_amp = 5.0
                     if l_pts:
-                        lx = sum(p[0] for p in l_pts) / len(l_pts) - 4.0
+                        lx = sum(p[0] for p in l_pts) / len(l_pts) - 2.0
                         ly = sum(p[1] for p in l_pts) / len(l_pts) + kb_y_off
-                        l_goal = [_clamp(lx, kb_min_x - 8.0, mid_x - 18.0), _clamp(ly, kb_y_lo, kb_y_hi)]
+                        l_goal = [_clamp(lx, kb_min_x - 24.0, kb_max_x + 24.0), _clamp(ly, kb_y_lo, kb_y_hi)]
                     else:
-                        l_goal = [_clamp(float(l_home[0]), kb_min_x - 8.0, mid_x - 18.0), _clamp(float(l_home[1]), kb_y_lo, kb_y_hi)]
+                        l_goal = [_clamp(float(l_home[0]), kb_min_x - 24.0, kb_max_x + 24.0), _clamp(float(l_home[1]), kb_y_lo, kb_y_hi)]
                     if r_pts:
-                        rx = sum(p[0] for p in r_pts) / len(r_pts) + 4.0
+                        rx = sum(p[0] for p in r_pts) / len(r_pts) + 2.0
                         ry = sum(p[1] for p in r_pts) / len(r_pts) + kb_y_off
-                        r_goal = [_clamp(rx, mid_x + 18.0, kb_max_x + 8.0), _clamp(ry, kb_y_lo, kb_y_hi)]
+                        r_goal = [_clamp(rx, kb_min_x - 24.0, kb_max_x + 24.0), _clamp(ry, kb_y_lo, kb_y_hi)]
                     else:
-                        r_goal = [_clamp(float(r_home[0]), mid_x + 18.0, kb_max_x + 8.0), _clamp(float(r_home[1]), kb_y_lo, kb_y_hi)]
+                        r_goal = [_clamp(float(r_home[0]), kb_min_x - 24.0, kb_max_x + 24.0), _clamp(float(r_home[1]), kb_y_lo, kb_y_hi)]
                     m_tp = self.typing_posture_mix
                     target_l = [
                         target_l[0] + (l_goal[0] - target_l[0]) * m_tp,
@@ -1976,8 +2853,15 @@ class RigSimulation:
                         target_l = [mid_x - 56.0, 765.0 - 25.0 * bell]
                         target_r = [mid_x + 56.0, 765.0 - 25.0 * bell]
                     elif arm_mode == "peek":
-                        target_l = [342.0, 745.0 - 80.0 * bell]
-                        target_r = [682.0, 745.0 - 80.0 * bell]
+                        if self.is_hybrid_v6:
+                            # Keep v6 arms grounded on the desk instead of detaching hands above shoulders
+                            target_l = [float(l_idle[0]) + 4.0 * bell, float(l_idle[1]) - 6.0 * bell]
+                            target_r = [float(r_idle[0]) - 4.0 * bell, float(r_idle[1]) - 6.0 * bell]
+                            tilt_l = 3.0 * bell
+                            tilt_r = -3.0 * bell
+                        else:
+                            target_l = [342.0, 745.0 - 80.0 * bell]
+                            target_r = [682.0, 745.0 - 80.0 * bell]
                     elif arm_mode == "music_bob":
                         bop_l = max(0.0, math.sin(self.t * 7.2)) * 20.0 * bell
                         bop_r = max(0.0, -math.sin(self.t * 7.2)) * 20.0 * bell
@@ -1998,8 +2882,8 @@ class RigSimulation:
             tilt_r += 16.0 * cf
 
         if self.is_hybrid_v6:
-            tau_l = 0.022 if effective_left_down else 0.11
-            tau_r = 0.022 if effective_right_down else 0.11
+            tau_l = 0.085 if effective_left_down else 0.16
+            tau_r = 0.085 if effective_right_down else 0.16
         else:
             tau_l = 0.055 if effective_left_down else 0.13
             tau_r = 0.055 if effective_right_down else 0.13
@@ -2009,15 +2893,14 @@ class RigSimulation:
         self._right_hand_target[1] = _exp_blend(self._right_hand_target[1], target_r[1], safe_dt, tau_r)
 
         self._tap_depth_l = _exp_blend(
-            self._tap_depth_l, 1.0 if effective_left_down else 0.0, safe_dt, 0.045
+            self._tap_depth_l, 1.0 if effective_left_down else 0.0, safe_dt, 0.028 if effective_left_down else 0.075
         )
         self._tap_depth_r = _exp_blend(
-            self._tap_depth_r, 1.0 if effective_right_down else 0.0, safe_dt, 0.045
+            self._tap_depth_r, 1.0 if effective_right_down else 0.0, safe_dt, 0.028 if effective_right_down else 0.075
         )
 
         reach_blend = _clamp(max(self.typing_posture_mix, self.reach_mix, idle_gesture_env), 0.0, 1.0)
-        is_chibi = self.manifest.get("skin") == "small-chibi"
-        lean_y = (24.0 if is_chibi else 20.0) * self.typing_posture_mix
+        lean_y = 20.0 * self.typing_posture_mix
         sh_off_l = (
             body_tx + (self._left_hand_target[0] - mid_x) * 0.07 * self.typing_posture_mix,
             body_ty + lean_y,
@@ -2146,6 +3029,11 @@ class RigSimulation:
         safe_dt = max(0.001, min(0.05, float(dt)))
         self.t += safe_dt
 
+        # T13: Keep typing activity timestamp fresh while keys are physically held so long holds (>0.55s / >3s)
+        # never auto-release posture or trigger proximity chase mid-hold (_last_key_down_t stays edge-based for streaks).
+        if self.extended_pressed_codes or self.left_down or self.right_down:
+            self.last_typing_at = self.t
+
         # Advance startup entrance choreography if active
         if self._entrance_active:
             self.entrance_elapsed += safe_dt
@@ -2161,6 +3049,27 @@ class RigSimulation:
         if self.fish_phase != "none":
             self.fish_elapsed += safe_dt
             self._sync_fish_feast_state(trigger_events=True)
+        if self.fish_crumbs:
+            kept_crumbs: list[dict[str, Any]] = []
+            for cr in self.fish_crumbs:
+                life = float(cr.get("life", 0.0)) - safe_dt
+                if life <= 0.0:
+                    continue
+                vy = float(cr.get("vy", 0.0)) + 260.0 * safe_dt
+                kept_crumbs.append({
+                    "x": float(cr["x"]) + float(cr.get("vx", 0.0)) * safe_dt,
+                    "y": float(cr["y"]) + vy * safe_dt,
+                    "vx": float(cr.get("vx", 0.0)) * max(0.0, 1.0 - safe_dt * 1.4),
+                    "vy": vy,
+                    "r": float(cr.get("r", 2.8)),
+                    "life": life,
+                })
+            self.fish_crumbs = kept_crumbs
+        if self._stroke_energy > 0.0:
+            self._stroke_energy = max(0.0, self._stroke_energy - safe_dt * 0.45)
+            self.purr_level = min(1.0, self._stroke_energy * 0.55)
+        elif self.purr_level > 0.0:
+            self.purr_level = 0.0
 
         # Advance active idle micro-action
         if self.idle_action != "none":
@@ -2213,7 +3122,10 @@ class RigSimulation:
             and (not reach_target_active)
             and (not dizzy_active)
             and (self.idle_action == "none")
-            and ((self.t - self.last_typing_at) < 3.0)
+            and (
+                bool(self.left_down or self.right_down or self.extended_pressed_codes)
+                or (self.t - self.last_typing_at) < 3.0
+            )
             and not (
                 self.mouse_tracking
                 and (self.t < self.mouse_active_until)
@@ -2221,7 +3133,7 @@ class RigSimulation:
                 and not (self.left_down or self.t < self.left_tap_hold_until)
             )
         )
-        tp_tau_up = 0.025 if self.is_hybrid_v6 else 0.055
+        tp_tau_up = 0.095 if self.is_hybrid_v6 else 0.055
         self.typing_posture_mix = _exp_blend(self.typing_posture_mix, 1.0 if posture_on else 0.0, safe_dt, tp_tau_up if posture_on else 0.28)
         self.typing_focus_mix = _exp_blend(self.typing_focus_mix, 1.0 if posture_on else 0.0, safe_dt, 0.18 if posture_on else 0.35)
         raw_side_bias = (
@@ -2237,16 +3149,40 @@ class RigSimulation:
             gaze_y = max(-1.0, min(1.0, (self.bug_y - 240.0) / 160.0))
         elif self.idle_action == "catch_star":
             p_cs = self.idle_action_progress
-            sx_cs = 344.0 + math.cos(p_cs * math.pi * 1.35) * 64.0
-            sy_cs = 232.0 - math.sin(p_cs * math.pi) * 56.0
+            sx_cs, sy_cs = _catch_star_pos_sim(p_cs)
             gaze_x = _clamp((sx_cs - 512.0) / 260.0, -1.0, 1.0)
-            gaze_y = _clamp((sy_cs - 330.0) / 220.0, -1.0, 1.0)
+            gaze_y = _clamp((sy_cs - 330.0) / 240.0, -1.0, 1.0)
+            if p_cs >= _CS_CATCH_P and not self._catch_star_caught:
+                self._catch_star_caught = True
+                self.happy_until = max(self.happy_until, self.t + 1.8)
+                self._apply_spring_impulse({"ahoge": 0.95, "hair": 0.7, "tail": 0.85, "sitBounce": 0.95, "ear": 0.9})
+                self.spawn_sparkles(sx_cs, sy_cs, count=10, speed=58.0)
         elif self.idle_action == "count_stars":
             gaze_x = 0.15 + (0.58 - 0.15) * self.idle_action_progress
             gaze_y = -0.82
         elif idle_pose.get("look_scan"):
-            gaze_x = math.sin(self.idle_action_progress * math.pi * 2.5) * 0.88
-            gaze_y = math.cos(self.idle_action_progress * math.pi * 2.0) * 0.22
+            # Explicit multi-phase look: left -> hold -> sweep -> right -> return center
+            p_la = self.idle_action_progress
+            if p_la < 0.24:
+                gaze_x = -0.92 * (p_la / 0.24)
+            elif p_la < _LA_LEFT_END_P:
+                gaze_x = -0.92
+            elif p_la < _LA_RIGHT_START_P:
+                u_sw = (p_la - _LA_LEFT_END_P) / max(0.01, _LA_RIGHT_START_P - _LA_LEFT_END_P)
+                gaze_x = -0.92 + 1.84 * (u_sw * u_sw * (3.0 - 2.0 * u_sw))
+            elif p_la < _LA_RETURN_START_P:
+                gaze_x = 0.92
+            else:
+                u_rt = (p_la - _LA_RETURN_START_P) / max(0.01, 1.0 - _LA_RETURN_START_P)
+                gaze_x = 0.92 * (1.0 - u_rt * u_rt * (3.0 - 2.0 * u_rt))
+            gaze_y = -0.06 * math.sin(p_la * math.pi * 2.0)
+        elif self.idle_action == "play_tail" and self.idle_action_progress >= _PT_RELEASE_P:
+            if not self._play_tail_freed:
+                self._play_tail_freed = True
+                self.tail_wag_boost_until = max(self.tail_wag_boost_until, self.t + 2.2)
+                self._apply_spring_impulse({"ahoge": 0.72, "hair": 0.62, "tail": 1.0, "sitBounce": 0.70, "ear": 0.85})
+                self.spawn_sparkles(self.anchor_tail[0], self.anchor_tail[1], count=8, speed=52.0)
+            gaze_x, gaze_y = 0.92, 0.28
         elif "gaze" in idle_pose:
             gx_i, gy_i = idle_pose["gaze"]
             gaze_x, gaze_y = float(gx_i), float(gy_i)
@@ -2270,23 +3206,52 @@ class RigSimulation:
         self.look_y += (gaze_y - self.look_y) * look_blend
 
         # Decay tap pulses & drag inertia
-        self.left_tap_pulse = max(0.0, self.left_tap_pulse - safe_dt * 6.5)
-        self.right_tap_pulse = max(0.0, self.right_tap_pulse - safe_dt * 6.5)
+        self.left_tap_pulse = max(0.0, self.left_tap_pulse - safe_dt * 5.0)
+        self.right_tap_pulse = max(0.0, self.right_tap_pulse - safe_dt * 5.0)
         if self.t >= self._drag_active_until:
             self._drag_vel_x = _exp_blend(self._drag_vel_x, 0.0, safe_dt, 0.09)
             self._drag_vel_y = _exp_blend(self._drag_vel_y, 0.0, safe_dt, 0.09)
 
-        # Idle 28s cozy lounge transition & automatic micro-action scheduler
+        # Idle 28s cozy lounge transition, A9 waist-slump timer (25s->55s), & automatic micro-action scheduler
         idle_sec = self.t - self.last_activity_at
-        cozy_idle = idle_sec >= self.IDLE_LOUNGE_SEC
+        if self.idle_action == "shift_posture":
+            p_sp = self.idle_action_progress
+            if p_sp < _SP_WIGGLE_START_P:
+                self.slouch_factor = self._slouch_rise_start_val
+            elif p_sp < _SP_WIGGLE_END_P:
+                u_sp = (p_sp - _SP_WIGGLE_START_P) / max(0.01, _SP_WIGGLE_END_P - _SP_WIGGLE_START_P)
+                ease_sp = u_sp * u_sp * (3.0 - 2.0 * u_sp)
+                self.slouch_factor = self._slouch_rise_start_val * (1.0 - ease_sp)
+            else:
+                self.slouch_factor = 0.0
+                self._slouch_reset_at = self.t
+        elif (
+            self.typing_mix > 0.05
+            or self.squeezed
+            or self.roaming_away
+            or dizzy_active
+            or chase_active
+            or self.bug_phase != "none"
+            or self.fish_phase != "none"
+            or self.cute_fists_mix > 0.05
+            or (self.t - max(self.last_activity_at, self._slouch_reset_at)) < _SLOUCH_START_SEC
+        ):
+            self.slouch_factor = _exp_blend(self.slouch_factor, 0.0, safe_dt, 0.14)
+        else:
+            slouch_idle_sec = self.t - max(self.last_activity_at, self._slouch_reset_at)
+            slouch_tgt = _clamp((slouch_idle_sec - _SLOUCH_START_SEC) / max(1.0, _SLOUCH_FULL_SEC - _SLOUCH_START_SEC), 0.0, 1.0)
+            self.slouch_factor = _exp_blend(self.slouch_factor, slouch_tgt, safe_dt, 0.35)
+        cozy_idle = (self.t - self.last_activity_at) >= self.IDLE_LOUNGE_SEC
         if cozy_idle and not self._was_cozy_idle and not self.focus_mode and self.t >= self.whisper_until:
-            self.set_whisper("呼噜呼噜~ 好安静喵，本猫靠在椅背打个盹喵 🌙", 3.4, "cozy")
+            self.set_whisper(self._tr("呼噜呼噜~ 好安静喵，本猫靠在椅背打个盹喵 🌙", "Purr... so quiet nya, leaning back for a tiny nap 🌙"), 3.4, "cozy")
         self._was_cozy_idle = cozy_idle
         if self.expression_override != "auto" and self.t > self.expression_until:
             self.expression_override = "auto"
 
         if (
-            not self.focus_mode
+            not self.reduced_motion
+            and not self.focus_mode
+            and not self.roaming_away
             and self.idle_action == "none"
             and idle_sec >= 6.5
             and not self._entrance_active
@@ -2307,6 +3272,9 @@ class RigSimulation:
         headpat_active = self.t < self.headpat_until
         belly_pet_active = self.t < self.belly_pet_until
         tail_pet_active = self.t < self.tail_pet_until
+        idle_pose_happy = bool(idle_pose.get("happy")) and not (
+            self.idle_action == "catch_star" and self.idle_action_progress < _CS_CATCH_P
+        )
         happy_active = (
             headpat_active
             or belly_pet_active
@@ -2315,7 +3283,7 @@ class RigSimulation:
             or self.expression_override in ("happy", "starry")
             or self.bug_phase == "victory"
             or self.goodnight_phase in ("recap", "lantern_wave")
-            or bool(idle_pose.get("happy"))
+            or idle_pose_happy
         )
 
         # Smooth crossfade state machine (~220ms settle)
@@ -2323,7 +3291,91 @@ class RigSimulation:
         self.happy_mix = _exp_blend(self.happy_mix, target_happy, safe_dt, 0.075)
         self.cozy_mix = _exp_blend(self.cozy_mix, 1.0 if cozy_active else 0.0, safe_dt, 0.095)
         cute_fists_active = (self.t < self.cute_fists_until) and not dizzy_active
-        self.cute_fists_mix = _exp_blend(self.cute_fists_mix, 1.0 if cute_fists_active else 0.0, safe_dt, 0.075)
+        if cute_fists_active != self._cf_tr_target and not self._cf_tr_active:
+            self._cf_tr_active = True
+            self._cf_tr_target = cute_fists_active
+            self._cf_tr_elapsed = 0.0
+            self._cf_tr_swapped = False
+        elif cute_fists_active != self._cf_tr_target and self._cf_tr_active:
+            self._cf_tr_target = cute_fists_active
+            self._cf_tr_elapsed = 0.0
+            self._cf_tr_swapped = False
+        if self._cf_tr_active:
+            rig_cls = (ACTION_TRANSITIONS.get("transitionClasses") or {}).get("rig_to_rig") or {}
+            ant_cf = max(0.05, float(rig_cls.get("anticipationMs") or 90) / 1000.0)
+            ovr_cf = max(0.09, float(rig_cls.get("overshootMs") or 190) / 1000.0)
+            sq_in_cf = rig_cls.get("squashIn") or [1.05, 0.93]
+            sq_pk_cf = rig_cls.get("squashPeak") or [0.96, 1.05]
+            self._cf_tr_elapsed += safe_dt
+            if self._cf_tr_elapsed < ant_cf:
+                u = self._cf_tr_elapsed / ant_cf
+                ease = u * u
+                self._cf_squash_x = 1.0 + (float(sq_in_cf[0]) - 1.0) * ease
+                self._cf_squash_y = 1.0 + (float(sq_in_cf[1]) - 1.0) * ease
+            else:
+                if not self._cf_tr_swapped:
+                    self._cf_tr_swapped = True
+                    self.cute_fists_mix = 1.0 if self._cf_tr_target else 0.0
+                    self._apply_spring_impulse({"ahoge": 0.65, "hair": 0.45, "tail": 0.5, "sitBounce": 0.6, "ear": 0.6})
+                    if self._cf_tr_target:
+                        self._spawn_transition_vfx("heart")
+                u = _clamp((self._cf_tr_elapsed - ant_cf) / ovr_cf, 0.0, 1.0)
+                decay = (1.0 - u) * (1.0 - u)
+                wave = math.cos(u * math.pi * 1.5)
+                self._cf_squash_x = 1.0 + (float(sq_pk_cf[0]) - 1.0) * decay * wave
+                self._cf_squash_y = 1.0 + (float(sq_pk_cf[1]) - 1.0) * decay * wave
+                if u >= 1.0:
+                    self._cf_tr_active = False
+                    self._cf_squash_x = 1.0
+                    self._cf_squash_y = 1.0
+        else:
+            self._cf_squash_x = 1.0
+            self._cf_squash_y = 1.0
+            self.cute_fists_mix = 1.0 if cute_fists_active else 0.0
+
+        # Step outfit_switch 200ms subtle squat + blink quick-swap (zero flash curtain)
+        if self._outfit_tr_active:
+            os_cls = (ACTION_TRANSITIONS.get("transitionClasses") or {}).get("outfit_switch") or {}
+            ant_os = max(0.05, float(os_cls.get("anticipationMs") or 85) / 1000.0)
+            ovr_os = max(0.06, float(os_cls.get("overshootMs") or 115) / 1000.0)
+            sq_in_os = os_cls.get("squashIn") or [1.05, 0.94]
+            sq_pk_os = os_cls.get("squashPeak") or [0.97, 1.03]
+            self._outfit_tr_elapsed += safe_dt
+            if self._outfit_tr_elapsed < ant_os:
+                u = self._outfit_tr_elapsed / ant_os
+                ease = u * u
+                self._outfit_squash_x = 1.0 + (float(sq_in_os[0]) - 1.0) * ease
+                self._outfit_squash_y = 1.0 + (float(sq_in_os[1]) - 1.0) * ease
+                self._outfit_blink_val = u
+            else:
+                if not self._outfit_tr_swapped:
+                    self._outfit_tr_swapped = True
+                    cb = self._outfit_tr_callback
+                    self._outfit_tr_callback = None
+                    if callable(cb):
+                        cb()
+                    self._apply_spring_impulse({"ahoge": 0.45, "hair": 0.40, "tail": 0.42, "sitBounce": 0.48, "ear": 0.42})
+                u = _clamp((self._outfit_tr_elapsed - ant_os) / ovr_os, 0.0, 1.0)
+                decay = (1.0 - u) * (1.0 - u)
+                self._outfit_squash_x = 1.0 + (float(sq_pk_os[0]) - 1.0) * decay
+                self._outfit_squash_y = 1.0 + (float(sq_pk_os[1]) - 1.0) * decay
+                self._outfit_blink_val = max(0.0, 1.0 - u * 1.35)
+                if u >= 1.0:
+                    self._outfit_tr_active = False
+                    self._outfit_squash_x = 1.0
+                    self._outfit_squash_y = 1.0
+                    self._outfit_blink_val = 0.0
+        else:
+            self._outfit_squash_x = 1.0
+            self._outfit_squash_y = 1.0
+            self._outfit_blink_val = 0.0
+
+        # Step debug A -> B dwell sequencer (in-memory preview only)
+        if self._debug_seq is not None and not self._debug_seq["switched"]:
+            self._debug_seq["elapsed"] += safe_dt
+            if self._debug_seq["elapsed"] >= self._debug_seq["dwell_sec"]:
+                self._debug_seq["switched"] = True
+                self.start_debug_action(self._debug_seq["to_id"])
 
         target_blush = 0.35
         if headpat_active or belly_pet_active or tail_pet_active or (self.t < self.ear_blush_until):
@@ -2371,21 +3423,25 @@ class RigSimulation:
             idle_prog=self.idle_action_progress,
         )
 
-        # Auto ear twitch + harmonic/noise drift
-        if self.t >= self.next_twitch_at:
-            self.twitch_start = self.t
-            self.twitch_side = "left" if random.random() < 0.5 else "right"
-            self.next_twitch_at = self.t + 3.4 + random.random() * 3.0
-        twitch_el = self.t - self.twitch_start
-        ear_drift = fbm_noise(self.t * 0.85, seed=13.7) * 1.4
-        ear_l_deg = ear_drift
-        ear_r_deg = -ear_drift * 0.85
-        if 0.0 <= twitch_el < 0.28:
-            tw = math.sin((twitch_el / 0.28) * math.pi) * 6.2
-            if self.twitch_side == "left":
-                ear_l_deg -= tw
-            else:
-                ear_r_deg += tw
+        # Auto ear twitch + harmonic/noise drift (suppressed in reduced_motion mode)
+        if self.reduced_motion:
+            ear_l_deg = 0.0
+            ear_r_deg = 0.0
+        else:
+            if self.t >= self.next_twitch_at:
+                self.twitch_start = self.t
+                self.twitch_side = "left" if random.random() < 0.5 else "right"
+                self.next_twitch_at = self.t + 3.4 + random.random() * 3.0
+            twitch_el = self.t - self.twitch_start
+            ear_drift = fbm_noise(self.t * 0.85, seed=13.7) * 1.4
+            ear_l_deg = ear_drift
+            ear_r_deg = -ear_drift * 0.85
+            if 0.0 <= twitch_el < 0.28:
+                tw = math.sin((twitch_el / 0.28) * math.pi) * 6.2
+                if self.twitch_side == "left":
+                    ear_l_deg -= tw
+                else:
+                    ear_r_deg += tw
         if self.cute_fists_mix > 0.05:
             ear_l_deg -= 2.2 * self.cute_fists_mix * math.sin(self.t * 8.0)
             ear_r_deg += 2.2 * self.cute_fists_mix * math.sin(self.t * 8.0)
@@ -2398,11 +3454,22 @@ class RigSimulation:
             ear_l_deg += 5.5 + radar
             ear_r_deg -= 5.5 - radar
 
-        # Clean expired sparkles, trails, bubbles & 5s keypress window
+        # Clean expired sparkles, transition particles, trails, bubbles & 5s keypress window
         for i in range(len(self.sparkles) - 1, -1, -1):
             self.sparkles[i].age += safe_dt
             if self.sparkles[i].age >= self.sparkles[i].dur:
                 self.sparkles.pop(i)
+        for i in range(len(self.transition_particles) - 1, -1, -1):
+            tp = self.transition_particles[i]
+            tp["age"] = float(tp["age"]) + safe_dt
+            if tp["age"] >= float(tp["dur"]):
+                self.transition_particles.pop(i)
+                continue
+            tp["x"] = float(tp["x"]) + float(tp["vx"]) * safe_dt
+            tp["y"] = float(tp["y"]) + float(tp["vy"]) * safe_dt
+            damp_k = 0.35 if tp.get("kind") == "wink_text" else 2.2
+            tp["vx"] = float(tp["vx"]) * max(0.0, 1.0 - safe_dt * damp_k)
+            tp["rot"] = float(tp["rot"]) + safe_dt * 2.4
         self.trails = [
             tr
             for tr in self.trails
@@ -2413,34 +3480,68 @@ class RigSimulation:
         ]
         cutoff_5s = self.t - 5.0
         self._key_press_timestamps = [ts for ts in self._key_press_timestamps if ts >= cutoff_5s]
+        cutoff_cpm = self.t - _CPM_WINDOW_SEC
+        self._cpm_timestamps = [ts for ts in self._cpm_timestamps if ts >= cutoff_cpm]
 
-        # Multi-frequency harmonic + fBm breathing & organic posture
+        # Multi-frequency harmonic + fBm breathing & organic posture (calm under reduced_motion)
         b_freq = 2.15
         breath = (
-            0.72 * math.sin(self.t * b_freq)
-            + 0.18 * math.sin(self.t * b_freq * 2.0 + 0.55)
-            + 0.14 * fbm_noise(self.t * 0.45, seed=1.3)
+            0.0
+            if self.reduced_motion
+            else (
+                0.72 * math.sin(self.t * b_freq)
+                + 0.18 * math.sin(self.t * b_freq * 2.0 + 0.55)
+                + 0.14 * fbm_noise(self.t * 0.45, seed=1.3)
+            )
         )
         chair_y = self.chair_bounce_spring.pos * 0.18 + breath * 1.4
-        body_y = breath * 2.2 + self.chair_bounce_spring.pos * 0.22
+        body_y = breath * 2.2 + self.chair_bounce_spring.pos * 0.22 + self.slouch_factor * 18.0
         if self.idle_action == "stretch_yawn":
             body_y -= 9.5 * ia_env_cur
+        elif self.idle_action == "catch_star" and 0.40 <= self.idle_action_progress <= 0.78:
+            body_y -= 11.0 * math.sin(((self.idle_action_progress - 0.40) / 0.38) * math.pi)
+        elif self.idle_action == "play_tail" and self.idle_action_progress >= _PT_RELEASE_P:
+            up_p = (self.idle_action_progress - _PT_RELEASE_P) / max(0.01, 1.0 - _PT_RELEASE_P)
+            body_y -= 7.5 * math.exp(-up_p * 5.0) * math.sin(up_p * math.pi * 2.5)
         body_x = self.look_x * 3.2 + self.hip_sway * 0.85
         if idle_pose.get("posture_shift"):
-            body_x += math.sin(self.idle_action_progress * math.pi * 2.0) * 10.0
+            p_ps = self.idle_action_progress
+            if _SP_WIGGLE_START_P <= p_ps <= _SP_WIGGLE_END_P:
+                u_w = (p_ps - _SP_WIGGLE_START_P) / max(0.01, _SP_WIGGLE_END_P - _SP_WIGGLE_START_P)
+                body_x += math.sin(u_w * math.pi * 4.0) * 12.0 * math.sin(u_w * math.pi)
+                body_y -= math.sin(u_w * math.pi) * 8.0
 
         head_sway = (
-            math.sin(self.t * 1.35) * (1.2 if cozy_active else 0.45)
-            + fbm_noise(self.t * 0.55, seed=7.1) * 0.85
-        ) * (1.0 - 0.65 * self.typing_focus_mix)
+            0.0
+            if self.reduced_motion
+            else (
+                math.sin(self.t * 1.35) * (1.2 if cozy_active else 0.45)
+                + fbm_noise(self.t * 0.55, seed=7.1) * 0.85
+            ) * (1.0 - 0.65 * self.typing_focus_mix)
+        )
         typing_head_tilt = _clamp(self.typing_gaze_smooth_x * 11.25, -0.9, 0.9)
         head_rot_deg = (
             self.look_x * 2.5 * (1.0 - self.typing_focus_mix)
             + typing_head_tilt * self.typing_focus_mix
             + head_sway
+            + self.slouch_factor * 6.0
         )
-        if "head_tilt_deg" in idle_pose:
+        if self.idle_action == "peek_master":
+            # Sequential: head tilt FIRST (0..0.45), hold tilt through wink (0.45..0.85), relax (0.85..1.0)
+            p_pm = self.idle_action_progress
+            if p_pm < _PM_WINK_START_P:
+                u_t = p_pm / max(0.01, _PM_WINK_START_P)
+                tilt_env = u_t * u_t * (3.0 - 2.0 * u_t)
+            elif p_pm < _PM_WINK_END_P:
+                tilt_env = 1.0
+            else:
+                u_r = (p_pm - _PM_WINK_END_P) / max(0.01, 1.0 - _PM_WINK_END_P)
+                tilt_env = 1.0 - u_r * u_r * (3.0 - 2.0 * u_r)
+            head_rot_deg += 11.5 * tilt_env
+        elif "head_tilt_deg" in idle_pose:
             head_rot_deg += float(idle_pose["head_tilt_deg"]) * math.sin(self.idle_action_progress * math.pi) * 0.7
+        if idle_pose.get("look_scan"):
+            head_rot_deg += self.look_x * 6.5
         if idle_pose.get("music_bob"):
             head_rot_deg += math.sin(self.t * 7.2) * 4.5
             body_y += abs(math.sin(self.t * 7.2)) * 2.4
@@ -2452,7 +3553,7 @@ class RigSimulation:
         else:
             head_tx_extra = 5.0 * ia_env_cur if self.idle_action == "chin_rest" else (-4.0 * ia_env_cur if self.idle_action == "peek_master" else 0.0)
             head_ty_extra = 3.0 * ia_env_cur if self.idle_action == "chin_rest" else (3.5 * ia_env_cur if self.idle_action == "peek_master" else 0.0)
-            head_ty_extra += 3.0 * self.typing_focus_mix
+            head_ty_extra += 3.0 * self.typing_focus_mix + self.slouch_factor * 10.0
         if dizzy_active:
             head_rot_deg += math.sin(self.t * 16.0) * 4.5
         head_rot_deg = _clamp(head_rot_deg, -9.5, 9.5)
@@ -2461,6 +3562,9 @@ class RigSimulation:
         head_ty = body_y * 0.70 + _clamp(self.look_y * 3.2 + head_ty_extra, -5.0, 7.0)
         self._last_head_tx = head_tx
         self._last_head_ty = head_ty
+        self._last_head_rot_deg = head_rot_deg
+        self._last_body_tx = body_x
+        self._last_body_ty = body_y
 
         # 2D head velocity & acceleration driving 2D hair physics
         head_vx = (head_tx - self._prev_head_tx) / safe_dt
@@ -2508,11 +3612,19 @@ class RigSimulation:
         typing_calm = 1.0 - 0.68 * self.typing_focus_mix
         pat_wave = math.sin(self.t * 14.0) * 4.5 if headpat_active else 0.0
         breeze_x = (
-            math.sin(self.t * 1.15) * 1.8
-            + math.sin(self.t * 2.35 + 1.1) * 0.75
-            + fbm_noise(self.t * 0.52, seed=23.4) * 1.15
-        ) * typing_calm
-        breeze_y = (math.cos(self.t * 1.6 + 0.4) * 0.65 + breath * 0.55) * typing_calm
+            0.0
+            if self.reduced_motion
+            else (
+                math.sin(self.t * 1.15) * 1.8
+                + math.sin(self.t * 2.35 + 1.1) * 0.75
+                + fbm_noise(self.t * 0.52, seed=23.4) * 1.15
+            ) * typing_calm
+        )
+        breeze_y = (
+            0.0
+            if self.reduced_motion
+            else (math.cos(self.t * 1.6 + 0.4) * 0.65 + breath * 0.55) * typing_calm
+        )
         sub_dt = min(0.025, safe_dt) * 0.5
         hair_chains_out: dict[str, list[list[float]]] = {}
         for cname, (cnt, base_k, zeta, drag_f) in self._hair_chain_specs.items():
@@ -2553,12 +3665,14 @@ class RigSimulation:
                     px_prev, py_prev = nx, ny
             hair_chains_out[cname] = [[round(n[0], 3), round(n[1], 3)] for n in nodes]
 
-        # Squash & stretch spring (volume-preserving bounce)
+        # Squash & stretch spring (volume-preserving bounce) + 4-beat transition squash
         drag_lean = _clamp(self._drag_vel_y * 0.00004, -0.06, 0.06)
         self.squash_x_spring.step(-drag_lean * 0.75, 190.0, 11.5, safe_dt)
         self.squash_y_spring.step(drag_lean, 190.0, 11.5, safe_dt)
-        squash_x = round(_clamp(1.0 + self.squash_x_spring.pos, 0.82, 1.18), 4)
-        squash_y = round(_clamp(1.0 + self.squash_y_spring.pos, 0.82, 1.18), 4)
+        squash_x = round(_clamp((1.0 + self.squash_x_spring.pos) * self._pose_tr_squash_x * self._cf_squash_x * self._outfit_squash_x, 0.78, 1.22), 4)
+        squash_y = round(_clamp((1.0 + self.squash_y_spring.pos) * self._pose_tr_squash_y * self._cf_squash_y * self._outfit_squash_y, 0.78, 1.22), 4)
+        self._last_squash_x = squash_x
+        self._last_squash_y = squash_y
 
         self.chair_bounce_spring.step(0.0, 115.0, 8.2, safe_dt)
         self.belly_spring.step(0.0, 145.0, 9.5, safe_dt)
@@ -2625,9 +3739,12 @@ class RigSimulation:
         if abs(arm_r_wiggle) > 1e-4:
             right_arm_pose["elbow_deg"] = _clamp(right_arm_pose["elbow_deg"] + arm_r_wiggle * 0.35, -68.0, 68.0)
             right_arm_pose["wrist_deg"] = _clamp(right_arm_pose["wrist_deg"] + arm_r_wiggle * 0.55, -40.0, 40.0)
-        for k in EXTENDED_KEYS:
+        for k in self.desk_keys:
             c = k["code"]
-            held = c in self.extended_pressed_codes
+            click_active = self.t < self._clicked_key_until.get(c, -1.0)
+            if not click_active and c in self._clicked_key_until:
+                self._clicked_key_until.pop(c, None)
+            held = (c in self.extended_pressed_codes) or click_active
             side_k = k["side"]
             active_side_k = self._space_active_side if side_k == "space" else ("right" if side_k == "right" else "left")
             tap_hold_ok = (
@@ -2642,19 +3759,10 @@ class RigSimulation:
                 self._key_press_start.pop(c, None)
                 continue
             if is_active:
-                if self.is_hybrid_v6 and not self.compact_perch:
-                    kx, ky = get_keycap_stage_pos(self.desk_kb_quad, c, active_side_k)
-                    hx, hy = self._right_hand_target if active_side_k == "right" else self._left_hand_target
-                    d_key = math.hypot(hx - kx, hy - ky)
-                    contact = 1.0 if d_key <= 14.0 else _clamp((34.0 - d_key) / 20.0, 0.0, 1.0)
-                    if held and (self.t - self._key_press_start.get(c, self.t)) >= 0.14:
-                        contact = max(contact, 0.75)
-                    tgt_a = contact
-                else:
-                    tgt_a = 1.0
+                tgt_a = 1.0
             else:
                 tgt_a = 0.0
-            nxt_a = _exp_blend(prev_a, tgt_a, safe_dt, 0.018 if tgt_a > prev_a else 0.065)
+            nxt_a = _exp_blend(prev_a, tgt_a, safe_dt, 0.022 if tgt_a > prev_a else 0.075)
             if nxt_a < 0.005 and not is_active:
                 self.key_press_anim.pop(c, None)
                 self._key_press_start.pop(c, None)
@@ -2684,15 +3792,46 @@ class RigSimulation:
         }
 
         idle_gesture_l, idle_gesture_r = _get_idle_gesture_arm_mask(self.idle_action, gesture_env, self.compact_perch)
-        wink_r = 0.90 * ia_env_cur if idle_pose.get("wink_r") else 0.0
+        if self.idle_action == "peek_master":
+            p_pm = self.idle_action_progress
+            if _PM_WINK_START_P <= p_pm <= _PM_WINK_END_P:
+                u_in = min(1.0, (p_pm - _PM_WINK_START_P) / 0.08)
+                u_out = min(1.0, (_PM_WINK_END_P - p_pm) / 0.08)
+                wink_r = 0.96 * min(u_in, u_out)
+                if not self._peek_wink_spawned:
+                    self._peek_wink_spawned = True
+                    if self._active_action_pose_key == "pose_peek_wink" or self._has_action_sprite("pose_peek_wink"):
+                        # Measured outer lash tip of pose_peek_wink.webp (#48): (548.0, 296.0)
+                        ex, ey = 562.0, 288.0
+                    else:
+                        eye_ap = (self.manifest.get("eyeAperture") or {}).get("R") or {}
+                        ex = float(eye_ap.get("cx", 554.0)) + 28.0
+                        ey = float(eye_ap.get("cy", 296.0)) - 12.0
+                    self.transition_particles.append({
+                        "kind": "wink_text",
+                        "text": "wink~~~",
+                        "x": ex,
+                        "y": ey,
+                        "vx": 152.0,
+                        "vy": -36.0,
+                        "size": 14.0,
+                        "rot": 0.0,
+                        "dur": _PM_WINK_DUR_SEC,
+                        "age": 0.0,
+                        "rgb": (236, 72, 153),
+                    })
+            else:
+                wink_r = 0.0
+        else:
+            wink_r = 0.90 * ia_env_cur if idle_pose.get("wink_r") else 0.0
 
-        w_blink = _clamp(max(blink_mix, wink_r), 0.0, 1.0)
         w_happy = _clamp(self.happy_mix if not dizzy_active else 0.0, 0.0, 1.0)
+        night_sleepy_floor = 0.0 if (w_happy > 0.35 or headpat_active or belly_pet_active or tail_pet_active) else 0.75
         w_sleepy = _clamp(
             max(
-                self.cozy_mix,
+                0.0 if (w_happy > 0.55 and not idle_pose.get("cozy")) else self.cozy_mix,
                 ia_env_cur if self.idle_action == "desk_doze" else 0.0,
-                0.75 if (scene_mode == "night" and self.typing_mix < 0.2) else 0.0,
+                night_sleepy_floor if (scene_mode == "night" and self.typing_mix < 0.2) else 0.0,
             ),
             0.0,
             1.0,
@@ -2723,13 +3862,49 @@ class RigSimulation:
             0.0,
             1.0,
         )
+        # Single-winner base expression swapped under blink mask (50ms close -> binary swap -> 90ms open)
+        want_base_expr = ""
+        if w_happy >= 0.5:
+            want_base_expr = "expr_happy_purr"
+        elif w_sleepy >= 0.5:
+            want_base_expr = "expr_sleepy"
+        elif w_comfort >= 0.5:
+            want_base_expr = "expr_comfort"
+        elif w_curious >= 0.5:
+            want_base_expr = "expr_curious"
+        elif w_focus >= 0.5:
+            want_base_expr = "expr_focus"
+        eb_cls = (ACTION_TRANSITIONS.get("transitionClasses") or {}).get("expression_blink") or {}
+        eb_close = max(0.03, float(eb_cls.get("closeMs") or 50) / 1000.0)
+        eb_open = max(0.04, float(eb_cls.get("openMs") or 90) / 1000.0)
+        if want_base_expr != (self._expr_blink_target if self._expr_blink_active else self._committed_base_expr):
+            self._expr_blink_active = True
+            self._expr_blink_target = want_base_expr
+            self._expr_blink_elapsed = 0.0
+            self._expr_blink_swapped = False
+        expr_blink_override = 0.0
+        if self._expr_blink_active:
+            self._expr_blink_elapsed += safe_dt
+            if self._expr_blink_elapsed < eb_close:
+                expr_blink_override = self._expr_blink_elapsed / eb_close
+            else:
+                if not self._expr_blink_swapped:
+                    self._expr_blink_swapped = True
+                    self._committed_base_expr = self._expr_blink_target
+                u_op = (self._expr_blink_elapsed - eb_close) / eb_open
+                if u_op >= 1.0:
+                    self._expr_blink_active = False
+                    expr_blink_override = 0.0
+                else:
+                    expr_blink_override = max(0.0, 1.0 - u_op)
+        w_blink = _clamp(max(blink_mix, wink_r, expr_blink_override, self._pose_tr_blink_val, self._outfit_blink_val), 0.0, 1.0)
         expr_weights: dict[str, float] = {
             "expr_blink": round(w_blink, 4),
-            "expr_happy_purr": round(w_happy, 4),
-            "expr_focus": round(w_focus, 4),
-            "expr_curious": round(w_curious, 4),
-            "expr_comfort": round(w_comfort, 4),
-            "expr_sleepy": round(w_sleepy, 4),
+            "expr_happy_purr": 1.0 if self._committed_base_expr == "expr_happy_purr" else 0.0,
+            "expr_focus": 1.0 if self._committed_base_expr == "expr_focus" else 0.0,
+            "expr_curious": 1.0 if self._committed_base_expr == "expr_curious" else 0.0,
+            "expr_comfort": 1.0 if self._committed_base_expr == "expr_comfort" else 0.0,
+            "expr_sleepy": 1.0 if self._committed_base_expr == "expr_sleepy" else 0.0,
         }
 
         walking_in = self.cat_visible and abs(self.entrance_offset_x) > 1.5
@@ -2748,14 +3923,17 @@ class RigSimulation:
             and (self.t - self._last_right_typing_at) > 0.35
             and (self.t < self.mouse_active_until)
         )
-        self.mouse_grab_mix = _exp_blend(
-            self.mouse_grab_mix,
-            1.0 if mouse_want else 0.0,
-            safe_dt,
-            0.09 if mouse_want else 0.14,
-        )
-        tgt_sw_x = _clamp(self.look_x * 22.0, -22.0, 22.0) if self.mouse_tracking else 0.0
-        tgt_sw_y = _clamp(self.look_y * 9.5, -9.5, 9.5) if self.mouse_tracking else 0.0
+        # Binary midpoint handoff at 0.5 along lean/reach ramp so arms/mouse never double-expose
+        ramp_rate = (1.0 / 0.18) if mouse_want else (1.0 / 0.22)
+        if mouse_want:
+            self._mouse_grab_prog = min(1.0, self._mouse_grab_prog + safe_dt * ramp_rate)
+        else:
+            self._mouse_grab_prog = max(0.0, self._mouse_grab_prog - safe_dt * ramp_rate)
+        self.mouse_grab_mix = 1.0 if self._mouse_grab_prog >= 0.5 else 0.0
+        idle_wave_x = math.sin(self.t * 1.65) * 9.0 if (mouse_want and abs(self.look_x) < 0.12) else 0.0
+        idle_wave_y = math.sin(self.t * 3.30) * 3.5 if (mouse_want and abs(self.look_y) < 0.12) else 0.0
+        tgt_sw_x = _clamp(self.look_x * 28.0 + idle_wave_x, -28.0, 28.0) if self.mouse_tracking else 0.0
+        tgt_sw_y = _clamp(self.look_y * 14.0 + idle_wave_y, -14.0, 14.0) if self.mouse_tracking else 0.0
         self._mouse_prev_sweep_x = self.mouse_sweep_x
         self._mouse_prev_sweep_y = self.mouse_sweep_y
         self.mouse_sweep_x = _exp_blend(self.mouse_sweep_x, tgt_sw_x, safe_dt, 0.075)
@@ -2796,6 +3974,125 @@ class RigSimulation:
             "pose_cute_fists": round(w_cute_fists, 4),
         }
         active_pose = max(pose_weights.items(), key=lambda kv: kv[1])[0] if any(v > 0.01 for v in pose_weights.values()) else None
+
+        target_action_pose: str | None = None
+        debug_pose_forced = False
+        if self.debug_preview_active and self._debug_forced_action:
+            dkind, dval = self._resolve_debug_id(self._debug_forced_action)
+            if dkind == "pose":
+                target_action_pose = dval
+                debug_pose_forced = True
+        pose_blocked = (not debug_pose_forced) and (
+            (not self.is_hybrid_v6)
+            or (not self.cat_visible)
+            or self.roaming_away
+            or self.squeezed
+            or self.compact_perch
+            or walking_in
+            or self.t < self.dizzy_until
+            or self.t < self.chase_until
+            or self.cute_fists_mix > 0.12
+            or self.bug_phase != "none"
+            or self.fish_phase != "none"
+            or effective_left_down
+            or effective_right_down
+            or (self.t - self.last_typing_at) < 0.75
+            or self.mouse_grab_mix > 0.25
+        )
+        if not pose_blocked and not debug_pose_forced:
+            if self.goodnight_phase == "recap":
+                target_action_pose = ACTION_FRAME_FOR_EVENT.get("goodnight_wave")
+            elif self.goodnight_phase == "lantern_wave":
+                target_action_pose = ACTION_FRAME_FOR_EVENT.get("goodnight_sleep")
+            elif self.idle_action != "none":
+                target_action_pose = self._resolve_idle_action_pose_key()
+            elif self.t < self.event_pose_until and self.event_pose_key:
+                target_action_pose = self.event_pose_key
+            elif self.slouch_factor >= _SLOUCH_POSE_THRESH and self._has_action_sprite("pose_slouch"):
+                target_action_pose = "pose_slouch"
+            elif cozy_idle:
+                target_action_pose = ACTION_FRAME_FOR_EVENT.get("idle_lounge")
+        # 4-beat transition state machine (anticipation -> binary peak_swap -> overshoot -> settle)
+        # Never mixes desk rig + pose_*.webp or pose A + pose B at intermediate alpha.
+        desired_pose = target_action_pose if (not pose_blocked and target_action_pose) else None
+        if self._pose_tr_phase == "idle":
+            if desired_pose != self._active_action_pose_key:
+                self._start_pose_transition(desired_pose)
+        elif desired_pose != self._pose_tr_to:
+            self._start_pose_transition(desired_pose)
+
+        tr_progress = 0.0
+        if self._pose_tr_phase != "idle":
+            self._pose_tr_elapsed += safe_dt
+            ant_d = self._pose_tr_ant_dur
+            ovr_d = self._pose_tr_ovr_dur
+            set_d = self._pose_tr_settle_dur
+            tot_d = max(0.05, ant_d + ovr_d + set_d)
+            tr_progress = _clamp(self._pose_tr_elapsed / tot_d, 0.0, 1.0)
+            if self._pose_tr_elapsed < ant_d:
+                self._pose_tr_phase = "anticipation"
+                u = self._pose_tr_elapsed / ant_d
+                ease = u * u * (3.0 - 2.0 * u)
+                self._pose_tr_squash_x = 1.0 + (self._pose_tr_squash_in[0] - 1.0) * ease
+                self._pose_tr_squash_y = 1.0 + (self._pose_tr_squash_in[1] - 1.0) * ease
+                self._pose_tr_dx = self._pose_tr_offset_in[0] * ease
+                self._pose_tr_dy = self._pose_tr_offset_in[1] * ease
+                self._pose_tr_rot_deg = self._pose_tr_rot_in * ease
+                self._pose_tr_blink_val = ease if self._pose_tr_blink_mask else 0.0
+            else:
+                if not self._pose_tr_swapped:
+                    self._pose_tr_swapped = True
+                    self._active_action_pose_key = self._pose_tr_to
+                    self.action_pose_mix = 1.0 if self._pose_tr_to else 0.0
+                    self._apply_spring_impulse(self._pose_tr_spring_imp)
+                    self._spawn_transition_vfx(self._pose_tr_vfx, dir_x=(1.0 if self._pose_tr_offset_in[0] > 0 else (-1.0 if self._pose_tr_offset_in[0] < 0 else 0.0)))
+                el_after = self._pose_tr_elapsed - ant_d
+                if el_after < ovr_d:
+                    self._pose_tr_phase = "overshoot"
+                    u = el_after / ovr_d
+                    decay = (1.0 - u) * (1.0 - u)
+                    wave = math.cos(u * math.pi * 1.4)
+                    self._pose_tr_squash_x = 1.0 + (self._pose_tr_squash_peak[0] - 1.0) * decay * wave
+                    self._pose_tr_squash_y = 1.0 + (self._pose_tr_squash_peak[1] - 1.0) * decay * wave
+                    self._pose_tr_dx = self._pose_tr_offset_in[0] * (1.0 - u) * -0.25
+                    self._pose_tr_dy = self._pose_tr_offset_in[1] * (1.0 - u) * -0.35
+                    self._pose_tr_rot_deg = self._pose_tr_rot_in * (1.0 - u) * -0.3
+                    self._pose_tr_blink_val = max(0.0, 1.0 - u * 1.8) if self._pose_tr_blink_mask else 0.0
+                elif el_after < ovr_d + set_d:
+                    self._pose_tr_phase = "settle"
+                    u = (el_after - ovr_d) / max(0.01, set_d)
+                    rem = 1.0 - u
+                    self._pose_tr_squash_x = 1.0 + (self._pose_tr_squash_x - 1.0) * rem
+                    self._pose_tr_squash_y = 1.0 + (self._pose_tr_squash_y - 1.0) * rem
+                    self._pose_tr_dx *= rem
+                    self._pose_tr_dy *= rem
+                    self._pose_tr_rot_deg *= rem
+                    self._pose_tr_blink_val = 0.0
+                else:
+                    self._pose_tr_phase = "idle"
+                    self._pose_tr_squash_x = 1.0
+                    self._pose_tr_squash_y = 1.0
+                    self._pose_tr_dx = 0.0
+                    self._pose_tr_dy = 0.0
+                    self._pose_tr_rot_deg = 0.0
+                    self._pose_tr_blink_val = 0.0
+                    tr_progress = 1.0
+        else:
+            self.action_pose_mix = 1.0 if self._active_action_pose_key else 0.0
+            self._pose_tr_squash_x = 1.0
+            self._pose_tr_squash_y = 1.0
+            self._pose_tr_dx = 0.0
+            self._pose_tr_dy = 0.0
+            self._pose_tr_rot_deg = 0.0
+            self._pose_tr_blink_val = 0.0
+        # Keep rigid desk, keyboard, mouse, and chair strictly level (0 deg)!
+        # Character tilt/slouch/sway/bob is driven strictly through ArtMesh body/head parameters above.
+        idle_pose_dx = 0.0
+        idle_pose_dy = 0.0
+        idle_pose_rot = 0.0
+
+        # Binary invariant: never leave action_pose_mix in (0.05, 0.95)
+        self.action_pose_mix = 1.0 if self._active_action_pose_key else 0.0
 
         cubism_params: dict[str, float] = {
             "ParamAngleX": round(self.look_x * 26.0, 3),
@@ -2930,7 +4227,25 @@ class RigSimulation:
             "expr_weights": expr_weights,
             "pose_weights": pose_weights,
             "active_pose": active_pose,
-            "skin": str(self.manifest.get("skin") or ("grown-adult" if self.is_hybrid_v6 else "starry-modest")),
+            "action_pose_key": self._active_action_pose_key if self.action_pose_mix >= 0.5 else None,
+            "action_pose_mix": round(self.action_pose_mix, 4),
+            "pose_tr_dx": round(self._pose_tr_dx + idle_pose_dx, 2),
+            "pose_tr_dy": round(self._pose_tr_dy + idle_pose_dy, 2),
+            "pose_tr_rot_deg": round(self._pose_tr_rot_deg + idle_pose_rot, 3),
+            "slouch_factor": round(self.slouch_factor, 4),
+            "outfit_curtain_alpha": 0.0,
+            "transition_particles": [dict(tp) for tp in self.transition_particles],
+            "transition_telemetry": {
+                "phase": self._pose_tr_phase,
+                "kind": self._pose_tr_class,
+                "from_id": self._pose_tr_from or "idle",
+                "to_id": self._pose_tr_to or "idle",
+                "progress": round(tr_progress, 3),
+                "time_scale": round(self.debug_time_scale, 3),
+                "preview_active": bool(self.debug_preview_active),
+            },
+            "roaming_away": bool(self.roaming_away),
+            "skin": str(self.manifest.get("skin") or "grown-adult"),
             "hairpin_bump": round(hairpin_bump, 4),
             "cheek_l_indent": round(cheek_l_indent, 4),
             "cheek_r_indent": round(cheek_r_indent, 4),
@@ -2946,7 +4261,11 @@ class RigSimulation:
             "mouse_sweep_y": round(self.mouse_sweep_y, 3),
             "mouse_tilt_deg": round(self.mouse_tilt_deg, 3),
             "mouse_click_flash": round(self.mouse_click_flash, 4),
+            "cpm": self.get_cpm(),
             "wpm": self.get_wpm(),
+            "peak_cpm": int(getattr(self, "peak_cpm", 0)),
+            "peak_wpm": self.peak_wpm,
+            "speed_unit": self.speed_unit,
             "keys_per_5s": self.get_keys_per_5s(),
             "center_reach_left": round(self._left_center_reach, 3),
             "center_reach_right": round(self._right_center_reach, 3),
@@ -2954,4 +4273,5 @@ class RigSimulation:
             "right_active_key": self._right_active_key_code if effective_right_down else None,
             "active_key_x_left": round(float(self._left_hand_target[0]), 2),
             "active_key_x_right": round(float(self._right_hand_target[0]), 2),
+            "reduced_motion": bool(self.reduced_motion),
         }

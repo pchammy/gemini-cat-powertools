@@ -1,10 +1,11 @@
-// Gemini Cat PowerTools v1.0.1 — WebGL2 ArtMesh + Cubism-Param Antigravity In-Page Gemini Cat (Gemini 娘) Overlay
+// Gemini Cat PowerTools v1.1.0 — WebGL2 ArtMesh + Cubism-Param Antigravity In-Page Gemini Cat (Gemini 娘) Overlay
 // Dual-canvas WebGL2/2D, 16 idle micro-actions, compact perch mode, lip-sync, drag inertia & squash-stretch, ZH/EN i18n.
 (function (root) {
   'use strict';
   let _part_ownerQuota;
+  let overlayBooted = false;
 
-  const OVERLAY_VERSION = '1.0.1';
+  const OVERLAY_VERSION = '1.1.0';
   const OVERLAY_THEME = 'light-starry';
   const DEFAULT_SCALE = 0.9;
   const MIN_SCALE = 0.35;
@@ -21,6 +22,7 @@
   const ROAM_BOX_SIZE = 252;
   const HOST_ID = 'gemini-cat-floating-root';
   const BOOT = root.__GEMINI_CAT_BOOTSTRAP__ || {};
+  const RPC_MODE = String(BOOT.rpcMode || '').trim();
   const API_BASE = String(
     BOOT.apiBase ||
     BOOT.sidecarBaseUrl ||
@@ -28,15 +30,34 @@
     root.__GEMINI_CAT_API_BASE__ ||
     ''
   ).replace(/\/+$/, '');
-  const API_TOKEN = String(BOOT.apiToken || BOOT.sidecarToken || '').trim();
+  const MEDIA_BASE = String(
+    BOOT.mediaBaseUrl ||
+    (API_BASE ? `${API_BASE}/media` : '')
+  ).replace(/\/+$/, '');
+  function resolveMediaUrl(rel) {
+    const clean = String(rel || '').replace(/^\/+/, '');
+    if (!clean) return '';
+    if (MEDIA_BASE) return `${MEDIA_BASE}/${clean}`;
+    return API_BASE ? `${API_BASE}/media/${clean}` : `./${clean}`;
+  }
+  // S2-client: never read/store sidecar auth tokens in isolated-bridge mode; host proxy attaches credentials server-side.
+  const API_TOKEN = RPC_MODE === 'isolated-bridge' ? '' : String(BOOT.apiToken || BOOT.sidecarToken || '').trim();
 
-  let _lastSwallowLogAt = 0;
+  const _swallowLogAt = new Map();
   function logSwallowed(scope, err) {
-    if (!root.__GCP_DEBUG__) return;
+    const key = String(scope || 'unknown');
     const now = Date.now();
-    if (now - _lastSwallowLogAt < 2000) return;
-    _lastSwallowLogAt = now;
-    try { console.debug(`[gemini-cat:${scope}]`, err); } catch (_ignored) {}
+    const prev = _swallowLogAt.get(key) || 0;
+    const minGap = root.__GCP_DEBUG__ ? 2000 : 15000;
+    if (now - prev < minGap) return;
+    _swallowLogAt.set(key, now);
+    try {
+      if (root.__GCP_DEBUG__) {
+        console.debug(`[gemini-cat:${key}]`, err);
+      } else if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[GeminiCat]', `[${key}]`, err);
+      }
+    } catch (_ignored) {}
   }
 
   try { root.__geminiCatOverlay?.dispose?.(); } catch (err) { logSwallowed('disposePrev', err); }
@@ -49,18 +70,100 @@
     return;
   }
 
-  const ATLAS_SRC = BOOT.atlasDataUrl || './gemini-cat-atlas.webp';
-  const PROPS = (BOOT.props && typeof BOOT.props === 'object') ? BOOT.props : {};
+  const pendingRpc = new Map();
+  let rpcSeq = 0;
+  function hasApiBridge() {
+    return RPC_MODE === 'isolated-bridge' || Boolean(API_BASE && typeof fetch === 'function');
+  }
+  function apiFetch(apiPath, opts = {}) {
+    const cleanPath = String(apiPath || '');
+    if (!cleanPath.startsWith('/api/') || cleanPath.includes('..')) {
+      return Promise.reject(new Error('Invalid API path'));
+    }
+    const method = String(opts.method || 'GET').toUpperCase();
+    const hasBody = opts.body !== undefined && opts.body !== null;
+    if (RPC_MODE === 'isolated-bridge') {
+      const reqId = `gcp_${++rpcSeq}_${Date.now()}`;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (pendingRpc.delete(reqId)) reject(new Error(`RPC timeout: ${cleanPath}`));
+        }, 15000);
+        pendingRpc.set(reqId, { resolve, reject, timer });
+        const bodyObj = hasBody
+          ? (typeof opts.body === 'string' ? (() => { try { return JSON.parse(opts.body); } catch (_err) { return undefined; } })() : opts.body)
+          : undefined;
+        postToHost({ type: 'api.request', reqId, method, path: cleanPath, ...(bodyObj !== undefined ? { body: bodyObj } : {}) });
+      });
+    }
+    if (!API_BASE || typeof fetch !== 'function') {
+      return Promise.reject(new Error('API bridge unavailable'));
+    }
+    const headers = {};
+    if (hasBody) headers['Content-Type'] = 'application/json';
+    if (API_TOKEN) headers['X-Sidecar-Token'] = API_TOKEN;
+    const fOpts = { method, headers };
+    if (hasBody) fOpts.body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+    return fetch(`${API_BASE}${cleanPath}`, fOpts);
+  }
+
+  const ATLAS_SRC = BOOT.atlasUrl || BOOT.atlasDataUrl || './gemini-cat-atlas.webp';
+  const PROPS = {
+    ...((BOOT.props && typeof BOOT.props === 'object') ? BOOT.props : {}),
+    ...((BOOT.propUrls && typeof BOOT.propUrls === 'object') ? BOOT.propUrls : {}),
+  };
   const SKINS = (BOOT.skins && typeof BOOT.skins === 'object') ? BOOT.skins : {};
   const INITIAL_STATE = BOOT.initialState || {};
   const INITIAL_EVENT = BOOT.initialEvent || null;
   const INITIAL_SUMMARY = BOOT.todaySummary || { taskCount: 0, totalTokens: 0, totalCostUsd: 0 };
   const INITIAL_STATS = BOOT.initialTypingStats || null;
   const INITIAL_AGENT_STATE = BOOT.initialAgentState || { state: 'idle', conversationId: null, toolName: null, detail: '' };
-  const INITIAL_QUOTA = BOOT.initialQuota || {};
+  function readQuotaFrac(slot) {
+    if (slot == null) return null;
+    if (typeof slot === 'number' && Number.isFinite(slot)) return clamp(slot, 0, 1);
+    if (typeof slot !== 'object') return null;
+    const raw = typeof slot.fraction === 'number'
+      ? slot.fraction
+      : (typeof slot.remainingFraction === 'number' ? slot.remainingFraction : null);
+    return raw != null && Number.isFinite(raw) ? clamp(raw, 0, 1) : null;
+  }
+  function unwrapQuotaPools(raw) {
+    if (!raw || typeof raw !== 'object') return {};
+    const src = (raw.pools && typeof raw.pools === 'object') ? raw.pools : raw;
+    const normGem = (obj) => {
+      if (!obj || typeof obj !== 'object') return null;
+      const f5 = readQuotaFrac(obj['5h']);
+      const fw = readQuotaFrac(obj.weekly);
+      if (f5 == null && fw == null) return null;
+      return {
+        '5h': f5 != null ? { ...(typeof obj['5h'] === 'object' ? obj['5h'] : {}), fraction: f5, remainingFraction: f5 } : null,
+        weekly: fw != null ? { ...(typeof obj.weekly === 'object' ? obj.weekly : {}), fraction: fw, remainingFraction: fw } : null,
+      };
+    };
+    const gem = normGem(src.gemini) || normGem(src);
+    return gem ? { ...src, gemini: gem } : { ...src };
+  }
+  // Semantic aliases for legacy atlas layer names (pose_left_tap = viewer-RIGHT arm + mouse; pose_right_tap = viewer-LEFT poised arm)
+  const POSE_SEMANTIC_ALIASES = Object.freeze({
+    rightArmMouseGrab: 'pose_left_tap',
+    leftArmPoised: 'pose_right_tap',
+  });
+  function resolvePoseSemanticName(name) {
+    return POSE_SEMANTIC_ALIASES[name] || name;
+  }
+  const INITIAL_QUOTA = unwrapQuotaPools(BOOT.initialQuota);
+  const INITIAL_LAST_RUN_USAGE = (BOOT.initialLastRunUsage && typeof BOOT.initialLastRunUsage === 'object') ? BOOT.initialLastRunUsage : null;
   const INITIAL_OWNER_STYLE = BOOT.initialOwnerStyle || null;
+  const INITIAL_ROADMAPS = BOOT.initialRoadmaps || null;
   const SHARED_RULES = (BOOT.sharedRules && typeof BOOT.sharedRules === 'object') ? BOOT.sharedRules : {};
+  const BOOT_I18N = (BOOT.i18n && typeof BOOT.i18n === 'object') ? BOOT.i18n : {};
   const SKIP_ENTRANCE_BOOT = Boolean(BOOT.skipEntrance);
+  const FORCE_ONBOARDING_BOOT = Boolean(BOOT.forceOnboarding);
+  const GCP_DEBUG_ENABLED = Boolean(BOOT.debug || BOOT.skipEntrance || root.__GCP_DEBUG__);
+  // Strict owner-machine gate for Action Debug Inspector: NEVER reuse GCP_DEBUG_ENABLED / BOOT.debug / __GCP_DEBUG__!
+  const BOOT_IS_OWNER_MACHINE = BOOT.isOwnerMachine === true;
+  let isOwnerMachine = false;
+  let _part_debug = null;
+  const ACTION_TRANSITIONS = (BOOT.actionTransitions && typeof BOOT.actionTransitions === 'object') ? BOOT.actionTransitions : null;
   const BUNDLE_HASH = BOOT.bundleHash || '';
   const MENU_SPEC = BOOT.menuSpec;
   try { delete root.__GEMINI_CAT_BOOTSTRAP__; } catch (err) { logSwallowed('clearBoot', err); }
@@ -68,7 +171,7 @@
   let activeManifest = MANIFEST;
   let activeLayers = MANIFEST.layers || {};
   let activeGeom = MANIFEST.geometry || {};
-  let DESK_KB_QUAD = activeGeom.deskKbQuad || [[128, 576], [336, 678], [298, 706], [102, 608]];
+  let DESK_KB_QUAD = activeGeom.deskKbQuad || [[318.0, 780.0], [654.0, 780.0], [667.0, 864.0], [305.0, 864.0]];
   let EYE_L = activeGeom.eyeLeftCenter || [423, 388];
   let EYE_R = activeGeom.eyeRightCenter || [570.5, 391];
   let EYE_RAD_L = activeGeom.eyeRadiiL || [32, 29];
@@ -104,24 +207,29 @@
 
   const MILESTONE_STAGES = [
     {
-      id: 4, age: '24', minTokens: 0,
+      id: 4, age: 'adult', minTokens: 0,
       nameKey: 'stage4Name', headScale: 1.0, torsoScale: 1.0, bodyScale: 1.0, overallScale: 1.0,
       ornament: 'star_ring', poiseFactor: 0.74,
     },
   ];
 
-  const COMPANION_RANKS = [
-    { rank: 1, minScore: 0, badge: '✦', zh: '星尘初遇', en: 'Stardust Sprout', accent: '#60a5fa' },
-    { rank: 2, minScore: 150_000, badge: '✧', zh: '星辉共振', en: 'Starlight Sync', accent: '#818cf8' },
-    { rank: 3, minScore: 600_000, badge: '★', zh: '极光协奏', en: 'Aurora Ensemble', accent: '#a855f7' },
-    { rank: 4, minScore: 2_000_000, badge: '❖', zh: '银河星咏', en: 'Galaxy Chanter', accent: '#ec4899' },
-    { rank: 5, minScore: 8_000_000, badge: '♕', zh: '苍穹星神', en: 'Celestial Sovereign', accent: '#f59e0b' },
-  ];
+  const _rankCfg = (SHARED_RULES.companionRanks && typeof SHARED_RULES.companionRanks === 'object') ? SHARED_RULES.companionRanks : {};
+  const COMPANION_RANKS = (Array.isArray(_rankCfg.tiers) && _rankCfg.tiers.length > 0)
+    ? _rankCfg.tiers
+    : [
+        { rank: 1, minScore: 0, badge: '✦', zh: '星尘初遇', en: 'Stardust Sprout', accent: '#60a5fa' },
+        { rank: 2, minScore: 150_000, badge: '✧', zh: '星辉共振', en: 'Starlight Sync', accent: '#818cf8' },
+        { rank: 3, minScore: 600_000, badge: '★', zh: '极光协奏', en: 'Aurora Ensemble', accent: '#a855f7' },
+        { rank: 4, minScore: 2_000_000, badge: '❖', zh: '银河星咏', en: 'Galaxy Chanter', accent: '#ec4899' },
+        { rank: 5, minScore: 8_000_000, badge: '♕', zh: '苍穹星神', en: 'Celestial Sovereign', accent: '#f59e0b' },
+      ];
+  const RANK_TOKEN_WEIGHT = Number(_rankCfg.tokenWeight) > 0 ? Number(_rankCfg.tokenWeight) : 1;
+  const RANK_KEYSTROKE_WEIGHT = Number(_rankCfg.keystrokeWeight) > 0 ? Number(_rankCfg.keystrokeWeight) : 40;
 
   function resolveCompanionRank(lifetimeTokens, totalKeystrokes = 0) {
     const tok = Math.max(0, Math.round(Number(lifetimeTokens) || 0));
     const keys = Math.max(0, Math.round(Number(totalKeystrokes) || 0));
-    const score = tok + keys * 40;
+    const score = tok * RANK_TOKEN_WEIGHT + keys * RANK_KEYSTROKE_WEIGHT;
     let curIdx = 0;
     for (let i = 0; i < COMPANION_RANKS.length; i++) {
       if (score >= COMPANION_RANKS[i].minScore) curIdx = i;
@@ -135,10 +243,7 @@
 
   const I18N = {
     zh: {
-      stage1Name: 'Lv.1 星尘幼猫 (9-10岁)',
-      stage2Name: 'Lv.2 星穹少女 (16岁)',
-      stage3Name: 'Lv.3 银河星咏 (24岁)',
-      stage4Name: 'Lv.4 银河星咏 (成年满阶)',
+      stage4Name: 'Lv.5 苍穹星神 (满阶)',
       statsTitle: '✦ 星穹英文字母统计',
       statsAria: '打开星穹英文字母统计',
       statsTitleFmt: '✦ 星穹英文字母统计（累计 {total} 字母 / 今日 {today} 字母）',
@@ -157,8 +262,11 @@
       lblTop: '最常用',
       subTopFmt: '{n} 次 ({pct}%)',
       noData: '暂无数据',
+      liveCpm: '⚡ 实时 CPM:',
+      peakCpm: '🏆 峰值 CPM:',
       liveWpm: '⚡ 实时 WPM:',
       peakWpm: '🏆 峰值 WPM:',
+      speedUnitToggleTip: '点击切换 WPM / CPM',
       tabChars: '英文字母',
       tabKeys: '物理按键',
       emptyStats: '输入英文或拼音打字即自动统计 A–Z ✨',
@@ -169,22 +277,30 @@
       resetDone: '已重置回右下角默认位置啦喵 ✨',
       gnTitle: '🌙 今日战绩 · 晚安喵',
       gnSubFmt: '{tasks} 任务 · {tok} tok · {usd}',
+      gnHighlightFocusFmt: '最长专注 {dur}',
+      gnHighlightCpmFmt: '峰值 {cpm} CPM',
+      gnHighlightWpmFmt: '峰值 {wpm} WPM',
+      gnHighlightFixesFmt: '拍扁 {n} 只 Bug',
+      focusBadge: '勿扰',
       pillAsleep: '🌙 晚安休眠中 · 点我唤醒喵',
       pillBrand: '✦ Gemini 娘',
       pillReady: '待命中',
       pillExpand: '展开',
       bugAlert: '! Bug',
       bugBonk: '啪叽!',
-      lockedWhisper: '已锁定 · 穿透开启 (Ctrl+Shift+T 解锁)',
-      unlockedWhisper: '已解锁 · 可左键拖动，设置菜单或重置按钮可调大小',
-      focusOnWhisper: '专注勿扰已开启 · 静默陪伴中 (Ctrl+Shift+D 退出)',
+      lockedWhisper: '已锁定 · 穿透开启 (Ctrl+Alt+Shift+T 解锁)',
+      unlockedWhisper: '已解锁 · 可左键拖动，右击打开菜单或重置按钮调大小',
+      rightClickHint: '右击打开菜单喵 ✨',
+      focusOnWhisper: '专注勿扰已开启 · 静默陪伴中 (Ctrl+Alt+Shift+D 退出)',
       focusOffWhisper: '专注勿扰已关闭 · 恢复日常互动喵 ✨',
       rankUpWhisper: '{badge} 羁绊晋升 Lv.{rank}「{title}」喵！无衰减永久累计 ✨',
       rankMaxLabel: '已满阶 · 永不衰减',
       rankNextFmt: '距下阶 {pct}% · 零衰减',
       scaleWhisper: '已切换尺寸为 {pct}% 喵 ✨',
-      skinAutoWhisper: '已切换随成长切换形态（Lv.1-2 Q版 / Lv.3-4 成年）喵 ✨',
       skinAdultWhisper: '已固定为成年星穹形态喵 ✨ 今天也要优雅写代码~',
+      outfitDressWhisper: '已换回经典星穹礼服喵 ✨',
+      outfitJkWhisper: '已换上星穹 JK 学院制服喵 ✨',
+      outfitJkPendingWhisper: '已换上星穹 JK 学院制服喵 ✨',
       entranceWalkWhisper: '喵呜~ 主人回来啦！本猫坐上电竞椅开工喵 ✨',
       unsqueezedWhisper: '呼喵~ 终于回到电竞椅上啦！伸个懒腰继续陪主人喵 ✨',
       fishFeastWhisper: '✨ 达成 {tier}M Token 星穹馈赠！星尘小鱼干从传送门送达啦喵 🐟♡',
@@ -200,7 +316,6 @@
       quotaBonusTitle: '✨ 官方发福利啦喵！',
       quotaNormalTitle: '✦ 额度回血啦喵！',
       quotaDefaultBody: '额度已经补满可以继续 Vibe Coding 啦喵 ✨',
-      stageGrowWhisper: '✨ 成长达成 {name}！本猫变得更可靠啦喵 ♡',
       todoCountFmt: '{n} 项待改',
       todoResolveTitle: '标记已改完',
       todoCloseTitle: '关闭（有新待办再提醒）',
@@ -227,13 +342,9 @@
       expHappyWhisper: '星星眼开心模式喵 ✨',
       expBlinkWhisper: '眯眼休息一下喵~',
       expCozyWhisper: '软乎乎小憩模式喵 🌙',
-      scaleWhisperFmt: '缩放 {pct}% 喵',
     },
     en: {
-      stage1Name: 'Lv.1 Stardust Kitten (Age 9-10)',
-      stage2Name: 'Lv.2 Starlight Teen (Age 16)',
-      stage3Name: 'Lv.3 Celestial Lady (Age 24)',
-      stage4Name: 'Lv.4 Galaxy Star-Chanter',
+      stage4Name: 'Lv.5 Celestial Sovereign',
       statsTitle: '✦ Starry Typing Stats',
       statsAria: 'Open Starry Typing Stats',
       statsTitleFmt: '✦ Starry Typing Stats (Total {total} / Today {today} letters)',
@@ -252,8 +363,11 @@
       lblTop: 'Top Key',
       subTopFmt: '{n} hits ({pct}%)',
       noData: 'No data yet',
+      liveCpm: '⚡ Live CPM:',
+      peakCpm: '🏆 Peak CPM:',
       liveWpm: '⚡ Live WPM:',
       peakWpm: '🏆 Peak WPM:',
+      speedUnitToggleTip: 'Click to switch WPM / CPM',
       tabChars: 'Letters A–Z',
       tabKeys: 'Physical Keys',
       emptyStats: 'Type English letters or Pinyin to track A–Z ✨',
@@ -264,22 +378,30 @@
       resetDone: 'Reset to default bottom-right position~ ✨',
       gnTitle: "🌙 Today's Recap · Goodnight",
       gnSubFmt: '{tasks} tasks · {tok} tok · {usd}',
+      gnHighlightFocusFmt: 'Longest focus {dur}',
+      gnHighlightCpmFmt: 'Peak {cpm} CPM',
+      gnHighlightWpmFmt: 'Peak {wpm} WPM',
+      gnHighlightFixesFmt: '{n} bugs swatted',
+      focusBadge: 'DND',
       pillAsleep: '🌙 Sleeping · Tap to wake',
       pillBrand: '✦ Gemini Cat',
       pillReady: 'Standby',
       pillExpand: 'Expand',
       bugAlert: '! Bug',
       bugBonk: 'Bonk!',
-      lockedWhisper: 'Locked · Click-through active (Ctrl+Shift+T to unlock)',
-      unlockedWhisper: 'Unlocked · Drag to move, resize in Settings or Reset button',
-      focusOnWhisper: 'Focus Mode (DND) ON · Quietly keeping company (Ctrl+Shift+D to exit)',
+      lockedWhisper: 'Locked · Click-through active (Ctrl+Alt+Shift+T to unlock)',
+      unlockedWhisper: 'Unlocked · Drag to move, right-click for menu or use Reset',
+      rightClickHint: 'Right-click for menu ✨',
+      focusOnWhisper: 'Focus Mode (DND) ON · Quietly keeping company (Ctrl+Alt+Shift+D to exit)',
       focusOffWhisper: 'Focus Mode OFF · Daily interactions restored ✨',
       rankUpWhisper: '{badge} Companion Rank Up: Lv.{rank} {title}! Permanent zero-decay progress ✨',
       rankMaxLabel: 'MAX · Zero decay',
       rankNextFmt: '{pct}% to next · Zero decay',
       scaleWhisper: 'Size set to {pct}% nya ✨',
-      skinAutoWhisper: 'Switched to Auto form by level (Lv.1-2 Chibi / Lv.3-4 Adult) ✨',
       skinAdultWhisper: 'Locked to Adult form~ Elegant coding mode ✨',
+      outfitDressWhisper: 'Switched back to Starry Dress nya ✨',
+      outfitJkWhisper: 'Switched to Starry JK uniform nya ✨',
+      outfitJkPendingWhisper: 'Switched to Starry JK uniform nya ✨',
       entranceWalkWhisper: 'Meow~ You are back! Hopping onto the gaming chair to help ✨',
       unsqueezedWhisper: 'Phew~ Back in the gaming chair! Stretching paws and ready ✨',
       fishFeastWhisper: '✨ {tier}M Token Milestone Feast! A starry dried fish arrived via portal 🐟♡',
@@ -295,7 +417,6 @@
       quotaBonusTitle: '✨ Bonus Quota Dropped!',
       quotaNormalTitle: '✦ Quota Restored!',
       quotaDefaultBody: 'Quota is topped up — ready to keep Vibe Coding ✨',
-      stageGrowWhisper: '✨ Evolved to {name}! Growing stronger beside you ♡',
       todoCountFmt: '{n} to fix',
       todoResolveTitle: 'Mark done',
       todoCloseTitle: 'Dismiss until new items arrive',
@@ -322,9 +443,36 @@
       expHappyWhisper: 'Starry happy eyes nya ✨',
       expBlinkWhisper: 'Resting my eyes for a sec nya~',
       expCozyWhisper: 'Extra cozy loaf mode nya 🌙',
-      scaleWhisperFmt: 'Scale {pct}% nya',
     },
   };
+  for (const loc of ['zh', 'en']) {
+    const ov = BOOT_I18N.overlay?.[loc];
+    if (ov && typeof ov === 'object') {
+      for (const [k, v] of Object.entries(ov)) {
+        if (typeof v === 'string' && v.length > 0 && I18N[loc][k] === undefined) I18N[loc][k] = v;
+        else if (typeof v === 'string' && v.length > 0) I18N[loc][k] = v;
+      }
+    }
+    const a11y = BOOT_I18N.a11y?.[loc];
+    if (a11y && typeof a11y === 'object') {
+      if (a11y.menuLabel) I18N[loc].menuAriaLabel = a11y.menuLabel;
+      if (a11y.panelLabel) I18N[loc].panelAriaLabel = a11y.panelLabel;
+      if (a11y.statsOpenAria) I18N[loc].statsAria = a11y.statsOpenAria;
+      if (a11y.statsCloseAria) I18N[loc].closeStats = a11y.statsCloseAria;
+    }
+    const wh = BOOT_I18N.whispers?.[loc];
+    if (wh && typeof wh === 'object') {
+      if (wh.adultSkin) I18N[loc].skinAdultWhisper = wh.adultSkin;
+      if (wh.noTaskRecord) I18N[loc].noTaskRecordWhisper = wh.noTaskRecord;
+      if (wh.resetPos) I18N[loc].resetDone = wh.resetPos;
+      if (wh.locked) I18N[loc].lockedWhisper = wh.locked;
+      if (wh.unlocked) I18N[loc].unlockedWhisper = wh.unlocked;
+      if (wh.rightClickHint) I18N[loc].rightClickHint = wh.rightClickHint;
+    }
+    const of = BOOT_I18N.outfits?.[loc];
+    if (of && of.starryJkPreviewNotice) I18N[loc].outfitJkPendingWhisper = of.starryJkPreviewNotice;
+    if (BOOT_I18N.brand?.[loc]) I18N[loc].pillBrand = `✦ ${BOOT_I18N.brand[loc]}`;
+  }
 
   const SQUEEZE_QUOTES_BY_LOCALE = {
     zh: [
@@ -341,148 +489,14 @@
 
   const AGE_ACTION_QUOTES = {
     zh: {
-      '9-10': {
+      default: {
         headpat: [
-          '呜喵~ 主人摸头好舒服呀！头顶小呆毛都翘起来啦 ✨',
-          '呼噜呼噜~ 被摸摸头感觉今天能多捉十只小鱼干喵 ♡',
-          '再多揉两下嘛~ 小幼猫最喜欢主人的掌心温度啦 🐾',
-        ],
-        bellyPet: [
-          '喵呀！！小肚肚超痒的啦… 幼猫肚皮只能轻点挠喵 ( >///< )',
-          '呜哇~ 软绵绵的小肚子被发现了！要卷成星尘糯米团子啦 🐾',
-          '呼噜~ 主人手好暖，摸着摸着小爪子都要缩起来睡着了喵 ♡',
-        ],
-        tailPet: [
-          '喵呜！尾巴尖痒痒的，别偷偷揪幼猫的小毛球啦 ( >///< )',
-          '尾巴摇成小陀螺啦喵~ 主人是不是很喜欢我呀 ✨',
-          '呜喵~ 小尾巴自己缠住主人手指了，不许松开哦 🐾',
-        ],
-        typingBurst: [
-          '哇啊！主人键盘哒哒哒飞起来啦，幼猫小爪差点跟不上咯 ✨',
-          '好厉害好厉害！本小猫全力晃蝴蝶结给主人加油喵 🎀',
-          '噼里啪啦好爽快！灵感星星都从键盘里蹦出来啦喵 🌟',
-        ],
-        cursorChase: [
-          '盯——发光小箭头别跑！幼猫超级大飞扑来啦 🐾',
-          '抓到你啦小光点！看我用星尘肉垫按住它喵 ✨',
-          '咻咻咻~ 鼠标跑得越快本小猫越兴奋呀！',
-        ],
-        composerRoam: [
-          '嘿咻！本小猫爬上来叼走这个词啦，看起来超厉害的喵 ✨',
-          '哇~ 这句话写得亮晶晶的！捧在手里仔细瞧一瞧喵 🐾',
-          '呜喵！幼猫巡逻队在输入框里发现一颗大星星词啦 ♡',
-        ],
-        cuteFists: [
-          '喵呜~ 双拳举高高！这样是不是超级可爱呀 (^ω^)♡',
-          '咕噜噜~ 握起小猫拳给主人发射十万伏特萌力喵 ✨',
-          '看本幼猫的招牌双拳撒娇！主人今天也要元气满满哦 🐾',
-        ],
-        mouseReact: [
-          '呀！桌上的小鼠标嗖一下飞过去啦，本猫手腕也跟着咻咻动 ✨',
-          '点点点~ 看到主人鼠标闪闪发光，小爪子也想一起点喵 🐾',
-          '哇哦，这记大甩尾好帅！小星鼠差点滑出星图垫啦~',
-        ],
-        taskComplete: [
-          '耶！完成啦喵~ 本轮用了 {tokens} Token（{dur}），主人最棒了 ✨',
-          '叮咚！{tokens} Token 顺利跑完（耗时 {dur}），快夸夸小幼猫嘛 ♡',
-          '哇呼~ {dur} 就搞定啦（{tokens} Token），本猫鼓掌拍拍爪 🐾',
-        ],
-        idleStretch: [
-          '哈欠~ 幼猫要伸个大大大懒腰，骨头咯吱咯吱变长啦 ☀️',
-          '咪呜~ 举高前爪伸直直！充完电又是活力小星星 ✨',
-          '呼噜~ 软乎乎地舒展一圈，小蝴蝶结都在晃呢 🎀',
-        ],
-        idleRadar: [
-          '哔哔！小猫耳雷达转起来啦~ 侦测到主人周围有灵感电波 ✦',
-          '左耳听听、右耳听听~ 附近好像藏着好玩的新想法喵！',
-          '竖起毛茸茸小雷达！全频道接收主人的心愿中 ✨',
-        ],
-        idleDoze: [
-          '呼… 趴在桌边眯一小会会儿… 绝对没有睡懒觉喵 🌙',
-          '咪呜… 键盘边暖烘烘的，小幼猫先打个小呼噜 💤',
-          'Zzz… 梦里全是会发光的星尘小鱼干喵… 🐟',
-        ],
-        incompleteLead: [
-          '小本本记好啦，还剩这几处要改 🐾',
-          '先把这几件改好就发小星星 ✨',
-          '还有待改小任务亮着灯喵~',
-        ],
-      },
-      '16': {
-        headpat: [
-          '嘿嘿~ 十六岁的星穹少女才没有特别期待摸头呢… 好吧多摸两下 ✨',
-          '唔喵… 头发被揉乱啦，不过是主人的话就原谅你咯 ♡',
-          '星晶发夹在跟着发光呢~ 谢谢主人的摸头能量补给 ✦',
-        ],
-        bellyPet: [
-          '喂喂！突然摸肚皮太犯规了吧… 只准轻一点哦 ( >///< )',
-          '呜喵~ 十六岁少女的制服腰线很敏感的啦，别闹~ ✨',
-          '好、好吧… 看在你写代码这么认真的份上让你靠一会儿 ♡',
-        ],
-        tailPet: [
-          '呀！尾巴尖不能随便乱抓啦，会炸成蒲公英的喵 ( >///< )',
-          '哼~ 偷摸星穹尾巴是想转移注意力偷懒吗？本猫盯着你呢 ✨',
-          '呼噜… 尾巴悄悄搭在手腕上，不算主动撒娇哦 🐾',
-        ],
-        typingBurst: [
-          '哇哦~ 这手速可以啊！本少女也切换到高速伴奏模式 ✨',
-          '哒哒哒节奏超带感！看我双爪跟上你的思路节拍 ✦',
-          '火力全开喵~ 今天的灵感简直像流星雨一样停不下来！',
-        ],
-        cursorChase: [
-          '盯上那个光标了！看我这记星穹瞬步飞扑 🐾',
-          '别想从我眼皮底下溜走~ 抓到了算我赢哦 ✨',
-          '晃来晃去好挑衅呀，本猫娘一定要按住这颗光点！',
-        ],
-        composerRoam: [
-          '顺着输入框爬上来啦~ 这词写得挺有想法嘛，借我端详两秒 ✨',
-          '看本猫精准锁定目标词！踩着字行稳稳把它捧起来咯 ✦',
-          '嘿嘿，偷偷摘下你写的关键词欣赏一下~ 思路超清晰呢 ♡',
-        ],
-        cuteFists: [
-          '才、才不是刻意卖萌呢！双拳握紧只是在给你加油啦 (^ω^)♡',
-          '哼哼~ 十六岁限定双拳应援模式启动！心动了没呀 ✨',
-          '看招！星光双拳蓄满元气，陪主人把今天的目标一口气拿下 🐾',
-        ],
-        mouseReact: [
-          '鼠标滑得飞快呢~ 我的右手也跟着桌上的星鼠一起冲刺中 ✨',
-          '咔哒咔哒~ 每次点击星鼠都在替你打节拍哦 ✦',
-          '这波操作行云流水！桌角小鼠标都快冒出星火花啦~',
-        ],
-        taskComplete: [
-          '完美收工~ 本轮消耗 {tokens} Token（耗时 {dur}），配合得超默契 ✨',
-          '搞定啦！{tokens} Token 轻松拿下（{dur}），接下来继续冲吗？✦',
-          '哒哒~ 历时 {dur}、{tokens} Token 达成目标，本猫娘给你打满分 ♡',
-        ],
-        idleStretch: [
-          '呼~ 舒展一下肩颈！连少女猫猫也要保持体态舒畅呀 ☀️',
-          '伸个星穹大懒腰~ 主人也顺便活动下肩膀嘛 ✨',
-          '稍微拉开筋骨，下一波编码冲刺准备就绪！✦',
-        ],
-        idleRadar: [
-          '星晶耳尖雷达扫描中~ 捕捉到前方有绝妙设计方案 ✦',
-          '嘘… 听见了吗？代码里好像有灵感信号在闪烁哦 ✨',
-          '左顾右盼侦察一圈，工作区一切风平浪静~',
-        ],
-        idleDoze: [
-          '呼… 只是闭目养神三秒钟… 才没有真的打盹呢 🌙',
-          '午后稍微靠在桌边充个电，叫我一声就立刻上线 💤',
-          '唔… 星光有点暖，稍微小憩一下下就好…',
-        ],
-        incompleteLead: [
-          '这几处还没改完，先顺手清掉吧 ✨',
-          '重点待改清单在这，一项项来 ✦',
-          '还差下面这几处收尾哦~',
-        ],
-      },
-      '24': {
-        headpat: [
-          '呵呵，无论长多大，被你这样温柔摸头还是会觉得安心呢 ♡',
+          '呵呵，无论什么时候，被你这样温柔摸头还是会觉得安心呢 ♡',
           '辛苦啦。慢慢顺着发丝休息一下吧，我会一直陪在你身旁的 ✨',
           '呼噜~ 连心跳都跟着你的掌心节奏平缓下来了呢 ✦',
         ],
         bellyPet: [
-          '唔… 都二十四岁了还这样闹我，真是拿你没办法呀 ♡',
+          '唔… 还这样闹我，真是拿你没办法呀 ♡',
           '轻一点哦，工作累了的话，稍微靠一会儿也是可以的 ✨',
           '呵呵，只有对最信任的人才会敞开这里呢，别太欺负我啦~',
         ],
@@ -508,7 +522,7 @@
         ],
         cuteFists: [
           '偶尔也想对你撒个娇呢… 双拳握在颊边，有没有为你驱散疲惫？♡',
-          '二十四岁的猫娘也是会用小拳拳给你打气的呀 (^ω^)✨',
+          '本猫也是会用小拳拳给你打气的呀 (^ω^)✨',
           '把温柔的应援收在双拳里递给你——今天也要好好照顾自己 ✦',
         ],
         mouseReact: [
@@ -544,148 +558,14 @@
       },
     },
     en: {
-      '9-10': {
+      default: {
         headpat: [
-          'Meow~ Headpats feel super cozy! My little ahoge is bouncing with joy ✨',
-          'Purr purr~ Getting patted gives me enough energy to catch ten starry fish ♡',
-          'More pats please~ This little kitten loves how warm your hand feels 🐾',
-        ],
-        bellyPet: [
-          'Mew!! My tummy is super ticklish... gentle scratches only please ( >///< )',
-          'Whoa~ You found the fluffy belly zone! Turning into a stardust mochi ball 🐾',
-          'Purr... Your hand is so warm my tiny paws want to curl right up ♡',
-        ],
-        tailPet: [
-          'Nyaa! The tail tip is extra ticklish, don’t tease the kitten fluff ( >///< )',
-          'My tail is spinning like a happy propeller~ Do you like me that much? ✨',
-          'Mew~ My tail wrapped around your finger all by itself, no letting go 🐾',
-        ],
-        typingBurst: [
-          'Whoa! Your keyboard is flying click-clack, my tiny paws can barely keep up ✨',
-          'Awesome speed!! Waving my pastel bows as hard as I can to cheer you on 🎀',
-          'Tap tap tap! Starlight sparks are popping straight out of the keycaps 🌟',
-        ],
-        cursorChase: [
-          'Locked on! Glowing little arrow, watch out for the kitten pounce 🐾',
-          'Gotcha, sparkly dot! Pinning it right down with my starry paw pads ✨',
-          'Zoom zoom~ The faster that cursor darts, the more excited I get!',
-        ],
-        composerRoam: [
-          'Hup! Climbed right up and plucked this shiny word from your box ✨',
-          'Ooh~ Look how bright this word is! Holding it tight to admire it 🐾',
-          'Mew! Kitten patrol spotted a super cool star-word in the prompt ♡',
-        ],
-        cuteFists: [
-          'Meow~ Both paws up! Is this dual-fist pose super cute or what? (^ω^)♡',
-          'Purr~ Charging 100% kitten-fist cuteness beam straight to you ✨',
-          'Look at my signature kitty fists! Let us have a bright happy day 🐾',
-        ],
-        mouseReact: [
-          'Zoom! Your pointer flew across the screen and my little desk mouse zipped too ✨',
-          'Click click~ Every sparkle on your mouse makes my paws want to tap along 🐾',
-          'Whoa, slick flick! My starry wireless mouse nearly skated off its constellation pad~',
-        ],
-        taskComplete: [
-          'Yay! All done~ Used {tokens} Token in {dur}, you are amazing ✨',
-          'Ding dong! {tokens} Token wrapped in {dur} — praise this helpful kitten ♡',
-          'Woohoo~ Finished in {dur} ({tokens} Token)! Clapping both little paws 🐾',
-        ],
-        idleStretch: [
-          'Yawn~ Big kitten stretch! Reaching paws high so I grow tall and strong ☀️',
-          'Mew~ Stretching straight out to recharge all my stardust batteries ✨',
-          'Purr~ Loosening up with a big cozy wiggle of my pastel ribbons 🎀',
-        ],
-        idleRadar: [
-          'Beep beep! Kitten ear radar spinning—detecting bright idea waves nearby ✦',
-          'Left ear listen, right ear listen~ Sounds like fun code is brewing!',
-          'Fluffy radar ears upright! Tuning into every wish you type ✨',
-        ],
-        idleDoze: [
-          'Mmf... Resting my eyes by the desk for one tiny second... totally awake 🌙',
-          'Mew... Keyboard edge is so warm, drifting into a tiny kitten purr 💤',
-          'Zzz... Dreaming of sparkling golden dried fishies... 🐟',
-        ],
-        incompleteLead: [
-          'Still a few spots to tweak together 🐾',
-          'Let us wrap these edits for a gold star ✨',
-          'Keeping the next fixes pinned here~',
-        ],
-      },
-      '16': {
-        headpat: [
-          'Hmph~ A sixteen-year-old starlight catgirl wasn’t waiting for pats... okay, two more ✨',
-          'Mew... You’re ruffling my hair, though since it’s you I’ll allow it ♡',
-          'My crystal star clips are glowing brighter from your headpat energy ✦',
-        ],
-        bellyPet: [
-          'Hey! Sudden belly rubs are totally unfair... keep it gentle okay? ( >///< )',
-          'Nyaa~ My ribbon waist is super sensitive, stop teasing~ ✨',
-          'F-fine... Since you’ve been coding hard, you get a tiny pass ♡',
-        ],
-        tailPet: [
-          'Eep! Don’t grab the tail tip out of nowhere, it’ll puff right up ( >///< )',
-          'Trying to distract yourself with my starry tail? I’m still watching you code ✨',
-          'Purr... My tail curling by your wrist is purely accidental, got it? 🐾',
-        ],
-        typingBurst: [
-          'Whoa, nice cadence! Switching into high-tempo rhythm mode right beside you ✨',
-          'That tap rhythm is crisp! Matching your momentum key for key ✦',
-          'Full throttle~ Today’s ideas are pouring down like a meteor shower!',
-        ],
-        cursorChase: [
-          'Target acquired! Watch this swift starlight dash pounce 🐾',
-          'Not getting away under my watch~ Caught it fair and square ✨',
-          'Zipping around like a challenge? Bet I can pin that pointer down!',
-        ],
-        composerRoam: [
-          'Climbed up the prompt box~ Nice word choice, borrowing it for a quick look ✨',
-          'Stepping right across the lines to pick up your key phrase cleanly ✦',
-          'Heh, holding up your own word like a shiny clue — super clear direction ♡',
-        ],
-        cuteFists: [
-          'I-I’m not trying to act cute on purpose! Just cheering with both fists (^ω^)♡',
-          'Hmph~ Age-16 signature twin-fist cheer unlocked! Cute enough for you? ✨',
-          'Dual fists charged with starlight — let’s crush today’s goals together 🐾',
-        ],
-        mouseReact: [
-          'Quick cursor flick~ My right hand and starry desk mouse glided along too ✨',
-          'Click click~ The desk mouse flashes a tiny star beat on every press ✦',
-          'Smooth sweep! You nearly sent my constellation mouse gliding across the pad~',
-        ],
-        taskComplete: [
-          'Clean finish~ {tokens} Token in {dur}, awesome teamwork today ✨',
-          'Locked in! {tokens} Token wrapped in {dur} — ready for the next sprint? ✦',
-          'Ta-da~ {dur} & {tokens} Token well spent. Giving you a solid 10/10 ♡',
-        ],
-        idleStretch: [
-          'Phew~ Rolling my shoulders! Even teen catgirls need good posture ☀️',
-          'Big starlight stretch~ Roll your shoulders back with me for a sec ✨',
-          'Loosening up before our next coding sprint! ✦',
-        ],
-        idleRadar: [
-          'Crystal ear radar sweeping~ Picking up a clever architecture idea ahead ✦',
-          'Shh... Hear that? Feels like fresh inspiration humming in the air ✨',
-          'Quick horizon scan complete — workspace is calm and clear~',
-        ],
-        idleDoze: [
-          'Mmf... Just resting my eyes for three seconds... definitely not napping 🌙',
-          'Recharging quietly by the desk edge — call me anytime and I’m right back 💤',
-          'Mmm... Afternoon light feels cozy enough for a brief power-blink...',
-        ],
-        incompleteLead: [
-          'Quick edits left — sorted by priority ✦',
-          'Let us clear these tweaks next ✨',
-          'A few open fixes waiting here~',
-        ],
-      },
-      '24': {
-        headpat: [
-          'Hehe, no matter how grown up I get, your gentle headpats still bring calm ♡',
+          'Hehe, your gentle headpats always bring a quiet calm ♡',
           'You’ve worked hard. Rest your hand here a moment — I’m right beside you ✨',
           'Purr... Even my breathing slows to match your quiet pace ✦',
         ],
         bellyPet: [
-          'Mmf... Still teasing me like this at twenty-four? Truly helpless with you ♡',
+          'Mmf... Still teasing me like this? Truly helpless with you ♡',
           'Gentle now... If work feels heavy, leaning here a moment is okay ✨',
           'Only someone I trust completely gets anywhere near this spot, you know~',
         ],
@@ -710,7 +590,7 @@
           'Let me examine this keyword with you for a quiet moment; the path looks clear ✦',
         ],
         cuteFists: [
-          'Even at twenty-four, may I spoil you with a gentle twin-fist cheer? ♡',
+          'May I spoil you with a gentle twin-fist cheer? ♡',
           'Curled paws by my cheeks—hoping this small gesture eases your fatigue (^ω^)✨',
           'Sending calm warmth from both hands—please take good care of yourself too ✦',
         ],
@@ -759,7 +639,7 @@
       return cachedLocale;
     }
     const now = Date.now();
-    if (!force && now - cachedLocaleAt < 650) return cachedLocale;
+    if (!force && now - cachedLocaleAt < 5000) return cachedLocale;
     cachedLocaleAt = now;
 
     let enScore = 0;
@@ -772,7 +652,7 @@
         if (!el || (hostEl && (el.id === HOST_ID || hostEl.contains(el)))) continue;
         const txt = String(el.getAttribute?.('placeholder') || el.getAttribute?.('aria-label') || el.textContent || '').trim();
         if (txt) sampleChunks.push(txt.slice(0, 120));
-        if (++scanned >= 96) break;
+        if (++scanned >= 48) break;
       }
       const joined = sampleChunks.join(' \n ');
       const lower = joined.toLowerCase();
@@ -835,55 +715,192 @@
     const custom = pickOwnerCustomLine(action, vars);
     if (custom) return custom;
     const loc = getLocale();
-    const isAdultSkin = (activeManifest?.skin || state.skin) === 'grown-adult';
-    const rawAge = (typeof sim !== 'undefined' && sim?.milestone?.age) || '9-10';
-    const age = isAdultSkin && rawAge === '9-10' ? '16' : rawAge;
-    const pool = AGE_ACTION_QUOTES[loc]?.[age]?.[action]
-      || AGE_ACTION_QUOTES[loc]?.['9-10']?.[action]
-      || AGE_ACTION_QUOTES.zh['9-10'][action]
+    const pool = AGE_ACTION_QUOTES[loc]?.default?.[action]
+      || AGE_ACTION_QUOTES.zh.default?.[action]
       || [];
-    const chosen = pickNextQuote(`${loc}:${age}:${action}`, pool);
+    const chosen = pickNextQuote(`${loc}:default:${action}`, pool);
     return String(chosen).replace(/\{(\w+)\}/g, (_, k) => (vars[k] != null ? String(vars[k]) : ''));
   }
 
   const KEY_ROWS_21 = [
     [['Escape', 'Esc', 1], ['KeyQ', 'Q', 1], ['KeyW', 'W', 1], ['KeyE', 'E', 1], ['KeyR', 'R', 1], ['Backspace', '⌫', 1, 'right']],
     [['Tab', 'Tab', 1], ['KeyA', 'A', 1], ['KeyS', 'S', 1], ['KeyD', 'D', 1], ['KeyF', 'F', 1], ['Enter', '↵', 1, 'right']],
-    [['ShiftLeft', 'Shift', 1], ['KeyZ', 'Z', 1], ['KeyX', 'X', 1], ['KeyC', 'C', 1], ['KeyV', 'V', 1], ['Slash', '/', 1, 'right']],
+    [['ShiftLeft', 'Shift', 1.28], ['KeyZ', 'Z', 1], ['KeyX', 'X', 1], ['KeyC', 'C', 1], ['KeyV', 'V', 1], ['Slash', '/', 1, 'right']],
     [['ControlLeft', 'Ctrl', 1.35], ['AltLeft', 'Alt', 1.1], ['Space', 'Space', 3.55, 'space']],
   ].map((row) => row.map(([code, label, span, side = 'left']) => ({ code, label, span, side })));
 
-  const DESK_KEYS = [
-    [0.072, 0.885, 0.02, 0.16, [['Escape', 'Esc', 1.0, 'left'], ['Digit1', '1', 1, 'left'], ['Digit2', '2', 1, 'left'], ['Digit3', '3', 1, 'left'], ['Digit4', '4', 1, 'left'], ['Digit5', '5', 1, 'left'], ['Digit6', '6', 1, 'right'], ['Digit7', '7', 1, 'right'], ['Digit8', '8', 1, 'right'], ['Digit9', '9', 1, 'right'], ['Digit0', '0', 1, 'right'], ['Backspace', '⌫', 1.5, 'right']]],
-    [0.072, 0.895, 0.21, 0.16, [['Tab', 'Tab', 1.25, 'left'], ['KeyQ', 'Q', 1, 'left'], ['KeyW', 'W', 1, 'left'], ['KeyE', 'E', 1, 'left'], ['KeyR', 'R', 1, 'left'], ['KeyT', 'T', 1, 'left'], ['KeyY', 'Y', 1, 'right'], ['KeyU', 'U', 1, 'right'], ['KeyI', 'I', 1, 'right'], ['KeyO', 'O', 1, 'right'], ['KeyP', 'P', 1, 'right']]],
-    [0.165, 0.805, 0.41, 0.16, [['KeyA', 'A', 1, 'left'], ['KeyS', 'S', 1, 'left'], ['KeyD', 'D', 1, 'left'], ['KeyF', 'F', 1, 'left'], ['KeyG', 'G', 1, 'left'], ['KeyH', 'H', 1, 'right'], ['KeyJ', 'J', 1, 'right'], ['KeyK', 'K', 1, 'right'], ['KeyL', 'L', 1, 'right'], ['Enter', '↵', 1.85, 'right']]],
-    [0.072, 0.815, 0.61, 0.16, [['ShiftLeft', 'Shift', 1.8, 'left'], ['KeyZ', 'Z', 1, 'left'], ['KeyX', 'X', 1, 'left'], ['KeyC', 'C', 1, 'left'], ['KeyV', 'V', 1, 'left'], ['KeyB', 'B', 1, 'left'], ['KeyN', 'N', 1, 'right'], ['KeyM', 'M', 1, 'right'], ['Slash', '/', 1.1, 'right']]],
-    [0.072, 0.635, 0.80, 0.16, [['ControlLeft', 'Ctrl', 1.25, 'left'], ['AltLeft', 'Alt', 1.75, 'left'], ['Space', 'Space', 4.1, 'space']]],
-  ].flatMap(([uStart, uSpan, v, vh, items]) => {
-    const scaleU = uSpan / items.reduce((acc, it) => acc + it[2], 0);
-    let cursor = uStart;
-    return items.map(([code, label, span, side]) => {
-      const uw = span * scaleU;
-      const item = { code, label, span, side, u: cursor, v, uw: uw * 0.88, vh };
-      cursor += uw;
-      return item;
-    });
-  });
-  const DESK_KEY_BY_CODE = new Map(DESK_KEYS.map((k) => [k.code, k]));
+  // Full-size 104-key ANSI layout (main block + F1-F12 + PrtSc/ScrLk/Pause + Nav/Arrows + full Numpad)
+  // Coordinates normalized to [0..1] x [0..1] inside DESK_KB_QUAD; overridden automatically if manifest exports deskKeys104.
+  const TOTAL_KB_UNITS = 22.5;
+  function buildCanonicalDeskKeys104() {
+    const out = [];
+    const addRow = (uOff, v, vh, items, gapU = 0.08) => {
+      let cur = uOff;
+      for (const it of items) {
+        if (it[0] === '_gap') { cur += it[1]; continue; }
+        const [code, label, span, side = 'left', group = 'alpha', vSpan = 1] = it;
+        const uw = (span - gapU) / TOTAL_KB_UNITS;
+        out.push({
+          code,
+          label,
+          span,
+          side,
+          group,
+          u: cur / TOTAL_KB_UNITS,
+          v,
+          uw: Math.max(0.012, uw),
+          vh: vSpan === 2 ? vh * 2 + 0.02 : vh,
+        });
+        cur += span;
+      }
+    };
+    const rH = 0.14;
+    // Row 0: Function row (16 keys)
+    addRow(0, 0.02, rH, [
+      ['Escape', 'Esc', 1.0, 'left', 'fn'], ['_gap', 1.0],
+      ['F1', 'F1', 1, 'left', 'fn'], ['F2', 'F2', 1, 'left', 'fn'], ['F3', 'F3', 1, 'left', 'fn'], ['F4', 'F4', 1, 'left', 'fn'], ['_gap', 0.5],
+      ['F5', 'F5', 1, 'left', 'fn'], ['F6', 'F6', 1, 'left', 'fn'], ['F7', 'F7', 1, 'right', 'fn'], ['F8', 'F8', 1, 'right', 'fn'], ['_gap', 0.5],
+      ['F9', 'F9', 1, 'right', 'fn'], ['F10', 'F10', 1, 'right', 'fn'], ['F11', 'F11', 1, 'right', 'fn'], ['F12', 'F12', 1, 'right', 'fn'], ['_gap', 0.25],
+      ['PrintScreen', 'PrtSc', 1, 'right', 'nav'], ['ScrollLock', 'ScrLk', 1, 'right', 'nav'], ['Pause', 'Pause', 1, 'right', 'nav'],
+    ]);
+    // Row 1: Number row + Nav top + Numpad top (21 keys)
+    addRow(0, 0.20, rH, [
+      ['Backquote', '`', 1, 'left', 'alpha'], ['Digit1', '1', 1, 'left', 'alpha'], ['Digit2', '2', 1, 'left', 'alpha'], ['Digit3', '3', 1, 'left', 'alpha'],
+      ['Digit4', '4', 1, 'left', 'alpha'], ['Digit5', '5', 1, 'left', 'alpha'], ['Digit6', '6', 1, 'right', 'alpha'], ['Digit7', '7', 1, 'right', 'alpha'],
+      ['Digit8', '8', 1, 'right', 'alpha'], ['Digit9', '9', 1, 'right', 'alpha'], ['Digit0', '0', 1, 'right', 'alpha'], ['Minus', '-', 1, 'right', 'alpha'],
+      ['Equal', '=', 1, 'right', 'alpha'], ['Backspace', '⌫', 2, 'right', 'mod'], ['_gap', 0.25],
+      ['Insert', 'Ins', 1, 'right', 'nav'], ['Home', 'Home', 1, 'right', 'nav'], ['PageUp', 'PgUp', 1, 'right', 'nav'], ['_gap', 0.25],
+      ['NumLock', 'Num', 1, 'right', 'numop'], ['NumpadDivide', 'Num/', 1, 'right', 'numop'], ['NumpadMultiply', 'Num*', 1, 'right', 'numop'], ['NumpadSubtract', 'Num-', 1, 'right', 'numop'],
+    ]);
+    // Row 2: Tab/QWERTY + Nav bot + Numpad 7-9 & tall + (21 keys)
+    addRow(0, 0.36, rH, [
+      ['Tab', 'Tab', 1.5, 'left', 'mod'], ['KeyQ', 'Q', 1, 'left', 'alpha'], ['KeyW', 'W', 1, 'left', 'alpha'], ['KeyE', 'E', 1, 'left', 'alpha'],
+      ['KeyR', 'R', 1, 'left', 'alpha'], ['KeyT', 'T', 1, 'left', 'alpha'], ['KeyY', 'Y', 1, 'right', 'alpha'], ['KeyU', 'U', 1, 'right', 'alpha'],
+      ['KeyI', 'I', 1, 'right', 'alpha'], ['KeyO', 'O', 1, 'right', 'alpha'], ['KeyP', 'P', 1, 'right', 'alpha'], ['BracketLeft', '[', 1, 'right', 'alpha'],
+      ['BracketRight', ']', 1, 'right', 'alpha'], ['Backslash', '\\', 1.5, 'right', 'alpha'], ['_gap', 0.25],
+      ['Delete', 'Del', 1, 'right', 'nav'], ['End', 'End', 1, 'right', 'nav'], ['PageDown', 'PgDn', 1, 'right', 'nav'], ['_gap', 0.25],
+      ['Numpad7', '7', 1, 'right', 'num'], ['Numpad8', '8', 1, 'right', 'num'], ['Numpad9', '9', 1, 'right', 'num'], ['NumpadAdd', 'Num+', 1, 'right', 'numop', 2],
+    ]);
+    // Row 3: Caps/ASDF + Numpad 4-6 (16 keys)
+    addRow(0, 0.52, rH, [
+      ['CapsLock', 'Caps', 1.75, 'left', 'mod'], ['KeyA', 'A', 1, 'left', 'alpha'], ['KeyS', 'S', 1, 'left', 'alpha'], ['KeyD', 'D', 1, 'left', 'alpha'],
+      ['KeyF', 'F', 1, 'left', 'alpha'], ['KeyG', 'G', 1, 'left', 'alpha'], ['KeyH', 'H', 1, 'right', 'alpha'], ['KeyJ', 'J', 1, 'right', 'alpha'],
+      ['KeyK', 'K', 1, 'right', 'alpha'], ['KeyL', 'L', 1, 'right', 'alpha'], ['Semicolon', ';', 1, 'right', 'alpha'], ['Quote', "'", 1, 'right', 'alpha'],
+      ['Enter', '↵', 2.25, 'right', 'mod'], ['_gap', 3.5],
+      ['Numpad4', '4', 1, 'right', 'num'], ['Numpad5', '5', 1, 'right', 'num'], ['Numpad6', '6', 1, 'right', 'num'],
+    ]);
+    // Row 4: Shift/ZXCV + ArrowUp + Numpad 1-3 & tall NumpadEnter (17 keys)
+    addRow(0, 0.68, rH, [
+      ['ShiftLeft', 'Shift', 2.25, 'left', 'mod'], ['KeyZ', 'Z', 1, 'left', 'alpha'], ['KeyX', 'X', 1, 'left', 'alpha'], ['KeyC', 'C', 1, 'left', 'alpha'],
+      ['KeyV', 'V', 1, 'left', 'alpha'], ['KeyB', 'B', 1, 'left', 'alpha'], ['KeyN', 'N', 1, 'right', 'alpha'], ['KeyM', 'M', 1, 'right', 'alpha'],
+      ['Comma', ',', 1, 'right', 'alpha'], ['Period', '.', 1, 'right', 'alpha'], ['Slash', '/', 1, 'right', 'alpha'], ['ShiftRight', 'RShift', 2.75, 'right', 'mod'], ['_gap', 1.25],
+      ['ArrowUp', '↑', 1, 'right', 'arrow'], ['_gap', 1.25],
+      ['Numpad1', '1', 1, 'right', 'num'], ['Numpad2', '2', 1, 'right', 'num'], ['Numpad3', '3', 1, 'right', 'num'], ['NumpadEnter', 'N↵', 1, 'right', 'numop', 2],
+    ]);
+    // Row 5: Bottom row + Arrows + Numpad0/Decimal (13 keys)
+    addRow(0, 0.84, rH, [
+      ['ControlLeft', 'Ctrl', 1.25, 'left', 'mod'], ['MetaLeft', 'Win', 1.25, 'left', 'mod'], ['AltLeft', 'Alt', 1.25, 'left', 'mod'],
+      ['Space', 'Space', 6.25, 'space', 'space'],
+      ['AltRight', 'RAlt', 1.25, 'right', 'mod'], ['MetaRight', 'RWin', 1.25, 'right', 'mod'], ['ContextMenu', 'Menu', 1.25, 'right', 'mod'], ['ControlRight', 'RCtrl', 1.25, 'right', 'mod'], ['_gap', 0.25],
+      ['ArrowLeft', '←', 1, 'right', 'arrow'], ['ArrowDown', '↓', 1, 'right', 'arrow'], ['ArrowRight', '→', 1, 'right', 'arrow'], ['_gap', 0.25],
+      ['Numpad0', '0', 2, 'right', 'num'], ['NumpadDecimal', '.', 1, 'right', 'num'],
+    ]);
+    return out.map((k) => ({
+      ...k,
+      u: Number((1 - (k.u + k.uw)).toFixed(5)),
+      v: Number((1 - (k.v + k.vh)).toFixed(5)),
+      side: k.side === 'left' ? 'right' : k.side === 'right' ? 'left' : k.side,
+    }));
+  }
+  const CANONICAL_DESK_KEYS_104 = buildCanonicalDeskKeys104();
+  function normalizeDeskKeysList(rawList) {
+    if (!Array.isArray(rawList) || rawList.length < 40) return CANONICAL_DESK_KEYS_104;
+    const normSide = (code, s) => {
+      if (code === 'Space') return 'space';
+      const v = String(s || '').trim().toLowerCase();
+      if (v === 'l' || v === 'left') return 'left';
+      if (v === 's' || v === 'space') return 'space';
+      return 'right';
+    };
+    const fallbackLabel = (code, lbl) => {
+      const s = String(lbl ?? '').trim();
+      if (s) return s;
+      if (code === 'Space') return 'Space';
+      return String(code || '').replace(/^Key|^Digit|^Numpad/, '');
+    };
+    const out = [];
+    for (const it of rawList) {
+      if (Array.isArray(it) && it.length >= 6) {
+        const code = String(it[4]);
+        out.push({ u: Number(it[0]) || 0, v: Number(it[1]) || 0, uw: Number(it[2]) || 0.03, vh: Number(it[3]) || 0.14, code, label: fallbackLabel(code, it[5]), side: normSide(code, it[6]), group: String(it[7] || 'alpha') });
+      } else if (it && typeof it === 'object' && it.code) {
+        const code = String(it.code);
+        out.push({ u: Number(it.u) || 0, v: Number(it.v) || 0, uw: Number(it.uw) || 0.03, vh: Number(it.vh) || 0.14, code, label: fallbackLabel(code, it.label), side: normSide(code, it.side), group: String(it.group || 'alpha') });
+      }
+    }
+    return out.length >= 40 ? out : CANONICAL_DESK_KEYS_104;
+  }
+  let DESK_KEYS = normalizeDeskKeysList(activeGeom.deskKeys104);
+  let DESK_KEY_BY_CODE = new Map(DESK_KEYS.map((k) => [k.code, k]));
+  const EXTENDED_KEYS_103 = [
+    'Escape', 'KeyQ', 'KeyW', 'KeyE', 'KeyR', 'Backspace', 'Tab', 'KeyA', 'KeyS', 'KeyD', 'KeyF', 'Enter',
+    'ShiftLeft', 'KeyZ', 'KeyX', 'KeyC', 'KeyV', 'Slash', 'ControlLeft', 'AltLeft', 'Space',
+    'KeyT', 'KeyY', 'KeyU', 'KeyI', 'KeyO', 'KeyP', 'KeyG', 'KeyH', 'KeyJ', 'KeyK', 'KeyL', 'KeyB', 'KeyN', 'KeyM',
+    'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9', 'Digit0',
+    'Backquote', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash', 'Semicolon', 'Quote', 'Comma', 'Period',
+    'CapsLock', 'ShiftRight', 'ControlRight', 'AltRight', 'MetaLeft', 'MetaRight', 'ContextMenu',
+    'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
+    'PrintScreen', 'ScrollLock', 'Pause',
+    'Insert', 'Home', 'PageUp', 'Delete', 'End', 'PageDown', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+    'NumLock', 'NumpadDivide', 'NumpadMultiply', 'NumpadSubtract', 'NumpadAdd', 'NumpadDecimal',
+    'Numpad0', 'Numpad1', 'Numpad2', 'Numpad3', 'Numpad4', 'Numpad5', 'Numpad6', 'Numpad7', 'Numpad8', 'Numpad9',
+  ];
+  function decodeExtendedMaskWords(raw) {
+    let words = null;
+    if (typeof raw === 'string' && raw.startsWith('MASK:')) {
+      words = raw.slice(5).split(',').map((p) => Number.parseInt(p || '0', 10));
+    } else if (Array.isArray(raw)) {
+      words = raw.map((v) => Number(v) || 0);
+    }
+    if (!words || !words.length) return [];
+    const out = [];
+    for (let i = 0; i < EXTENDED_KEYS_103.length; i++) {
+      const wi = Math.floor(i / 30);
+      const bi = i % 30;
+      if (((Number(words[wi]) || 0) & (1 << bi)) !== 0) out.push(EXTENDED_KEYS_103[i]);
+    }
+    return out;
+  }
   const KEY_FINGER_MAP = {
     Space: { side: 'space', finger: 0 },
-    AltLeft: { side: 'left', finger: 0 },
+    AltLeft: { side: 'left', finger: 0 }, MetaLeft: { side: 'left', finger: 0 },
     Digit4: { side: 'left', finger: 1 }, Digit5: { side: 'left', finger: 1 }, KeyR: { side: 'left', finger: 1 }, KeyT: { side: 'left', finger: 1 },
     KeyF: { side: 'left', finger: 1 }, KeyG: { side: 'left', finger: 1 }, KeyV: { side: 'left', finger: 1 }, KeyB: { side: 'left', finger: 1 },
-    Digit3: { side: 'left', finger: 2 }, KeyE: { side: 'left', finger: 2 }, KeyD: { side: 'left', finger: 2 }, KeyC: { side: 'left', finger: 2 },
-    Digit2: { side: 'left', finger: 3 }, KeyW: { side: 'left', finger: 3 }, KeyS: { side: 'left', finger: 3 }, KeyX: { side: 'left', finger: 3 },
-    Escape: { side: 'left', finger: 4 }, Digit1: { side: 'left', finger: 4 }, Tab: { side: 'left', finger: 4 }, KeyQ: { side: 'left', finger: 4 },
-    KeyA: { side: 'left', finger: 4 }, ShiftLeft: { side: 'left', finger: 4 }, KeyZ: { side: 'left', finger: 4 }, ControlLeft: { side: 'left', finger: 4 },
+    F4: { side: 'left', finger: 1 }, F5: { side: 'left', finger: 1 }, F6: { side: 'left', finger: 1 },
+    Digit3: { side: 'left', finger: 2 }, KeyE: { side: 'left', finger: 2 }, KeyD: { side: 'left', finger: 2 }, KeyC: { side: 'left', finger: 2 }, F3: { side: 'left', finger: 2 },
+    Digit2: { side: 'left', finger: 3 }, KeyW: { side: 'left', finger: 3 }, KeyS: { side: 'left', finger: 3 }, KeyX: { side: 'left', finger: 3 }, F2: { side: 'left', finger: 3 },
+    Escape: { side: 'left', finger: 4 }, Backquote: { side: 'left', finger: 4 }, Digit1: { side: 'left', finger: 4 }, Tab: { side: 'left', finger: 4 }, KeyQ: { side: 'left', finger: 4 },
+    CapsLock: { side: 'left', finger: 4 }, KeyA: { side: 'left', finger: 4 }, ShiftLeft: { side: 'left', finger: 4 }, KeyZ: { side: 'left', finger: 4 }, ControlLeft: { side: 'left', finger: 4 }, F1: { side: 'left', finger: 4 },
+    AltRight: { side: 'right', finger: 0 }, MetaRight: { side: 'right', finger: 0 }, ContextMenu: { side: 'right', finger: 0 },
     Digit6: { side: 'right', finger: 1 }, Digit7: { side: 'right', finger: 1 }, KeyY: { side: 'right', finger: 1 }, KeyU: { side: 'right', finger: 1 },
     KeyH: { side: 'right', finger: 1 }, KeyJ: { side: 'right', finger: 1 }, KeyN: { side: 'right', finger: 1 }, KeyM: { side: 'right', finger: 1 },
-    Digit8: { side: 'right', finger: 2 }, KeyI: { side: 'right', finger: 2 }, KeyK: { side: 'right', finger: 2 },
-    Digit9: { side: 'right', finger: 3 }, KeyO: { side: 'right', finger: 3 }, KeyL: { side: 'right', finger: 3 },
-    Digit0: { side: 'right', finger: 4 }, Backspace: { side: 'right', finger: 4 }, KeyP: { side: 'right', finger: 4 }, Enter: { side: 'right', finger: 4 }, Slash: { side: 'right', finger: 4 },
+    F7: { side: 'right', finger: 1 }, F8: { side: 'right', finger: 1 },
+    Digit8: { side: 'right', finger: 2 }, KeyI: { side: 'right', finger: 2 }, KeyK: { side: 'right', finger: 2 }, Comma: { side: 'right', finger: 2 }, F9: { side: 'right', finger: 2 },
+    Digit9: { side: 'right', finger: 3 }, KeyO: { side: 'right', finger: 3 }, KeyL: { side: 'right', finger: 3 }, Period: { side: 'right', finger: 3 }, F10: { side: 'right', finger: 3 },
+    Digit0: { side: 'right', finger: 4 }, Minus: { side: 'right', finger: 4 }, Equal: { side: 'right', finger: 4 }, Backspace: { side: 'right', finger: 4 },
+    KeyP: { side: 'right', finger: 4 }, BracketLeft: { side: 'right', finger: 4 }, BracketRight: { side: 'right', finger: 4 }, Backslash: { side: 'right', finger: 4 },
+    Semicolon: { side: 'right', finger: 4 }, Quote: { side: 'right', finger: 4 }, Enter: { side: 'right', finger: 4 },
+    Slash: { side: 'right', finger: 4 }, ShiftRight: { side: 'right', finger: 4 }, ControlRight: { side: 'right', finger: 4 },
+    F11: { side: 'right', finger: 4 }, F12: { side: 'right', finger: 4 },
+    PrintScreen: { side: 'right', finger: 4 }, ScrollLock: { side: 'right', finger: 4 }, Pause: { side: 'right', finger: 4 },
+    Insert: { side: 'right', finger: 2 }, Home: { side: 'right', finger: 3 }, PageUp: { side: 'right', finger: 4 },
+    Delete: { side: 'right', finger: 2 }, End: { side: 'right', finger: 3 }, PageDown: { side: 'right', finger: 4 },
+    ArrowUp: { side: 'right', finger: 2 }, ArrowDown: { side: 'right', finger: 2 }, ArrowLeft: { side: 'right', finger: 1 }, ArrowRight: { side: 'right', finger: 3 },
+    NumLock: { side: 'right', finger: 1 }, NumpadDivide: { side: 'right', finger: 2 }, NumpadMultiply: { side: 'right', finger: 3 }, NumpadSubtract: { side: 'right', finger: 4 },
+    Numpad7: { side: 'right', finger: 1 }, Numpad8: { side: 'right', finger: 2 }, Numpad9: { side: 'right', finger: 3 }, NumpadAdd: { side: 'right', finger: 4 },
+    Numpad4: { side: 'right', finger: 1 }, Numpad5: { side: 'right', finger: 2 }, Numpad6: { side: 'right', finger: 3 },
+    Numpad1: { side: 'right', finger: 1 }, Numpad2: { side: 'right', finger: 2 }, Numpad3: { side: 'right', finger: 3 }, NumpadEnter: { side: 'right', finger: 4 },
+    Numpad0: { side: 'right', finger: 0 }, NumpadDecimal: { side: 'right', finger: 3 },
   };
   const HOME_FINGER_KEYS = {
     left: ['Space', 'KeyF', 'KeyD', 'KeyS', 'KeyA'],
@@ -914,16 +931,32 @@
 
   const SPECIAL_LABELS_BY_LOCALE = {
     zh: {
-      ' ': '空格', Space: '空格', Enter: '回车 ↵', Backspace: '退格 ⌫',
-      Tab: 'Tab ⇥', Escape: 'Esc', ShiftLeft: 'Shift', ControlLeft: 'Ctrl', AltLeft: 'Alt', Slash: '/',
+      ' ': '空格', Space: '空格', Enter: '回车 ↵', NumpadEnter: '小键盘↵', Backspace: '退格 ⌫',
+      Tab: 'Tab ⇥', Escape: 'Esc', CapsLock: 'Caps', ShiftLeft: 'Shift', ShiftRight: 'RShift',
+      ControlLeft: 'Ctrl', ControlRight: 'RCtrl', AltLeft: 'Alt', AltRight: 'RAlt',
+      MetaLeft: 'Win', MetaRight: 'RWin', ContextMenu: '菜单',
+      Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+      Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/',
+      PrintScreen: 'PrtSc', ScrollLock: 'ScrLk', Pause: 'Pause', NumLock: 'Num',
+      Insert: 'Ins', Home: 'Home', PageUp: 'PgUp', Delete: 'Del', End: 'End', PageDown: 'PgDn',
+      ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→',
+      NumpadDivide: 'Num/', NumpadMultiply: 'Num*', NumpadSubtract: 'Num-', NumpadAdd: 'Num+', NumpadDecimal: 'Num.',
     },
     en: {
-      ' ': 'Space', Space: 'Space', Enter: 'Enter ↵', Backspace: 'Back ⌫',
-      Tab: 'Tab ⇥', Escape: 'Esc', ShiftLeft: 'Shift', ControlLeft: 'Ctrl', AltLeft: 'Alt', Slash: '/',
+      ' ': 'Space', Space: 'Space', Enter: 'Enter ↵', NumpadEnter: 'Num ↵', Backspace: 'Back ⌫',
+      Tab: 'Tab ⇥', Escape: 'Esc', CapsLock: 'Caps', ShiftLeft: 'Shift', ShiftRight: 'RShift',
+      ControlLeft: 'Ctrl', ControlRight: 'RCtrl', AltLeft: 'Alt', AltRight: 'RAlt',
+      MetaLeft: 'Win', MetaRight: 'RWin', ContextMenu: 'Menu',
+      Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+      Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/',
+      PrintScreen: 'PrtSc', ScrollLock: 'ScrLk', Pause: 'Pause', NumLock: 'Num',
+      Insert: 'Ins', Home: 'Home', PageUp: 'PgUp', Delete: 'Del', End: 'End', PageDown: 'PgDn',
+      ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→',
+      NumpadDivide: 'Num/', NumpadMultiply: 'Num*', NumpadSubtract: 'Num-', NumpadAdd: 'Num+', NumpadDecimal: 'Num.',
     },
   };
 
-  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
   const lerp = (a, b, t) => a + (b - a) * t;
   const easeOutCubic = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
   const easeInOutCubic = (t) => { const x = clamp(t, 0, 1); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
@@ -939,23 +972,25 @@
     return norm > 0 ? sum / norm : 0;
   };
 
+  const _idleDurCfg = (SHARED_RULES.idleActionDurations && typeof SHARED_RULES.idleActionDurations === 'object') ? SHARED_RULES.idleActionDurations : {};
+  const _idleDur = (id, fb) => (Number.isFinite(Number(_idleDurCfg[id])) && Number(_idleDurCfg[id]) > 0 ? Number(_idleDurCfg[id]) : fb);
   const IDLE_MICRO_ACTIONS = [
-    { id: 'stretch_yawn', dur: 3.8, perchOk: true, labelZh: '伸懒腰打哈欠', labelEn: 'Stretch & Yawn', quoteKey: 'idleStretch', times: ['morning', 'afternoon'], scenes: ['casual', 'comfort'] },
-    { id: 'ear_radar', dur: 3.4, perchOk: true, labelZh: '猫耳雷达扫描', labelEn: 'Ear Radar Scan', quoteKey: 'idleRadar', times: ['morning', 'afternoon', 'evening'], scenes: ['academic', 'turbo'] },
-    { id: 'desk_doze', dur: 4.4, perchOk: true, labelZh: '桌边浅眠打盹', labelEn: 'Cozy Doze', quoteKey: 'idleDoze', times: ['afternoon', 'late_night'], scenes: ['night', 'comfort'] },
-    { id: 'sip_milk_tea', dur: 4.2, perchOk: true, labelZh: '喝口星光奶茶', labelEn: 'Sip Milk Tea', zh: '咕嘟咕嘟~ 温热星光芋泥奶茶真好喝喵 🧋✨', en: 'Sip sip~ Warm starry taro milk tea tastes heavenly 🧋✨', times: ['afternoon', 'evening'], scenes: ['comfort', 'casual'] },
-    { id: 'groom_paw', dur: 3.6, perchOk: true, labelZh: '舔舔小肉垫', labelEn: 'Groom Paw', zh: '舔舔爪背整理一下软毛~ 保持满分可爱度 🐾', en: 'Grooming my paw neatly—gotta stay spotless and cute 🐾', times: ['morning', 'afternoon'], scenes: ['casual'] },
-    { id: 'play_tail', dur: 3.8, perchOk: true, labelZh: '逗逗自家尾巴', labelEn: 'Play With Tail', zh: '唔… 这条毛茸茸星空尾巴自己晃起来了喵！别跑~', en: 'Hup! My fluffy starry tail has a mind of its own—gotcha!', times: ['morning', 'evening'], scenes: ['casual', 'turbo'] },
-    { id: 'catch_star', dur: 3.8, perchOk: true, labelZh: '扑抓流浪星晶', labelEn: 'Catch Crystal Star', zh: '咻——抓到一颗溜过桌面上的迷路小星星啦 ✦', en: 'Swish—caught a wandering star crystal mid-air ✦', times: ['evening', 'late_night'], scenes: ['casual', 'academic'] },
-    { id: 'chin_rest', dur: 4.2, perchOk: true, labelZh: '单手托腮思考', labelEn: 'Chin Rest Think', zh: '嗯……单手托腮陪主人一起琢磨这段逻辑喵 ✦', en: 'Hmm... resting my chin while thinking through this with you ✦', times: ['morning', 'afternoon', 'evening'], scenes: ['academic', 'casual'] },
-    { id: 'look_around', dur: 3.6, perchOk: true, labelZh: '好奇左顾右盼', labelEn: 'Curious Look Around', zh: '左瞧瞧、右看看~ 工作区今天也很安全宁静呢 ✨', en: 'Peeking left, peeking right~ Everything looks peaceful today ✨', times: ['morning', 'afternoon'], scenes: ['casual', 'academic'] },
-    { id: 'shift_posture', dur: 2.8, perchOk: true, labelZh: '软乎扭扭换姿', labelEn: 'Shift Posture', zh: '扭扭身子换个舒服姿态~ 弹性满格准备就绪 🎀', en: 'Wiggling into a comfier perch—bouncy and ready 🎀', times: ['morning', 'afternoon', 'evening'], scenes: ['casual', 'turbo'] },
-    { id: 'count_stars', dur: 4.0, perchOk: true, labelZh: '抬头数数星星', labelEn: 'Count Stars', zh: '一颗星、两颗星、三颗星… 主人的代码比星河还亮呢 🌟', en: 'One star, two stars, three stars... your code shines brighter 🌟', times: ['evening', 'late_night'], scenes: ['night', 'casual'] },
-    { id: 'peek_master', dur: 3.6, perchOk: true, labelZh: '歪头眨眼偷瞄', labelEn: 'Playful Wink Peek', zh: '悄悄歪头眨眼偷瞄主人一眼~ 有没有认真写代码呀 (ゝ∀･)♡', en: 'Leaning in with a sneaky wink~ Staying focused over there? (ゝ∀･)♡', times: ['morning', 'afternoon', 'evening'], scenes: ['casual', 'comfort'] },
-    { id: 'wipe_keyboard', dur: 3.6, perchOk: false, labelZh: '拂拭键盘灰尘', labelEn: 'Wipe Keyboard', zh: '沙沙沙~ 用软绵袖口替主人擦亮每颗星光键帽 ✨', en: 'Brush brush~ Polishing every starry keycap with my soft cuff ✨', times: ['morning', 'afternoon'], scenes: ['academic', 'casual'] },
-    { id: 'warm_paws', dur: 3.8, perchOk: true, labelZh: '捧手哈气暖爪', labelEn: 'Warm Both Paws', zh: '呼——把双爪合在颊边暖烘烘地捂一捂好舒服 ♡', en: 'Puff~ Warming both little hands near my cheeks feels so cozy ♡', times: ['morning', 'late_night'], scenes: ['night', 'comfort'] },
-    { id: 'music_bob', dur: 4.2, perchOk: true, labelZh: '轻快哼歌晃脑', labelEn: 'Music Rhythm Bob', zh: '啦啦啦~ 伴着敲键节拍晃起小脑袋和耳朵 ♪✨', en: 'La la la~ Bobbing my head and ears to a happy coding beat ♪✨', times: ['afternoon', 'evening'], scenes: ['turbo', 'casual'] },
-    { id: 'double_blink_daze', dur: 3.2, perchOk: true, labelZh: '迷糊连眨发呆', labelEn: 'Double-Blink Daze', zh: '眨眨… 再眨眨… 突然在星光里发了一秒钟甜梦呆 💫', en: 'Blink blink... drifting in a tiny daydream for one cozy second 💫', times: ['afternoon', 'late_night'], scenes: ['night', 'comfort'] },
+    { id: 'stretch_yawn', dur: _idleDur('stretch_yawn', 3.8), perchOk: true, labelZh: '伸懒腰打哈欠', labelEn: 'Stretch & Yawn', quoteKey: 'idleStretch', times: ['morning', 'afternoon'], scenes: ['casual', 'comfort'] },
+    { id: 'ear_radar', dur: _idleDur('ear_radar', 3.2), perchOk: true, labelZh: '猫耳雷达扫描', labelEn: 'Ear Radar Scan', quoteKey: 'idleRadar', times: ['morning', 'afternoon', 'evening'], scenes: ['academic', 'turbo'] },
+    { id: 'desk_doze', dur: _idleDur('desk_doze', 4.6), perchOk: true, labelZh: '桌边浅眠打盹', labelEn: 'Cozy Doze', quoteKey: 'idleDoze', times: ['afternoon', 'late_night'], scenes: ['night', 'comfort'] },
+    { id: 'sip_milk_tea', dur: _idleDur('sip_milk_tea', 4.0), perchOk: true, labelZh: '喝口星光奶茶', labelEn: 'Sip Milk Tea', zh: '咕嘟咕嘟~ 温热星光芋泥奶茶真好喝喵 🧋✨', en: 'Sip sip~ Warm starry taro milk tea tastes heavenly 🧋✨', times: ['afternoon', 'evening'], scenes: ['comfort', 'casual'] },
+    { id: 'groom_paw', dur: _idleDur('groom_paw', 3.4), perchOk: true, labelZh: '舔舔小肉垫', labelEn: 'Groom Paw', zh: '舔舔爪背整理一下软毛~ 保持满分可爱度 🐾', en: 'Grooming my paw neatly—gotta stay spotless and cute 🐾', times: ['morning', 'afternoon'], scenes: ['casual'] },
+    { id: 'play_tail', dur: _idleDur('play_tail', 3.8), perchOk: true, labelZh: '逗逗自家尾巴', labelEn: 'Play With Tail', zh: '唔… 这条毛茸茸星空尾巴自己晃起来了喵！别跑~', en: 'Hup! My fluffy starry tail has a mind of its own—gotcha!', times: ['morning', 'evening'], scenes: ['casual', 'turbo'] },
+    { id: 'catch_star', dur: _idleDur('catch_star', 3.8), perchOk: true, labelZh: '扑抓流浪星晶', labelEn: 'Catch Crystal Star', zh: '咻——抓到一颗溜过桌面上的迷路小星星啦 ✦', en: 'Swish—caught a wandering star crystal mid-air ✦', times: ['evening', 'late_night'], scenes: ['casual', 'academic'] },
+    { id: 'chin_rest', dur: _idleDur('chin_rest', 3.8), perchOk: true, labelZh: '单手托腮思考', labelEn: 'Chin Rest Think', zh: '嗯……单手托腮陪主人一起琢磨这段逻辑喵 ✦', en: 'Hmm... resting my chin while thinking through this with you ✦', times: ['morning', 'afternoon', 'evening'], scenes: ['academic', 'casual'] },
+    { id: 'look_around', dur: _idleDur('look_around', 3.6), perchOk: true, labelZh: '好奇左顾右盼', labelEn: 'Curious Look Around', zh: '左瞧瞧、右看看~ 工作区今天也很安全宁静呢 ✨', en: 'Peeking left, peeking right~ Everything looks peaceful today ✨', times: ['morning', 'afternoon'], scenes: ['casual', 'academic'] },
+    { id: 'shift_posture', dur: _idleDur('shift_posture', 2.8), perchOk: true, labelZh: '软乎扭扭换姿', labelEn: 'Shift Posture', zh: '扭扭身子换个舒服姿态~ 弹性满格准备就绪 🎀', en: 'Wiggling into a comfier perch—bouncy and ready 🎀', times: ['morning', 'afternoon', 'evening'], scenes: ['casual', 'turbo'] },
+    { id: 'count_stars', dur: _idleDur('count_stars', 3.8), perchOk: true, labelZh: '抬头数数星星', labelEn: 'Count Stars', zh: '一颗星、两颗星、三颗星… 主人的代码比星河还亮呢 🌟', en: 'One star, two stars, three stars... your code shines brighter 🌟', times: ['evening', 'late_night'], scenes: ['night', 'casual'] },
+    { id: 'peek_master', dur: _idleDur('peek_master', 3.6), perchOk: true, labelZh: '歪头眨眼偷瞄', labelEn: 'Playful Wink Peek', zh: '悄悄歪头眨眼偷瞄主人一眼~ 有没有认真写代码呀 (ゝ∀･)♡', en: 'Leaning in with a sneaky wink~ Staying focused over there? (ゝ∀･)♡', times: ['morning', 'afternoon', 'evening'], scenes: ['casual', 'comfort'] },
+    { id: 'wipe_keyboard', dur: _idleDur('wipe_keyboard', 3.6), perchOk: false, labelZh: '拂拭键盘灰尘', labelEn: 'Wipe Keyboard', zh: '沙沙沙~ 用软绵袖口替主人擦亮每颗星光键帽 ✨', en: 'Brush brush~ Polishing every starry keycap with my soft cuff ✨', times: ['morning', 'afternoon'], scenes: ['academic', 'casual'] },
+    { id: 'warm_paws', dur: _idleDur('warm_paws', 3.6), perchOk: true, labelZh: '捧手哈气暖爪', labelEn: 'Warm Both Paws', zh: '呼——把双爪合在颊边暖烘烘地捂一捂好舒服 ♡', en: 'Puff~ Warming both little hands near my cheeks feels so cozy ♡', times: ['morning', 'late_night'], scenes: ['night', 'comfort'] },
+    { id: 'music_bob', dur: _idleDur('music_bob', 3.8), perchOk: true, labelZh: '轻快哼歌晃脑', labelEn: 'Music Rhythm Bob', zh: '啦啦啦~ 伴着敲键节拍晃起小脑袋和耳朵 ♪✨', en: 'La la la~ Bobbing my head and ears to a happy coding beat ♪✨', times: ['afternoon', 'evening'], scenes: ['turbo', 'casual'] },
+    { id: 'double_blink_daze', dur: _idleDur('double_blink_daze', 2.8), perchOk: true, labelZh: '迷糊连眨发呆', labelEn: 'Double-Blink Daze', zh: '眨眨… 再眨眨… 突然在星光里发了一秒钟甜梦呆 💫', en: 'Blink blink... drifting in a tiny daydream for one cozy second 💫', times: ['afternoon', 'late_night'], scenes: ['night', 'comfort'] },
   ];
   const IDLE_MICRO_ACTION_BY_ID = new Map(IDLE_MICRO_ACTIONS.map((a) => [a.id, a]));
   const localDateKey = (ms = Date.now()) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
@@ -993,16 +1028,28 @@
     Boolean(ev && (ev.error || /^(error|fail|failure)$/i.test(ev.status || ev.outcome || '') || /(error|fail|abort|timeout|cancel|exception)/i.test(ev.terminationReason || '')));
 
   function detectScenePersona(ev, o) {
-    const hr = Number.isFinite(o.localHour) ? o.localHour : new Date().getHours();
-    if (ev && typeof ev === 'object') {
-      const m = String(ev.rawModelName || ev.modelName || '').toLowerCase();
-      const tot = Math.max(Number(ev.totalTokens) || 0, (Number(ev.inputTokens) || 0) + (Number(ev.cacheReadTokens) || 0) + (Number(ev.outputTokens) || 0));
-      const dur = Number(ev.durationMs) || 0;
-      if (o.recentCompleteSec != null && o.recentCompleteSec <= 25 && ((Number(ev.totalCostUsd) || 0) >= 0.15 || dur >= 120000)) return 'comfort';
-      if (/(?<![a-z0-9])(xhigh|pro|opus|thinking|reason(?:ing|er)?)(?![a-z0-9])/.test(m) || tot >= 80000 || dur >= 45000) return 'academic';
-      if ((o.keysPer5s || 0) >= 12 || /(?<![a-z0-9])(flash|mini)(?![a-z0-9])/.test(m)) return 'turbo';
-    } else if ((o.keysPer5s || 0) >= 12) return 'turbo';
-    return hr >= 23 || hr < 5 || (o.idleSec || 0) >= 28 ? 'night' : 'casual';
+    const scCfg = (SHARED_RULES.sceneDetection && typeof SHARED_RULES.sceneDetection === 'object') ? SHARED_RULES.sceneDetection : {};
+    const hr = Number.isFinite(o.localHour) ? ((Math.floor(o.localHour) % 24) + 24) % 24 : new Date().getHours();
+    const kps = Math.max(0, Number(o.keysPer5s) || 0);
+    const idleSec = Math.max(0, Number(o.idleSec) || 0);
+    const evObj = (ev && typeof ev === 'object') ? ev : null;
+    const m = evObj ? String(evObj.rawModelName || evObj.modelName || '').toLowerCase() : '';
+    const tot = evObj ? Math.max(Number(evObj.totalTokens) || 0, (Number(evObj.inputTokens) || 0) + (Number(evObj.cacheReadTokens) || 0) + (Number(evObj.outputTokens) || 0)) : 0;
+    const dur = evObj ? Math.max(0, Number(evObj.durationMs) || 0) : 0;
+    const costUsd = evObj ? Math.max(0, Number(evObj.totalCostUsd) || 0) : 0;
+    const rcLimit = Number(scCfg.comfortRecentCompleteSec) || 25;
+    const comfortWindowOk = o.recentCompleteSec == null
+      ? true
+      : (Number.isFinite(Number(o.recentCompleteSec)) && Number(o.recentCompleteSec) >= 0 && Number(o.recentCompleteSec) <= rcLimit);
+    if (comfortWindowOk && (costUsd >= (Number(scCfg.comfortCostUsd) || 0.15) || dur >= (Number(scCfg.comfortDurationMs) || 120000))) return 'comfort';
+    if (kps >= (Number(scCfg.turboKeysPer5s) || 12)) return 'turbo';
+    if (hr >= (Number(scCfg.nightHourStart) || 23) || hr < (Number(scCfg.nightHourEnd) || 5) || idleSec >= (Number(scCfg.nightIdleSec) || 28)) return 'night';
+    const titleLower = String(o.fgTitle || '').toLowerCase();
+    const acadTitle = (Array.isArray(scCfg.academicTitleKeywords) ? scCfg.academicTitleKeywords : ['arxiv', 'scholar', 'paper', 'thesis', 'research'])
+      .some((kw) => kw && titleLower.includes(String(kw).toLowerCase()));
+    if (/(?<![a-z0-9])(xhigh|pro|opus|thinking|reason(?:ing|er)?)(?![a-z0-9])/.test(m) || tot >= (Number(scCfg.academicTokens) || 80000) || dur >= (Number(scCfg.academicDurationMs) || 45000) || acadTitle) return 'academic';
+    if (/(?<![a-z0-9])(flash|mini)(?![a-z0-9])/.test(m)) return 'turbo';
+    return 'casual';
   }
 
   function bilerpQuad(q, u, v) {
@@ -1011,13 +1058,21 @@
     return [lerp(tx, bx, v), lerp(ty, by, v)];
   }
   function normalizeEventCode(raw, key) {
-    const alias = { ShiftRight: 'ShiftLeft', ControlRight: 'ControlLeft', AltRight: 'AltLeft', NumpadEnter: 'Enter' };
     if (DESK_KEY_BY_CODE.has(raw)) return raw;
-    if (alias[raw]) return alias[raw];
+    const keyMap = {
+      ' ': 'Space', '/': 'Slash', ',': 'Comma', '.': 'Period', ';': 'Semicolon', "'": 'Quote',
+      '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash', '-': 'Minus', '=': 'Equal', '`': 'Backquote',
+      Escape: 'Escape', Enter: 'Enter', Backspace: 'Backspace', Tab: 'Tab', CapsLock: 'CapsLock',
+      ArrowUp: 'ArrowUp', ArrowDown: 'ArrowDown', ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight',
+      Insert: 'Insert', Home: 'Home', PageUp: 'PageUp', Delete: 'Delete', End: 'End', PageDown: 'PageDown',
+      PrintScreen: 'PrintScreen', ScrollLock: 'ScrollLock', Pause: 'Pause', NumLock: 'NumLock', ContextMenu: 'ContextMenu',
+    };
+    if (keyMap[key] && DESK_KEY_BY_CODE.has(keyMap[key])) return keyMap[key];
     const k = String(key || '').toUpperCase();
     if (k.length === 1 && k >= 'A' && k <= 'Z') return 'Key' + k;
     if (k.length === 1 && k >= '0' && k <= '9') return 'Digit' + k;
-    return key === ' ' ? 'Space' : key === '/' ? 'Slash' : '';
+    if (/^F([1-9]|1[0-2])$/.test(k)) return k;
+    return '';
   }
 
   // Light Celestial Starry Shadow DOM UI
@@ -1027,12 +1082,14 @@
   const shadow = hostEl.attachShadow({ mode: 'open' });
   const styleEl = document.createElement('style');
   styleEl.textContent = `
-    :host{all:initial;color-scheme:light;font-family:"Microsoft YaHei UI","PingFang SC","Segoe UI",system-ui,sans-serif;--lg-sheen:radial-gradient(120% 58% at 50% -18%,rgba(255,255,255,.58) 0%,rgba(255,255,255,.16) 48%,rgba(255,255,255,0) 76%);--lg-bg:var(--lg-sheen),linear-gradient(155deg,rgba(255,255,255,.72),rgba(244,248,255,.52) 52%,rgba(255,250,255,.62));--lg-bg-strong:var(--lg-sheen),linear-gradient(155deg,rgba(255,255,255,.80),rgba(244,248,255,.62) 54%,rgba(255,250,255,.70));--lg-blur:blur(24px) saturate(200%) brightness(1.05);--lg-border:1px solid rgba(255,255,255,.78);--lg-shadow:0 14px 36px rgba(15,23,42,.18),0 2px 8px rgba(15,23,42,.08),0 0 0 0.5px rgba(15,23,42,.10),inset 0 1.5px 0 rgba(255,255,255,.95),inset 0 -1px 0 rgba(255,255,255,.42),inset 1px 0 0 rgba(255,255,255,.55);--lg-shadow-sm:0 6px 18px rgba(15,23,42,.13),0 1px 3px rgba(15,23,42,.07),0 0 0 0.5px rgba(15,23,42,.09),inset 0 1.25px 0 rgba(255,255,255,.92),inset 0 -0.8px 0 rgba(255,255,255,.38),inset 0.8px 0 0 rgba(255,255,255,.50);--lg-ink:#0f172a;--lg-ink-soft:rgba(15,23,42,.72);--lg-pill-hover:rgba(255,255,255,.64);--lg-divider:rgba(15,23,42,.09)}
+    :host{all:initial;color-scheme:light;font-family:"Microsoft YaHei UI","PingFang SC","Segoe UI",system-ui,sans-serif;--lg-sheen:radial-gradient(120% 58% at 50% -18%,rgba(255,255,255,.58) 0%,rgba(255,255,255,.16) 48%,rgba(255,255,255,0) 76%);--lg-bg:var(--lg-sheen),linear-gradient(155deg,rgba(255,255,255,.72),rgba(244,248,255,.52) 52%,rgba(255,250,255,.62));--lg-bg-strong:var(--lg-sheen),linear-gradient(155deg,rgba(255,255,255,.80),rgba(244,248,255,.62) 54%,rgba(255,250,255,.70));--lg-blur:blur(24px) saturate(200%) brightness(1.05);--lg-border:1px solid rgba(255,255,255,.78);--lg-shadow:0 14px 36px rgba(15,23,42,.18),0 2px 8px rgba(15,23,42,.08),0 0 0 0.5px rgba(15,23,42,.10),inset 0 1.5px 0 rgba(255,255,255,.95),inset 0 -1px 0 rgba(255,255,255,.42),inset 1px 0 0 rgba(255,255,255,.55);--lg-shadow-sm:0 6px 18px rgba(15,23,42,.13),0 1px 3px rgba(15,23,42,.07),0 0 0 0.5px rgba(15,23,42,.09),inset 0 1.25px 0 rgba(255,255,255,.92),inset 0 -0.8px 0 rgba(255,255,255,.38),inset 0.8px 0 0 rgba(255,255,255,.50);--lg-ink:#0f172a;--lg-ink-soft:rgba(15,23,42,.72);--lg-pill-hover:rgba(255,255,255,.64);--lg-divider:rgba(15,23,42,.09);--lg-surface-soft:rgba(255,255,255,.52);--lg-modal-bg:rgba(255,255,255,.97);--lg-modal-border:rgba(196,181,253,.85);--lg-modal-ink:#1e293b;--lg-modal-title:#1e1b4b;--lg-modal-body:#334155}
+    :host([data-gcp-theme="dark"]){color-scheme:dark;--lg-sheen:radial-gradient(120% 58% at 50% -18%,rgba(148,163,184,.22) 0%,rgba(99,102,241,.10) 48%,rgba(15,23,42,0) 76%);--lg-bg:var(--lg-sheen),linear-gradient(155deg,rgba(24,28,46,.82),rgba(17,24,39,.76) 54%,rgba(30,27,54,.80));--lg-bg-strong:var(--lg-sheen),linear-gradient(155deg,rgba(28,33,54,.92),rgba(19,25,42,.88) 54%,rgba(36,30,62,.90));--lg-blur:blur(24px) saturate(180%) brightness(1.02);--lg-border:1px solid rgba(165,180,252,.28);--lg-shadow:0 16px 40px rgba(0,0,0,.48),0 3px 10px rgba(0,0,0,.32),0 0 0 0.5px rgba(165,180,252,.18),inset 0 1px 0 rgba(255,255,255,.14);--lg-shadow-sm:0 6px 18px rgba(0,0,0,.38),0 1px 3px rgba(0,0,0,.26),0 0 0 0.5px rgba(165,180,252,.16),inset 0 1px 0 rgba(255,255,255,.12);--lg-ink:#e2e8f0;--lg-ink-soft:rgba(203,213,225,.78);--lg-pill-hover:rgba(99,102,241,.28);--lg-divider:rgba(148,163,184,.20);--lg-surface-soft:rgba(30,41,59,.68);--lg-modal-bg:rgba(19,24,42,.97);--lg-modal-border:rgba(129,140,248,.52);--lg-modal-ink:#e2e8f0;--lg-modal-title:#e0e7ff;--lg-modal-body:#cbd5e1}
+    @media (prefers-color-scheme:dark){:host(:not([data-gcp-theme="light"])){color-scheme:dark;--lg-sheen:radial-gradient(120% 58% at 50% -18%,rgba(148,163,184,.22) 0%,rgba(99,102,241,.10) 48%,rgba(15,23,42,0) 76%);--lg-bg:var(--lg-sheen),linear-gradient(155deg,rgba(24,28,46,.82),rgba(17,24,39,.76) 54%,rgba(30,27,54,.80));--lg-bg-strong:var(--lg-sheen),linear-gradient(155deg,rgba(28,33,54,.92),rgba(19,25,42,.88) 54%,rgba(36,30,62,.90));--lg-blur:blur(24px) saturate(180%) brightness(1.02);--lg-border:1px solid rgba(165,180,252,.28);--lg-shadow:0 16px 40px rgba(0,0,0,.48),0 3px 10px rgba(0,0,0,.32),0 0 0 0.5px rgba(165,180,252,.18),inset 0 1px 0 rgba(255,255,255,.14);--lg-shadow-sm:0 6px 18px rgba(0,0,0,.38),0 1px 3px rgba(0,0,0,.26),0 0 0 0.5px rgba(165,180,252,.16),inset 0 1px 0 rgba(255,255,255,.12);--lg-ink:#e2e8f0;--lg-ink-soft:rgba(203,213,225,.78);--lg-pill-hover:rgba(99,102,241,.28);--lg-divider:rgba(148,163,184,.20);--lg-surface-soft:rgba(30,41,59,.68);--lg-modal-bg:rgba(19,24,42,.97);--lg-modal-border:rgba(129,140,248,.52);--lg-modal-ink:#e2e8f0;--lg-modal-title:#e0e7ff;--lg-modal-body:#cbd5e1}}
     .gcp-root{position:relative;display:block;box-sizing:border-box;pointer-events:none;color:var(--lg-ink)}
-    .gcp-stats-pop{position:absolute;right:calc(100% + 12px);bottom:0;width:min(296px,calc(100vw - 24px));max-width:calc(100vw - 24px);max-height:calc(100vh - 36px);overflow-y:auto;margin:0;z-index:26;pointer-events:auto;display:none}
+    .gcp-stats-pop{position:absolute;right:calc(100% + max(12px, var(--gcp-rail-ovf, 0px) + 12px));bottom:12px;width:min(352px,calc(100vw - 24px));max-width:calc(100vw - 24px);max-height:calc(100vh - 36px);overflow-y:auto;margin:0;z-index:26;pointer-events:auto;display:none}
     .gcp-stats-pop.is-above{right:0;bottom:calc(100% + var(--gcp-rail-h, 52px) + var(--gcp-above-hud, 0px))}
     .gcp-stats-pop.is-on{display:block}
-    .gcp-scard{position:relative;background:var(--lg-bg-strong);border:var(--lg-border);border-radius:18px;color:var(--lg-ink);box-shadow:var(--lg-shadow);backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);padding:11px 13px}
+    .gcp-scard{position:relative;background:var(--lg-bg-strong);border:var(--lg-border);border-radius:18px;color:var(--lg-ink);box-shadow:var(--lg-shadow);backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);padding:11px 13px 14px}
     .gcp-shead{display:flex;align-items:center;justify-content:space-between;gap:6px}
     .gcp-btn{appearance:none;border:1px solid rgba(255,255,255,.72);background:rgba(255,255,255,.56);color:var(--lg-ink);border-radius:999px;font-size:11.5px;font-weight:600;min-height:26px;padding:2px 9px;cursor:pointer;font-family:inherit;white-space:nowrap;flex-shrink:0;box-shadow:0 0 0 0.5px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.88)}
     .gcp-btn:hover{background:rgba(255,255,255,.82);color:#0f172a}
@@ -1053,7 +1110,11 @@
     .gcp-stabs{display:flex;gap:5px;margin:8px 0}
     .gcp-stab{appearance:none;flex:1;min-height:28px;border-radius:999px;border:1px solid rgba(255,255,255,.68);background:rgba(255,255,255,.46);color:var(--lg-ink-soft);font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;box-shadow:0 0 0 0.5px rgba(15,23,42,.06),inset 0 1px 0 rgba(255,255,255,.78)}
     .gcp-stab.is-on{background:rgba(255,255,255,.84);border-color:rgba(255,255,255,.92);color:var(--lg-ink);box-shadow:var(--lg-shadow-sm)}
-    .gcp-srank{display:flex;flex-direction:column;gap:4px;max-height:168px;overflow-y:auto;padding-right:2px}
+    .gcp-srank{display:flex;flex-direction:column;gap:4px;max-height:208px;overflow-y:auto;padding:2px 2px 10px}
+    .gcp-sheat-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;padding:4px 2px 10px}
+    .gcp-sheat-cell{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;padding:4px 2px;border-radius:8px;border:1px solid rgba(148,163,184,.28);background:rgba(241,245,249,.6);font-family:Consolas,ui-monospace,monospace;font-size:11px;font-weight:700;color:var(--lg-ink)}
+    .gcp-sheat-cell small{font-size:11px;font-weight:600;opacity:.82}
+    :host([data-gcp-theme="dark"]) .gcp-sheat-cell{border-color:rgba(148,163,184,.22);color:#f1f5f9}
     .gcp-srow{display:flex;align-items:center;gap:8px;font-size:12.5px}
     .gcp-snum{width:22px;font-size:11px;font-weight:700;color:rgba(15,23,42,.56);text-align:right;font-variant-numeric:tabular-nums}
     .gcp-schar{min-width:44px;max-width:68px;padding:2px 7px;border-radius:8px;background:rgba(255,255,255,.64);border:1px solid rgba(255,255,255,.80);font-size:13px;font-weight:700;color:var(--lg-ink);text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;box-shadow:0 0 0 0.5px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.88)}
@@ -1065,6 +1126,7 @@
 
     .gcp-stage-wrap{position:relative;display:inline-block;overflow:visible;pointer-events:none}
     .gcp-stage-wrap.is-soft-bottom .gcp-gl-canvas,.gcp-stage-wrap.is-soft-bottom .gcp-fx-canvas{-webkit-mask-image:linear-gradient(to bottom,#000 0%,#000 72%,rgba(0,0,0,.45) 88%,transparent 100%);mask-image:linear-gradient(to bottom,#000 0%,#000 72%,rgba(0,0,0,.45) 88%,transparent 100%)}
+    .gcp-stage-wrap.is-small-simplified .gcp-gl-canvas{-webkit-mask-image:linear-gradient(to bottom,#000 0%,#000 46%,rgba(0,0,0,.72) 56%,rgba(0,0,0,.24) 65%,transparent 72%);mask-image:linear-gradient(to bottom,#000 0%,#000 46%,rgba(0,0,0,.72) 56%,rgba(0,0,0,.24) 65%,transparent 72%)}
     .gcp-gl-canvas{display:block;position:relative;z-index:1;background:transparent;pointer-events:none}
     .gcp-fx-canvas,.gcp-canvas{position:absolute;inset:0;z-index:2;display:block;background:transparent;cursor:grab;pointer-events:auto}.gcp-canvas.is-drag{cursor:grabbing}
     .gcp-reach-canvas{position:absolute;z-index:4;display:none;pointer-events:none;background:transparent}
@@ -1073,7 +1135,7 @@
     .gcp-top-rail.is-inside{width:auto;bottom:auto;top:4px;left:4px;right:4px;padding-bottom:0}
     .gcp-rail-row1{position:relative;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:3px 4px;min-height:24px;width:100%;pointer-events:none}
     .gcp-rail-left{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:3px 4px;min-width:0;max-width:100%;flex:0 1 auto;overflow:visible;pointer-events:none}
-    .gcp-rail-right{position:relative;display:none;align-items:center;gap:3px;flex-shrink:0;opacity:0;pointer-events:none;transition:opacity 180ms ease}
+    .gcp-rail-right{position:relative;display:inline-flex;align-items:center;gap:3px;flex-shrink:0;opacity:0.72;pointer-events:auto;transition:opacity 180ms ease}
     .gcp-rail-right::after{content:'';position:absolute;inset:-4px 0 -10px -4px;z-index:-1}
     .gcp-root:hover .gcp-rail-row1,.gcp-root:focus-within .gcp-rail-row1{justify-content:center}
     .gcp-root:hover .gcp-rail-right,.gcp-root:focus-within .gcp-rail-right,.gcp-rail-right.is-open{display:inline-flex;opacity:1;pointer-events:auto}
@@ -1084,14 +1146,17 @@
     .gcp-star-stats-btn.is-on{opacity:1;color:#b45309;border-color:rgba(255,255,255,.88);background:var(--lg-sheen),linear-gradient(145deg,rgba(255,251,235,.86),rgba(254,243,199,.68));box-shadow:var(--lg-shadow-sm)}
     .gcp-reset-btn{color:rgba(15,23,42,.86);font-weight:800}
 
-    .gcp-wpm-pill{padding:3px 10px;border-radius:999px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);font-family:Consolas,ui-monospace,monospace;font-size:11.5px;font-weight:800;letter-spacing:.2px;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow-sm);pointer-events:none;display:none;white-space:nowrap}
-    .gcp-wpm-pill.is-on{display:inline-flex;align-items:center;gap:4px}
-    .gcp-wpm-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;padding:5px 10px;border-radius:10px;background:rgba(255,255,255,.48);border:1px solid rgba(255,255,255,.68);font-size:11.5px;font-weight:600;color:var(--lg-ink-soft);box-shadow:0 0 0 0.5px rgba(15,23,42,.06),inset 0 1px 0 rgba(255,255,255,.78)}
-    .gcp-wpm-item strong{font-family:Consolas,ui-monospace,monospace;font-size:12.5px;font-weight:800;color:var(--lg-ink)}
+    .gcp-cpm-pill{padding:3px 10px;border-radius:999px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);font-family:Consolas,ui-monospace,monospace;font-size:11.5px;font-weight:800;letter-spacing:.2px;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow-sm);pointer-events:auto;cursor:pointer;user-select:none;display:none;white-space:nowrap;transition:transform 140ms ease,background 140ms ease,box-shadow 140ms ease}
+    .gcp-cpm-pill:hover{transform:scale(1.04);background:var(--lg-sheen),rgba(255,255,255,.88);box-shadow:var(--lg-shadow)}
+    .gcp-cpm-pill.is-on{display:inline-flex;align-items:center;gap:4px}
+    .gcp-cpm-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;padding:5px 10px;border-radius:10px;background:rgba(255,255,255,.48);border:1px solid rgba(255,255,255,.68);font-size:11.5px;font-weight:600;color:var(--lg-ink-soft);box-shadow:0 0 0 0.5px rgba(15,23,42,.06),inset 0 1px 0 rgba(255,255,255,.78);cursor:pointer;user-select:none}
+    .gcp-cpm-item strong{font-family:Consolas,ui-monospace,monospace;font-size:12.5px;font-weight:800;color:var(--lg-ink)}
+    .gcp-wink-layer{position:absolute;inset:0;pointer-events:none;overflow:visible;z-index:16}
+    .gcp-wink-text{position:absolute;left:0;top:0;font-style:italic;font-weight:900;font-family:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;white-space:nowrap;pointer-events:none;line-height:1;letter-spacing:.5px;color:#e11d74;text-shadow:0 0 2px #fff,1px 1px 0 #fff,-1px -1px 0 #fff,1px -1px 0 #fff,-1px 1px 0 #fff,0 2px 6px rgba(168,85,247,.38);transform-origin:0 50%}
     .gcp-rank-row{display:flex;flex-direction:column;gap:4px;margin-top:6px;padding:6px 10px;border-radius:10px;background:rgba(255,255,255,.52);border:1px solid rgba(255,255,255,.72);font-size:11.5px;color:var(--lg-ink);box-shadow:0 0 0 0.5px rgba(15,23,42,.06),inset 0 1px 0 rgba(255,255,255,.80)}
     .gcp-rank-head{display:flex;align-items:center;justify-content:space-between;gap:6px}
     .gcp-rank-title{font-weight:700}
-    .gcp-rank-sub{font-size:10.5px;color:var(--lg-ink-soft);font-weight:600}
+    .gcp-rank-sub{font-size:11px;color:var(--lg-ink-soft);font-weight:600}
     .gcp-rank-track{height:5px;border-radius:999px;background:rgba(15,23,42,.08);overflow:hidden}
     .gcp-rank-fill{height:100%;border-radius:999px;transition:width 240ms ease}
 
@@ -1100,6 +1165,7 @@
     .gcp-whisper.is-side-right{bottom:auto;top:10px;left:calc(100% + 10px);right:auto}
     .gcp-whisper.is-side-left{bottom:auto;top:10px;right:calc(100% + 10px);left:auto}
     .gcp-whisper.is-below{bottom:auto;top:calc(100% + 8px);right:12px}
+    .gcp-whisper.is-popover-yield{opacity:0!important;pointer-events:none!important}
     .gcp-whisper[data-kind="happy"]{background:var(--lg-sheen),linear-gradient(155deg,rgba(255,255,255,.78),rgba(255,244,249,.62) 55%,rgba(244,248,255,.64))}
     .gcp-whisper[data-kind="cozy"]{background:var(--lg-sheen),linear-gradient(155deg,rgba(255,255,255,.80),rgba(255,251,235,.64) 60%,rgba(244,248,255,.62))}
 
@@ -1150,19 +1216,145 @@
     .gcp-todo-fill-all:hover{background:#4f46e5;border-color:#4f46e5;color:#ffffff}
     .gcp-todo-fill-all.is-done{background:#d1fae5;border-color:#34d399;color:#065f46}
 
-    .gcp-roam-wrap{position:fixed;left:0;top:0;width:${ROAM_BOX_SIZE}px;height:${ROAM_BOX_SIZE}px;z-index:2147483002;pointer-events:none;display:none;user-select:none;-webkit-user-select:none}
+    .gcp-rm-panel{position:absolute;bottom:calc(100% + var(--gcp-rail-h, 52px) + var(--gcp-above-hud, 0px));right:6px;margin:0;z-index:24;width:min(380px,calc(100vw - 24px));max-width:calc(100vw - 24px);max-height:min(620px,calc(100vh - 120px));overflow:hidden;box-sizing:border-box;padding:12px 13px;border-radius:18px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);box-shadow:var(--lg-shadow);backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);pointer-events:auto;display:none}
+    .gcp-rm-panel.is-on{display:flex;flex-direction:column}
+    .gcp-rm-panel.is-below{bottom:auto;top:calc(100% + 8px)}
+    .gcp-rm-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;flex-shrink:0}
+    .gcp-rm-title{font-size:13px;font-weight:800;color:#312e81}
+    .gcp-rm-head-btns{display:inline-flex;align-items:center;gap:4px}
+    .gcp-rm-icon-btn{appearance:none;width:24px;height:24px;padding:0;border-radius:999px;border:1px solid #ddd6fe;background:rgba(255,255,255,.92);color:#4338ca;font-size:13px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+    .gcp-rm-icon-btn:hover{background:#eef2ff}
+    .gcp-rm-tabs{display:flex;gap:6px;margin-bottom:8px;flex-shrink:0}
+    .gcp-rm-tab{flex:1;appearance:none;height:26px;border-radius:9px;border:1px solid #ddd6fe;background:rgba(245,243,255,.9);color:#4338ca;font-size:11.5px;font-weight:700;cursor:pointer;font-family:inherit}
+    .gcp-rm-tab.is-on{background:#4f46e5;border-color:#4338ca;color:#ffffff}
+    .gcp-rm-proj-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;flex-shrink:0}
+    .gcp-rm-proj-name{font-size:12px;font-weight:700;color:#1e1b4b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gcp-rm-proj-sel{flex:1;min-width:0}
+    .gcp-rm-pct{flex-shrink:0;font-size:11.5px;font-weight:800;color:#4f46e5;font-family:Consolas,ui-monospace,monospace}
+    .gcp-rm-progress{height:6px;border-radius:999px;background:#e0e7ff;overflow:hidden;margin-bottom:6px;flex-shrink:0}
+    .gcp-rm-progress-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#6366f1,#8b5cf6);transition:width 180ms ease}
+    .gcp-rm-meta-line{font-size:11px;line-height:1.35;color:#475569;margin-bottom:3px;flex-shrink:0}
+    .gcp-rm-filters{display:flex;flex-wrap:wrap;gap:4px;margin:5px 0;flex-shrink:0}
+    .gcp-rm-chip{appearance:none;height:21px;padding:0 7px;border-radius:999px;border:1px solid #ddd6fe;background:rgba(255,255,255,.88);color:#475569;font-size:11px;font-weight:600;cursor:pointer;font-family:inherit}
+    .gcp-rm-chip.is-on{background:#4f46e5;border-color:#4338ca;color:#ffffff}
+    .gcp-rm-chip.is-layer.is-on{background:#312e81;border-color:#312e81;color:#ffffff}
+    .gcp-rm-list{display:flex;flex-direction:column;gap:7px;flex:1 1 auto;min-height:0;overflow-y:auto;padding-right:3px;margin-top:6px}
+    .gcp-rm-list::-webkit-scrollbar,.gcp-rm-form::-webkit-scrollbar{width:5px}
+    .gcp-rm-list::-webkit-scrollbar-thumb,.gcp-rm-form::-webkit-scrollbar-thumb{background:rgba(167,139,250,.55);border-radius:999px}
+    .gcp-rm-group{display:flex;flex-direction:column;gap:4px}
+    .gcp-rm-ghead{appearance:none;display:flex;align-items:center;gap:6px;width:100%;padding:4px 8px;border-radius:8px;border:1px solid #ddd6fe;background:rgba(238,242,255,.92);color:#312e81;font-size:11.5px;font-weight:700;cursor:pointer;font-family:inherit;text-align:left}
+    .gcp-rm-glabel{flex:1}
+    .gcp-rm-gbadge{font-family:Consolas,ui-monospace,monospace;font-size:11px;color:#4f46e5}
+    .gcp-rm-gitems{display:flex;flex-direction:column;gap:4px}
+    .gcp-rm-gempty{font-size:11px;color:#64748b;text-align:center;padding:8px 0}
+    .gcp-rm-item{display:flex;align-items:flex-start;gap:7px;padding:7px 8px;border-radius:10px;background:rgba(255,255,255,.94);border:1px solid #e2dcfb;border-left:3px solid #a78bfa}
+    .gcp-rm-item[data-st="doing"]{border-left-color:#6366f1}
+    .gcp-rm-item[data-st="blocked"]{border-left-color:#f43f5e}
+    .gcp-rm-item[data-st="done"]{border-left-color:#10b981;opacity:.86}
+    .gcp-rm-chk{appearance:none;flex-shrink:0;width:19px;height:19px;margin-top:1px;padding:0;border-radius:999px;border:1.5px solid #a78bfa;background:#fff;color:#fff;font-size:11px;font-weight:800;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+    .gcp-rm-item.is-done .gcp-rm-chk{background:#10b981;border-color:#059669}
+    .gcp-rm-ibody{flex:1;min-width:0;cursor:pointer}
+    .gcp-rm-imeta{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-bottom:3px}
+    .gcp-rm-st{appearance:none;padding:0 5px;height:18px;border-radius:999px;border:1px solid #c7d2fe;background:#eef2ff;color:#4338ca;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit}
+    .gcp-rm-st[data-st="done"]{background:#ecfdf5;border-color:#86efac;color:#047857}
+    .gcp-rm-st[data-st="blocked"]{background:#fff1f2;border-color:#fda4af;color:#be123c}
+    .gcp-rm-prio{font-size:11px;font-weight:800;color:#4f46e5}
+    .gcp-rm-prio[data-p="1"]{color:#be123c}
+    .gcp-rm-src{font-size:11px;font-weight:600;padding:0 5px;border-radius:5px;background:#ecfdf5;color:#047857;border:1px solid #a7f3d0}
+    .gcp-rm-src[data-src="public"]{background:#eff6ff;color:#1d4ed8;border-color:#bfdbfe}
+    .gcp-rm-src[data-src="field"]{background:#fffbeb;color:#b45309;border-color:#fde68a}
+    .gcp-rm-target{font-family:Consolas,ui-monospace,monospace;font-size:11px;color:#475569;background:#f1f5f9;padding:0 4px;border-radius:4px;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gcp-rm-ititle{font-size:11.5px;font-weight:700;line-height:1.35;color:#1e1b4b;word-break:break-word}
+    .gcp-rm-item.is-done .gcp-rm-ititle{text-decoration:line-through;color:#64748b}
+    .gcp-rm-idetail{margin-top:2px;font-size:11px;line-height:1.4;color:#475569;word-break:break-word;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+    .gcp-rm-item.is-exp .gcp-rm-idetail{display:block;-webkit-line-clamp:unset;overflow:visible}
+    .gcp-rm-iacts{display:flex;flex-direction:column;gap:3px;flex-shrink:0}
+    .gcp-rm-mini{appearance:none;height:20px;padding:0 6px;border-radius:6px;border:1px solid #d8cffc;background:#f5f3ff;color:#4338ca;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;white-space:nowrap}
+    .gcp-rm-mini.is-fill{background:#eef2ff;border-color:#a5b4fc}
+    .gcp-rm-mini.is-danger{background:#fff1f2;border-color:#fda4af;color:#be123c}
+    .gcp-rm-mini:hover{background:#4f46e5;color:#fff;border-color:#4f46e5}
+    .gcp-rm-mini.is-danger:hover{background:#e11d48;color:#fff;border-color:#be123c}
+    .gcp-rm-form{margin:0;padding:8px;border-radius:11px;background:rgba(255,255,255,.95);border:1px solid #c4b5fd;display:flex;flex-direction:column;gap:5px;flex-shrink:0}
+    .gcp-rm-form-title{font-size:11.5px;font-weight:700;color:#312e81}
+    .gcp-rm-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
+    .gcp-rm-input,.gcp-rm-select,.gcp-rm-textarea{box-sizing:border-box;width:100%;padding:4px 7px;border-radius:7px;border:1px solid #d8cffc;background:#fff;color:#1e1b4b;font-size:11px;font-family:inherit}
+    .gcp-rm-textarea{resize:vertical;min-height:38px}
+    .gcp-rm-form-actions{display:flex;justify-content:flex-end;gap:6px}
+    .gcp-rm-empty{padding:10px 4px;display:flex;flex-direction:column;gap:6px;flex:1 1 auto;min-height:0;overflow-y:auto}
+    .gcp-rm-empty-title{font-size:12px;font-weight:700;color:#312e81}
+    .gcp-rm-empty-hint{font-size:11px;color:#475569}
+    .gcp-rm-reg-row{display:flex;gap:6px}
+    .gcp-rm-foot{display:flex;align-items:center;gap:6px;margin-top:8px;padding-top:7px;border-top:1px dashed #ddd6fe;flex-shrink:0}
+    .gcp-rm-btn{appearance:none;height:25px;padding:0 10px;border-radius:999px;border:1px solid #c4b5fd;background:#eef2ff;color:#4338ca;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;font-family:inherit}
+    .gcp-rm-btn.is-primary{background:#4f46e5;border-color:#4338ca;color:#fff}
+    .gcp-rm-fb{flex:1;min-width:0;font-size:11px;font-weight:600;color:#047857;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gcp-rm-fb.is-err{color:#be123c}
+
+    .gcp-dbg-panel{position:fixed;z-index:2147483006;width:min(368px,calc(100vw - 16px));max-height:min(660px,calc(100vh - 24px));box-sizing:border-box;padding:11px 12px;border-radius:18px;background:linear-gradient(155deg,rgba(255,255,255,.95),rgba(244,246,255,.92));border:1px solid rgba(199,210,254,.92);color:#1e1b4b;box-shadow:0 18px 46px rgba(15,23,42,.26),inset 0 1px 0 rgba(255,255,255,.96);backdrop-filter:blur(18px) saturate(1.35);-webkit-backdrop-filter:blur(18px) saturate(1.35);pointer-events:auto;display:none;flex-direction:column;gap:7px;font-family:inherit;user-select:none;-webkit-user-select:none}
+    .gcp-dbg-panel.is-on{display:flex}
+    .gcp-dbg-head{display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:move;flex-shrink:0}
+    .gcp-dbg-title-wrap{display:flex;align-items:center;gap:6px;min-width:0}
+    .gcp-dbg-title{font-size:12.5px;font-weight:800;color:#312e81;white-space:nowrap}
+    .gcp-dbg-badge{font-family:Consolas,ui-monospace,monospace;font-size:11px;font-weight:700;padding:1.5px 6px;border-radius:999px;background:rgba(238,242,255,.92);border:1px solid #c7d2fe;color:#4338ca;white-space:nowrap}
+    .gcp-dbg-badge.is-scale{background:#fffbeb;border-color:#fde68a;color:#b45309}
+    .gcp-dbg-icon-btn{appearance:none;width:23px;height:23px;padding:0;border-radius:999px;border:1px solid #ddd6fe;background:rgba(255,255,255,.92);color:#4338ca;font-size:13px;font-weight:800;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+    .gcp-dbg-icon-btn:hover{background:#4f46e5;color:#fff;border-color:#4f46e5}
+    .gcp-dbg-status{padding:7px 9px;border-radius:11px;background:rgba(255,255,255,.78);border:1px solid #e0e7ff;display:flex;flex-direction:column;gap:4px;flex-shrink:0}
+    .gcp-dbg-status-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
+    .gcp-dbg-mono{font-family:Consolas,ui-monospace,monospace;font-size:11px;font-weight:700;color:#1e1b4b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gcp-dbg-phase{font-family:Consolas,ui-monospace,monospace;font-size:11px;font-weight:800;padding:1px 6px;border-radius:999px;background:#eef2ff;color:#4338ca;border:1px solid #c7d2fe;flex-shrink:0}
+    .gcp-dbg-phase[data-phase="anticipation"],.gcp-dbg-phase[data-phase="closing"]{background:#fef3c7;border-color:#fcd34d;color:#92400e}
+    .gcp-dbg-phase[data-phase="peak_swap"]{background:#fce7f3;border-color:#f472b6;color:#9d174d}
+    .gcp-dbg-phase[data-phase="overshoot"],.gcp-dbg-phase[data-phase="opening"]{background:#d1fae5;border-color:#6ee7b7;color:#065f46}
+    .gcp-dbg-prog{height:4px;border-radius:999px;background:#e0e7ff;overflow:hidden}
+    .gcp-dbg-prog-fill{height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#6366f1,#ec4899);transition:width 50ms linear}
+    .gcp-dbg-lab{padding:7px 9px;border-radius:11px;background:rgba(245,243,255,.78);border:1px solid #ddd6fe;display:flex;flex-direction:column;gap:6px;flex-shrink:0}
+    .gcp-dbg-sec-title{font-size:11px;font-weight:800;color:#312e81}
+    .gcp-dbg-ab-grid{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:5px}
+    .gcp-dbg-select,.gcp-dbg-search{box-sizing:border-box;width:100%;height:26px;padding:0 7px;border-radius:8px;border:1px solid #d8cffc;background:#fff;color:#1e1b4b;font-size:11px;font-family:inherit}
+    .gcp-dbg-ctrl-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
+    .gcp-dbg-pill-group{display:flex;gap:3px}
+    .gcp-dbg-chip{appearance:none;height:21px;padding:0 7px;border-radius:999px;border:1px solid #ddd6fe;background:rgba(255,255,255,.9);color:#475569;font-size:11px;font-weight:700;cursor:pointer;font-family:inherit;white-space:nowrap}
+    .gcp-dbg-chip.is-on{background:#4f46e5;border-color:#4338ca;color:#fff}
+    .gcp-dbg-btn-row{display:flex;gap:5px}
+    .gcp-dbg-btn{flex:1;appearance:none;height:25px;padding:0 8px;border-radius:999px;border:1px solid #c4b5fd;background:#fff;color:#4338ca;font-size:11px;font-weight:800;cursor:pointer;font-family:inherit;white-space:nowrap}
+    .gcp-dbg-btn.is-primary{background:#4f46e5;border-color:#4338ca;color:#fff}
+    .gcp-dbg-btn.is-warn{background:#fff1f2;border-color:#fda4af;color:#be123c}
+    .gcp-dbg-btn:hover{filter:brightness(0.96)}
+    .gcp-dbg-filter{display:flex;flex-direction:column;gap:5px;flex-shrink:0}
+    .gcp-dbg-cats{display:flex;flex-wrap:wrap;gap:3px}
+    .gcp-dbg-list{flex:1 1 auto;min-height:110px;overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding-right:2px}
+    .gcp-dbg-list::-webkit-scrollbar{width:5px}
+    .gcp-dbg-list::-webkit-scrollbar-thumb{background:rgba(167,139,250,.55);border-radius:999px}
+    .gcp-dbg-group{display:flex;flex-direction:column;gap:3px}
+    .gcp-dbg-ghead{font-size:11px;font-weight:800;color:#4338ca;padding:2px 4px;background:rgba(238,242,255,.88);border-radius:6px}
+    .gcp-dbg-row{display:flex;align-items:center;gap:4px}
+    .gcp-dbg-row-play{flex:1;min-width:0;appearance:none;display:flex;align-items:center;gap:5px;padding:4px 7px;border-radius:8px;border:1px solid #e2dcfb;background:rgba(255,255,255,.94);color:#1e1b4b;font-size:11px;font-weight:600;cursor:pointer;text-align:left;font-family:inherit}
+    .gcp-dbg-row-play:hover{background:#eef2ff;border-color:#a5b4fc}
+    .gcp-dbg-row.is-unavail .gcp-dbg-row-play{opacity:0.55}
+    .gcp-dbg-dot{width:6px;height:6px;border-radius:999px;background:#10b981;flex-shrink:0}
+    .gcp-dbg-dot.is-off{background:#cbd5e1}
+    .gcp-dbg-row-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gcp-dbg-row-id{font-family:Consolas,ui-monospace,monospace;font-size:11px;color:#64748b;flex-shrink:0}
+    .gcp-dbg-ab-btn{appearance:none;width:21px;height:21px;padding:0;border-radius:6px;border:1px solid #ddd6fe;background:#fff;color:#475569;font-size:11px;font-weight:800;cursor:pointer;font-family:Consolas,ui-monospace,monospace;flex-shrink:0}
+    .gcp-dbg-ab-btn.is-a{background:#4f46e5;border-color:#4338ca;color:#fff}
+    .gcp-dbg-ab-btn.is-b{background:#db2777;border-color:#be185d;color:#fff}
+    .gcp-dbg-empty{padding:14px;text-align:center;font-size:11px;color:#64748b}
+
+    .gcp-roam-wrap{position:fixed;left:0;top:0;width:${ROAM_BOX_SIZE}px;height:${ROAM_BOX_SIZE}px;z-index:2147483002;pointer-events:none;display:none;user-select:none;-webkit-user-select:none;transition:transform 220ms cubic-bezier(.22,1,.36,1)}
     .gcp-roam-canvas{display:block;width:${ROAM_BOX_SIZE}px;height:${ROAM_BOX_SIZE}px;background:transparent}
-    .gcp-roam-bubble{position:absolute;bottom:calc(100% - 6px);left:50%;transform:translateX(-50%);width:max-content;max-width:276px;box-sizing:border-box;padding:7px 13px;border-radius:16px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);font-size:12.5px;font-weight:600;line-height:1.42;white-space:normal;word-break:break-word;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow)}
+    .gcp-roam-bubble{position:absolute;bottom:calc(100% + 4px);left:50%;transform:translateX(-50%);width:max-content;max-width:276px;box-sizing:border-box;padding:7px 13px;border-radius:16px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);font-size:12.5px;font-weight:600;line-height:1.42;white-space:normal;word-break:break-word;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow)}
     .gcp-roam-bubble.is-below{bottom:auto;top:calc(100% + 10px)}
-    .gcp-roam-word{position:absolute;left:50%;top:${Math.round(ROAM_BOX_SIZE * 0.375)}px;transform:translate(-50%,-50%);width:max-content;max-width:126px;box-sizing:border-box;padding:2.5px 8px;border-radius:999px;background:var(--lg-sheen),linear-gradient(145deg,rgba(255,251,235,.88),rgba(255,255,255,.74));border:var(--lg-border);color:var(--lg-ink);font-size:11.5px;font-weight:800;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow-sm);display:none;z-index:2}
+    .gcp-roam-word{position:absolute;left:39%;top:${Math.round(ROAM_BOX_SIZE * 0.365)}px;transform:translate(-92%,-100%);width:max-content;max-width:168px;box-sizing:border-box;padding:3px 10px;border-radius:999px;background:linear-gradient(145deg,rgba(255,253,245,.96),rgba(238,242,255,.94));border:1px solid rgba(99,102,241,.42);color:#1e1b4b;font-size:11.5px;font-weight:800;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:0 4px 12px rgba(49,46,129,.16);display:none;z-index:2}
     .gcp-roam-word.is-held{display:block}
+    :host([data-gcp-theme="dark"]) .gcp-roam-word{background:linear-gradient(145deg,rgba(24,22,52,.94),rgba(42,36,80,.92));border-color:rgba(167,139,250,.62);color:#f8fafc;box-shadow:0 6px 16px rgba(0,0,0,.45)}
 
     .gcp-squeeze-bubble{position:absolute;bottom:calc(100% + 6px);right:0;margin:0;z-index:22;appearance:none;max-width:320px;padding:7px 14px;border-radius:16px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);font-size:13px;font-weight:700;line-height:1.35;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow);cursor:pointer;pointer-events:auto;display:none;font-family:inherit}
     .gcp-squeeze-bubble.is-on{display:block}
 
-    .gcp-key-popups{display:none;flex-wrap:wrap;justify-content:center;gap:4px;width:100%;max-width:100%;overflow:visible;pointer-events:none;align-items:center;min-height:22px}
+    .gcp-key-popups{display:none;flex-wrap:wrap;justify-content:center;gap:5px;width:100%;max-width:100%;overflow:visible;pointer-events:none;align-items:center;min-height:24px;padding:1px 2px;box-sizing:border-box}
     .gcp-key-popups.is-on{display:flex}
-    .gcp-kpop{padding:2px 8px;border-radius:999px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);font-family:Consolas,ui-monospace,monospace;font-size:11px;font-weight:800;flex-shrink:0;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow-sm);transition:opacity 120ms linear}
+    .gcp-kpop{padding:2.5px 9px;border-radius:999px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);font-family:Consolas,ui-monospace,monospace;font-size:11px;font-weight:800;line-height:1.25;letter-spacing:.2px;flex-shrink:0;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow-sm);transition:opacity 120ms linear}
     .gcp-kpop.center{color:#6d28d9;border-color:rgba(167,139,250,.85);background:var(--lg-sheen),linear-gradient(155deg,rgba(255,255,255,.92),rgba(237,233,254,.82))}
     .gcp-kpop.right{color:#be185d;background:var(--lg-sheen),linear-gradient(155deg,rgba(255,255,255,.78),rgba(253,242,248,.66))}
     .gcp-kpop.space{color:#0369a1;background:var(--lg-sheen),linear-gradient(155deg,rgba(255,255,255,.78),rgba(240,249,255,.66))}
@@ -1173,10 +1365,19 @@
     .gcp-bug-badge{position:absolute;transform:translate(-50%,-50%);z-index:16;padding:2px 8px;border-radius:999px;background:#fef2f2;border:1.5px solid #ef4444;color:#b91c1c;font-size:12.5px;font-weight:800;box-shadow:0 4px 12px rgba(239,68,68,.20);pointer-events:none;display:none}
     .gcp-bug-badge.is-on{display:block}
 
-    .gcp-goodnight-card{position:absolute;left:8px;bottom:10px;z-index:16;padding:8px 13px;border-radius:16px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow);pointer-events:none;display:none}
+    .gcp-goodnight-card{position:absolute;left:50%;transform:translateX(-50%);bottom:calc(100% + var(--gcp-rail-h, 52px) + 6px);width:max-content;max-width:min(300px,calc(100vw - 24px));z-index:21;padding:9px 14px;border-radius:16px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow);pointer-events:none;display:none;text-align:center}
     .gcp-goodnight-card.is-on{display:block}
     .gcp-gn-title{font-size:12.5px;font-weight:700;color:#b45309;margin-bottom:2px}
+    :host([data-gcp-theme="dark"]) .gcp-gn-title{color:#fcd34d}
     .gcp-gn-sub{font-family:Consolas,ui-monospace,monospace;font-size:12px;font-weight:700;color:var(--lg-ink)}
+    .gcp-gn-highlights{margin-top:3px;font-size:11px;font-weight:600;color:var(--lg-ink-soft);white-space:normal}
+    .gcp-focus-badge{display:none;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;border:1px solid rgba(139,92,246,.45);background:rgba(109,40,217,.12);color:#5b21b6;font-size:11px;font-weight:700;line-height:1.25;white-space:nowrap;flex-shrink:0;box-shadow:var(--lg-shadow-sm)}
+    .gcp-focus-badge.is-on{display:inline-flex}
+    :host([data-gcp-theme="dark"]) .gcp-focus-badge{background:rgba(88,28,135,.48);border-color:rgba(196,181,253,.52);color:#ede9fe}
+    @media (prefers-color-scheme:dark){:host(:not([data-gcp-theme="light"])) .gcp-focus-badge{background:rgba(88,28,135,.48);border-color:rgba(196,181,253,.52);color:#ede9fe}}
+    .gcp-ob-privacy{margin:6px 0 10px;padding:6px 9px;border-radius:10px;background:var(--lg-surface-soft);border:1px solid var(--lg-divider);font-size:11px;color:var(--lg-modal-body)}
+    .gcp-ob-privacy summary{cursor:pointer;font-weight:700;color:var(--lg-modal-title)}
+    .gcp-ob-privacy-note{margin:5px 0 6px;line-height:1.45}
 
     .gcp-hud-card{position:absolute;top:calc(100% - 2px);right:0;width:276px;box-sizing:border-box;margin:0;z-index:19;padding:8px 9px;border-radius:16px;background:var(--lg-bg);border:var(--lg-border);backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow);pointer-events:auto;display:none}
     .gcp-hud-card.is-above{top:auto;bottom:calc(100% + var(--gcp-rail-h, 52px))}
@@ -1189,10 +1390,12 @@
 
     .gcp-pill-mode{appearance:none;min-height:38px;padding:6px 16px;border-radius:999px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);font-size:13px;font-weight:700;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);box-shadow:var(--lg-shadow);cursor:pointer;pointer-events:auto;display:none;align-items:center;gap:8px;font-family:inherit}
     .gcp-pill-mode.is-on{display:inline-flex}
-    .gcp-pill-mode.asleep{background:var(--lg-sheen),linear-gradient(155deg,rgba(255,252,235,.86),rgba(254,243,199,.68));border-color:rgba(255,255,255,.88)}
+    .gcp-pill-mode.asleep{background:var(--lg-sheen),linear-gradient(155deg,rgba(255,252,235,.94),rgba(254,243,199,.86));border-color:rgba(217,119,6,.38);color:#1e1b4b}
+    :host([data-gcp-theme="dark"]) .gcp-pill-mode.asleep{background:rgba(24,29,48,0.88);border:1px solid rgba(167,139,250,0.48);color:#f1f5f9;box-shadow:0 12px 30px rgba(0,0,0,.5)}
+    @media (prefers-color-scheme:dark){:host(:not([data-gcp-theme="light"])) .gcp-pill-mode.asleep{background:rgba(24,29,48,0.88);border:1px solid rgba(167,139,250,0.48);color:#f1f5f9;box-shadow:0 12px 30px rgba(0,0,0,.5)}}
     .gcp-pill-usd{font-family:Consolas,ui-monospace,monospace;color:#b45309;font-weight:700}
 
-    .gcp-root.is-lock,.gcp-root.is-lock .gcp-canvas,.gcp-root.is-lock .gcp-gl-canvas,.gcp-root.is-lock .gcp-stats-pop,.gcp-root.is-lock .gcp-hud-card,.gcp-root.is-lock .gcp-star-stats-btn,.gcp-root.is-lock .gcp-reset-btn,.gcp-root.is-lock .gcp-todo-bubble,.gcp-root.is-lock .gcp-owner-mem{pointer-events:none!important}
+    .gcp-root.is-lock,.gcp-root.is-lock .gcp-canvas,.gcp-root.is-lock .gcp-gl-canvas,.gcp-root.is-lock .gcp-stats-pop,.gcp-root.is-lock .gcp-hud-card,.gcp-root.is-lock .gcp-star-stats-btn,.gcp-root.is-lock .gcp-reset-btn,.gcp-root.is-lock .gcp-todo-bubble,.gcp-root.is-lock .gcp-rm-panel,.gcp-root.is-lock .gcp-owner-mem,.gcp-root.is-lock .gcp-agent-badge,.gcp-root.is-lock .gcp-quota-wrap,.gcp-root.is-lock .gcp-pill-mode,.gcp-root.is-lock .gcp-squeeze-bubble{pointer-events:none!important}
     .gcp-root.is-lock .gcp-rail-right,.gcp-root.is-lock .gcp-rail-right::after{display:none!important;opacity:0!important;pointer-events:none!important}
 
     .gcp-menu,.gcp-submenu,.gcp-subsubmenu{position:fixed;z-index:2147483001;min-width:228px;max-width:300px;max-height:calc(100vh - 16px);overflow-y:auto;background:var(--lg-bg);border:var(--lg-border);border-radius:17px;padding:6px;box-shadow:var(--lg-shadow);backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);color:var(--lg-ink);font-size:13px;display:none;pointer-events:auto}
@@ -1207,22 +1410,39 @@
     .gcp-agent-badge[data-state="error"]{border-color:rgba(225,29,72,.75);background:rgba(255,241,242,.95);color:#be123c}
     .gcp-agent-badge[data-state="done"]{border-color:rgba(5,150,105,.6);background:rgba(236,253,245,.92);color:#047857}
     @keyframes gcpPulse{0%,100%{box-shadow:0 0 0 0 rgba(217,119,6,.32)}50%{box-shadow:0 0 0 4px rgba(217,119,6,.08)}}
-    .gcp-quota-wrap{display:none;align-items:center;gap:4px;padding:2px 7px 2px 3px;border-radius:999px;background:rgba(255,255,255,.86);border:1px solid rgba(196,181,253,.7);color:var(--lg-ink);font-family:Consolas,ui-monospace,monospace;font-size:11px;font-weight:700;pointer-events:auto;box-shadow:var(--lg-shadow-sm);flex-shrink:0}
+    .gcp-quota-wrap{display:none;align-items:center;gap:5px;padding:2px 9px 2px 5px;border-radius:999px;background:var(--lg-bg-strong);border:var(--lg-border);color:var(--lg-ink);font-family:Consolas,ui-monospace,monospace;font-size:11px;font-weight:800;font-variant-numeric:tabular-nums;pointer-events:auto;box-shadow:var(--lg-shadow-sm);flex-shrink:0;cursor:pointer;white-space:nowrap}
     .gcp-quota-wrap.is-on{display:inline-flex}
-    .gcp-privacy-modal{position:fixed;left:50%;top:28px;transform:translateX(-50%);z-index:2147483004;width:min(388px,calc(100vw - 28px));padding:14px 16px;border-radius:18px;background:rgba(255,255,255,.96);border:1px solid rgba(196,181,253,.85);box-shadow:0 16px 40px rgba(15,23,42,.18);color:#1e293b;font-family:"Microsoft YaHei UI",system-ui,sans-serif;display:none;pointer-events:auto}
+    .gcp-quota-ring{width:20px;height:20px;flex-shrink:0;display:block}
+    .gcp-quota-dot{width:7px;height:7px;border-radius:999px;flex-shrink:0}
+    .gcp-quota-txt{line-height:1}
+    .gcp-usage-pop{position:fixed;z-index:2147483004;width:min(286px,calc(100vw - 20px));box-sizing:border-box;padding:10px 11px;border-radius:14px;background:var(--lg-modal-bg);border:1px solid var(--lg-modal-border);box-shadow:0 16px 38px rgba(15,23,42,.24);color:var(--lg-modal-ink);font-family:"Microsoft YaHei UI",system-ui,sans-serif;font-size:11px;display:none;pointer-events:auto;backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur)}
+    .gcp-usage-pop.is-on{display:flex;flex-direction:column;gap:5px}
+    .gcp-up-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-weight:800;color:var(--lg-modal-title)}
+    .gcp-up-head strong{font-family:Consolas,ui-monospace,monospace;font-size:12.5px;font-variant-numeric:tabular-nums}
+    .gcp-up-sub{font-size:11px;color:var(--lg-ink-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gcp-up-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
+    .gcp-up-grid div{padding:4px 6px;border-radius:8px;background:var(--lg-surface-soft);border:1px solid var(--lg-divider);display:flex;flex-direction:column;gap:1px}
+    .gcp-up-grid span{font-size:11px;color:var(--lg-ink-soft);font-weight:600}
+    .gcp-up-grid b{font-family:Consolas,ui-monospace,monospace;font-size:11px;font-variant-numeric:tabular-nums;color:var(--lg-ink)}
+    .gcp-up-note{font-size:11px;color:var(--lg-ink-soft)}
+    .gcp-up-line{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px;border-top:1px solid var(--lg-divider);font-size:11px;color:var(--lg-ink-soft)}
+    .gcp-up-line b{font-family:Consolas,ui-monospace,monospace;font-variant-numeric:tabular-nums;color:var(--lg-ink)}
+    .gcp-modal-scrim{position:fixed;inset:0;z-index:2147483003;background:rgba(15,23,42,.44);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);display:none;pointer-events:auto}
+    .gcp-modal-scrim.is-open{display:block}
+    .gcp-privacy-modal{position:fixed;left:50%;top:28px;transform:translateX(-50%);z-index:2147483004;width:min(388px,calc(100vw - 28px));max-height:80vh;overflow-y:auto;box-sizing:border-box;padding:14px 16px;border-radius:18px;background:var(--lg-modal-bg);border:1px solid var(--lg-modal-border);box-shadow:0 18px 46px rgba(15,23,42,.28);color:var(--lg-modal-ink);font-family:"Microsoft YaHei UI",system-ui,sans-serif;display:none;pointer-events:auto}
     .gcp-privacy-modal.is-open{display:block}
-    .gcp-privacy-title{font-size:13.5px;font-weight:700;color:#1e1b4b;margin-bottom:6px}
-    .gcp-privacy-body{font-size:11.5px;line-height:1.5;color:#334155;margin-bottom:10px}
+    .gcp-privacy-title{font-size:13.5px;font-weight:700;color:var(--lg-modal-title);margin-bottom:6px}
+    .gcp-privacy-body{font-size:11.5px;line-height:1.5;color:var(--lg-modal-body);margin-bottom:10px}
     .gcp-privacy-actions{display:flex;justify-content:flex-end;gap:8px}
-    .gcp-owner-notice{position:fixed;left:50%;top:24px;transform:translateX(-50%);z-index:2147483005;width:min(404px,calc(100vw - 28px));padding:14px 16px;border-radius:18px;background:var(--lg-bg-strong);border:1px solid rgba(16,185,129,.45);box-shadow:var(--lg-shadow);backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);color:var(--lg-ink);display:none;pointer-events:auto}
+    .gcp-owner-notice{position:fixed;left:50%;top:24px;transform:translateX(-50%);z-index:2147483005;width:min(404px,calc(100vw - 28px));max-height:80vh;overflow-y:auto;box-sizing:border-box;padding:14px 16px;border-radius:18px;background:var(--lg-modal-bg);border:1px solid rgba(16,185,129,.45);box-shadow:var(--lg-shadow);backdrop-filter:var(--lg-blur);-webkit-backdrop-filter:var(--lg-blur);color:var(--lg-modal-ink);display:none;pointer-events:auto}
     .gcp-owner-notice.is-open{display:block}
-    .gcp-owner-notice.is-below-privacy{top:216px}
+    .gcp-owner-notice.is-below-privacy{top:min(216px,calc(28vh))}
     .gcp-owner-notice-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
     .gcp-owner-notice-title{font-size:13px;font-weight:700;color:#065f46;display:flex;align-items:center;gap:6px}
-    .gcp-owner-badge{padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:700;background:#ecfdf5;border:1px solid #6ee7b7;color:#047857;white-space:nowrap}
+    .gcp-owner-badge{padding:1px 7px;border-radius:999px;font-size:11px;font-weight:700;background:#ecfdf5;border:1px solid #6ee7b7;color:#047857;white-space:nowrap}
     .gcp-owner-badge.is-ai{background:#f5f3ff;border-color:#c4b5fd;color:#5b21b6}
     .gcp-owner-badge.is-off{background:#f1f5f9;border-color:#cbd5e1;color:#475569}
-    .gcp-owner-mem{position:absolute;right:calc(100% + 12px);bottom:0;width:min(392px,calc(100vw - 24px));max-height:min(84vh,640px);overflow-y:auto;z-index:27;pointer-events:auto;display:none}
+    .gcp-owner-mem{position:absolute;right:calc(100% + max(12px, var(--gcp-rail-ovf, 0px) + 12px));bottom:12px;width:min(392px,calc(100vw - 24px));max-height:min(84vh,640px);overflow-y:auto;z-index:27;pointer-events:auto;display:none}
     .gcp-owner-mem .gcp-scard{padding:11px 13px;background:linear-gradient(155deg,rgba(255,255,255,.95),rgba(246,249,255,.93) 55%,rgba(252,247,255,.94));border:1px solid rgba(255,255,255,.96);box-shadow:0 18px 42px rgba(15,23,42,.34),0 2px 10px rgba(15,23,42,.12),inset 0 1.5px 0 #fff}
     .gcp-owner-mem .gcp-stitle{white-space:nowrap;flex-shrink:0}
     .gcp-owner-mem .gcp-mlbl{color:#334155}
@@ -1253,17 +1473,71 @@
     .gcp-om-btn-row{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-top:6px}
     .gcp-ai-backdrop{position:fixed;inset:0;z-index:2147483005;background:rgba(15,23,42,.44);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);display:none;pointer-events:auto}
     .gcp-ai-backdrop.is-open{display:block}
-    .gcp-ai-confirm{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147483006;width:min(372px,calc(100vw - 28px));padding:15px 16px;border-radius:18px;background:rgba(255,255,255,.99);border:1.5px solid rgba(139,92,246,.6);box-shadow:0 24px 56px rgba(15,23,42,.38);color:#0f172a;display:none;pointer-events:auto}
+    .gcp-ai-confirm{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147483006;width:min(372px,calc(100vw - 28px));max-height:80vh;overflow-y:auto;box-sizing:border-box;padding:15px 16px;border-radius:18px;background:var(--lg-modal-bg);border:1.5px solid rgba(139,92,246,.6);box-shadow:0 24px 56px rgba(15,23,42,.38);color:var(--lg-modal-ink);display:none;pointer-events:auto}
     .gcp-ai-confirm.is-open{display:block}
-    .gcp-mi{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 11px;border-radius:11px;cursor:pointer;white-space:nowrap;font-weight:500;color:rgba(15,23,42,.90);transition:background 120ms ease,box-shadow 120ms ease}.gcp-mi:hover,.gcp-mi.is-active{background:var(--lg-pill-hover);color:var(--lg-ink);box-shadow:0 1px 4px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.88)}
-    .gcp-marrow{display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;color:rgba(15,23,42,.56);margin-left:6px;transition:transform 120ms ease}
+    .gcp-mi{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 11px;border-radius:11px;cursor:pointer;white-space:nowrap;font-weight:500;color:var(--lg-ink);transition:background 120ms ease,box-shadow 120ms ease}.gcp-mi:hover,.gcp-mi.is-active{background:var(--lg-pill-hover);color:var(--lg-ink);box-shadow:0 1px 4px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.24)}
+    .gcp-marrow{display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;color:var(--lg-ink-soft);margin-left:6px;transition:transform 120ms ease}
     .gcp-marrow.is-left{transform:rotate(180deg)}
-    .gcp-chk{color:#0284c7;font-weight:800;width:14px;display:inline-block}
-    .gcp-kbd{color:rgba(15,23,42,.48);font-size:11px;font-weight:500;margin-left:18px}
-    .gcp-msep{height:1px;background:var(--lg-divider);margin:5px 8px}.gcp-mlab{padding:4px 11px 2px;font-size:11px;color:rgba(15,23,42,.56);font-weight:700;letter-spacing:.2px}
+    .gcp-chk{color:#38bdf8;font-weight:800;width:14px;display:inline-block}
+    .gcp-kbd{color:var(--lg-ink-soft);font-size:11px;font-weight:500;margin-left:18px}
+    .gcp-msep{height:1px;background:var(--lg-divider);margin:5px 8px}.gcp-mlab{padding:4px 11px 2px;font-size:11px;color:var(--lg-ink-soft);font-weight:700;letter-spacing:.2px}
     .gcp-idle-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;padding:4px 6px}
     .gcp-idle-chip{appearance:none;border:1px solid rgba(255,255,255,.72);background:rgba(255,255,255,.46);color:var(--lg-ink);border-radius:10px;padding:4px 8px;font-size:11px;font-weight:600;cursor:pointer;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:inherit;box-shadow:0 0 0 0.5px rgba(15,23,42,.06),inset 0 1px 0 rgba(255,255,255,.80);transition:background 120ms ease,box-shadow 120ms ease}
     .gcp-idle-chip:hover,.gcp-idle-chip.is-on{background:rgba(255,255,255,.82);color:var(--lg-ink);box-shadow:var(--lg-shadow-sm)}
+    .gcp-wardrobe-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:6px}
+    .gcp-outfit-card{appearance:none;display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 6px 7px;border-radius:14px;border:1.5px solid rgba(199,210,254,.72);background:rgba(255,255,255,.78);cursor:pointer;color:var(--lg-ink);font-family:inherit;width:118px;box-shadow:0 2px 8px rgba(49,46,129,.08),inset 0 1px 0 rgba(255,255,255,.92);transition:transform 140ms ease,border-color 140ms ease,background 140ms ease,box-shadow 140ms ease}
+    .gcp-outfit-card:hover{transform:translateY(-1px);border-color:rgba(129,140,248,.92);background:rgba(245,243,255,.94);box-shadow:0 6px 16px rgba(79,70,229,.16)}
+    .gcp-outfit-card.is-active{border-color:#6366f1;background:rgba(238,242,255,.96);box-shadow:0 4px 14px rgba(99,102,241,.24)}
+    .gcp-outfit-card img{width:96px;height:112px;object-fit:contain;border-radius:8px;display:block;background:transparent;pointer-events:none}
+    .gcp-outfit-title{font-size:11.5px;font-weight:700;color:#1e1b4b;line-height:1.2}
+    .gcp-outfit-badge{font-size:11px;font-weight:600;padding:1.5px 7px;border-radius:999px;background:rgba(226,232,240,.78);color:#475569;line-height:1.25}
+    .gcp-outfit-card.is-active .gcp-outfit-badge{background:#6366f1;color:#fff}
+    :host([data-gcp-theme="dark"]) .gcp-btn{background:rgba(30,41,59,.78);border-color:rgba(148,163,184,.34);color:#e2e8f0;box-shadow:none}
+    :host([data-gcp-theme="dark"]) .gcp-btn:hover{background:rgba(51,65,85,.92);color:#fff}
+    :host([data-gcp-theme="dark"]) .gcp-btn.is-on{background:#6366f1;border-color:#818cf8;color:#fff}
+    :host([data-gcp-theme="dark"]) .gcp-mc,:host([data-gcp-theme="dark"]) .gcp-stab,:host([data-gcp-theme="dark"]) .gcp-schar,:host([data-gcp-theme="dark"]) .gcp-cpm-row,:host([data-gcp-theme="dark"]) .gcp-rank-row,:host([data-gcp-theme="dark"]) .gcp-idle-chip{background:rgba(30,41,59,.72);border-color:rgba(148,163,184,.28);color:#e2e8f0;box-shadow:none}
+    :host([data-gcp-theme="dark"]) .gcp-stab.is-on{background:rgba(99,102,241,.42);border-color:#818cf8;color:#fff}
+    :host([data-gcp-theme="dark"]) .gcp-msub,:host([data-gcp-theme="dark"]) .gcp-snum,:host([data-gcp-theme="dark"]) .gcp-scnt,:host([data-gcp-theme="dark"]) .gcp-sempty,:host([data-gcp-theme="dark"]) .gcp-sfoot{color:rgba(203,213,225,.76)}
+    :host([data-gcp-theme="dark"]) .gcp-reset-btn{color:#e2e8f0}
+    :host([data-gcp-theme="dark"]) .gcp-cap{background:rgba(30,41,59,.86);border-color:rgba(148,163,184,.35);color:#e2e8f0}
+    :host([data-gcp-theme="dark"]) .gcp-kpop.center{color:#ddd6fe;background:linear-gradient(155deg,rgba(76,29,149,.78),rgba(49,46,129,.78));border-color:rgba(167,139,250,.65)}
+    :host([data-gcp-theme="dark"]) .gcp-kpop.right{color:#fbcfe8;background:linear-gradient(155deg,rgba(131,24,67,.72),rgba(30,41,59,.78))}
+    :host([data-gcp-theme="dark"]) .gcp-kpop.space{color:#bae6fd;background:linear-gradient(155deg,rgba(12,74,110,.76),rgba(30,41,59,.78))}
+    :host([data-gcp-theme="dark"]) .gcp-whisper[data-kind="happy"]{background:var(--lg-sheen),linear-gradient(155deg,rgba(49,33,74,.94),rgba(30,27,58,.92) 55%,rgba(24,33,54,.92));border-color:rgba(244,114,182,.42);color:#f1f5f9}
+    :host([data-gcp-theme="dark"]) .gcp-whisper[data-kind="cozy"]{background:var(--lg-sheen),linear-gradient(155deg,rgba(54,43,32,.94),rgba(33,30,52,.92) 60%,rgba(24,33,54,.92));border-color:rgba(251,191,36,.40);color:#f1f5f9}
+    @media (prefers-color-scheme:dark){:host(:not([data-gcp-theme="light"])) .gcp-whisper[data-kind="happy"]{background:var(--lg-sheen),linear-gradient(155deg,rgba(49,33,74,.94),rgba(30,27,58,.92) 55%,rgba(24,33,54,.92));border-color:rgba(244,114,182,.42);color:#f1f5f9}:host(:not([data-gcp-theme="light"])) .gcp-whisper[data-kind="cozy"]{background:var(--lg-sheen),linear-gradient(155deg,rgba(54,43,32,.94),rgba(33,30,52,.92) 60%,rgba(24,33,54,.92));border-color:rgba(251,191,36,.40);color:#f1f5f9}}
+    :host([data-gcp-theme="dark"]) .gcp-owner-mem .gcp-scard{background:linear-gradient(155deg,rgba(24,28,46,.96),rgba(17,24,39,.96));border-color:rgba(129,140,248,.42)}
+    :host([data-gcp-theme="dark"]) .gcp-owner-mem .gcp-mlbl,:host([data-gcp-theme="dark"]) .gcp-om-sub,:host([data-gcp-theme="dark"]) .gcp-om-tip{color:#cbd5e1}
+    :host([data-gcp-theme="dark"]) .gcp-om-lbl{color:#f1f5f9}
+    :host([data-gcp-theme="dark"]) .gcp-om-tip{background:rgba(15,23,42,.72);border-color:rgba(148,163,184,.32)}
+    :host([data-gcp-theme="dark"]) .gcp-om-input,:host([data-gcp-theme="dark"]) .gcp-om-num{background:rgba(15,23,42,.88);border-color:rgba(148,163,184,.38);color:#e2e8f0}
+    :host([data-gcp-theme="dark"]) .gcp-outfit-card{background:rgba(30,41,59,.84);border-color:rgba(129,140,248,.4)}
+    :host([data-gcp-theme="dark"]) .gcp-outfit-title{color:#e0e7ff}
+    :host([data-gcp-theme="dark"]) .gcp-mc.usd .gcp-mval{color:#fbbf24}
+    :host([data-gcp-theme="dark"]) .gcp-rm-title,:host([data-gcp-theme="dark"]) .gcp-rm-proj-name,:host([data-gcp-theme="dark"]) .gcp-rm-ititle,:host([data-gcp-theme="dark"]) .gcp-rm-empty-title,:host([data-gcp-theme="dark"]) .gcp-rm-form-title{color:#e0e7ff}
+    :host([data-gcp-theme="dark"]) .gcp-rm-pct,:host([data-gcp-theme="dark"]) .gcp-rm-gbadge,:host([data-gcp-theme="dark"]) .gcp-rm-prio{color:#a5b4fc}
+    :host([data-gcp-theme="dark"]) .gcp-rm-meta-line,:host([data-gcp-theme="dark"]) .gcp-rm-gempty,:host([data-gcp-theme="dark"]) .gcp-rm-idetail,:host([data-gcp-theme="dark"]) .gcp-rm-empty-hint{color:#cbd5e1}
+    :host([data-gcp-theme="dark"]) .gcp-rm-progress{background:rgba(51,65,85,.78)}
+    :host([data-gcp-theme="dark"]) .gcp-rm-icon-btn,:host([data-gcp-theme="dark"]) .gcp-rm-tab,:host([data-gcp-theme="dark"]) .gcp-rm-chip,:host([data-gcp-theme="dark"]) .gcp-rm-ghead,:host([data-gcp-theme="dark"]) .gcp-rm-btn,:host([data-gcp-theme="dark"]) .gcp-rm-mini{background:rgba(30,41,59,.88);border-color:rgba(129,140,248,.42);color:#e0e7ff}
+    :host([data-gcp-theme="dark"]) .gcp-rm-icon-btn:hover,:host([data-gcp-theme="dark"]) .gcp-rm-chip:hover,:host([data-gcp-theme="dark"]) .gcp-rm-tab:hover,:host([data-gcp-theme="dark"]) .gcp-rm-btn:hover{background:rgba(51,65,85,.95);color:#fff}
+    :host([data-gcp-theme="dark"]) .gcp-rm-tab.is-on,:host([data-gcp-theme="dark"]) .gcp-rm-chip.is-on,:host([data-gcp-theme="dark"]) .gcp-rm-btn.is-primary{background:#4f46e5;border-color:#818cf8;color:#fff}
+    :host([data-gcp-theme="dark"]) .gcp-rm-chip.is-layer.is-on{background:#3730a3;border-color:#a5b4fc;color:#fff}
+    :host([data-gcp-theme="dark"]) .gcp-rm-item,:host([data-gcp-theme="dark"]) .gcp-rm-form{background:rgba(30,41,59,.86);border-color:rgba(129,140,248,.34)}
+    :host([data-gcp-theme="dark"]) .gcp-rm-item.is-done .gcp-rm-ititle{color:#94a3b8}
+    :host([data-gcp-theme="dark"]) .gcp-rm-chk{background:rgba(15,23,42,.8);border-color:#818cf8}
+    :host([data-gcp-theme="dark"]) .gcp-rm-st{background:rgba(67,56,202,.38);border-color:rgba(129,140,248,.48);color:#c7d2fe}
+    :host([data-gcp-theme="dark"]) .gcp-rm-st[data-st="done"],:host([data-gcp-theme="dark"]) .gcp-rm-src{background:rgba(6,95,70,.42);border-color:rgba(52,211,153,.45);color:#a7f3d0}
+    :host([data-gcp-theme="dark"]) .gcp-rm-st[data-st="blocked"]{background:rgba(159,18,57,.42);border-color:rgba(251,113,133,.48);color:#fecdd3}
+    :host([data-gcp-theme="dark"]) .gcp-rm-target{background:rgba(15,23,42,.78);color:#cbd5e1}
+    :host([data-gcp-theme="dark"]) .gcp-rm-input,:host([data-gcp-theme="dark"]) .gcp-rm-select,:host([data-gcp-theme="dark"]) .gcp-rm-textarea{background:rgba(15,23,42,.88);border-color:rgba(148,163,184,.38);color:#e2e8f0}
+    :host([data-gcp-theme="dark"]) .gcp-rm-foot{border-top-color:rgba(129,140,248,.34)}
+    :host([data-gcp-theme="dark"]) .gcp-rm-fb{color:#6ee7b7}
+    :host([data-gcp-theme="dark"]) .gcp-rm-fb.is-err{color:#fda4af}
+    :host([data-gcp-theme="dark"]) .gcp-todo-item{background:rgba(30,41,59,.88);border-color:rgba(129,140,248,.36);color:#e2e8f0}
+    :host([data-gcp-theme="dark"]) .gcp-todo-lead,:host([data-gcp-theme="dark"]) .gcp-todo-title{color:#e0e7ff}
+    :host([data-gcp-theme="dark"]) .gcp-todo-detail,:host([data-gcp-theme="dark"]) .gcp-todo-foot-hint{color:#cbd5e1}
+    :host([data-gcp-theme="dark"]) .gcp-agent-badge{background:rgba(30,41,59,.92);color:#e0e7ff}
+    :host([data-gcp-theme="dark"]) .gcp-quota-wrap{background:rgba(30,41,59,.90);border-color:rgba(129,140,248,.48);color:#e2e8f0}
   `;
 
   const rootWrap = document.createElement('div');
@@ -1273,7 +1547,7 @@
   statsPop.className = 'gcp-stats-pop';
   statsPop.setAttribute('role', 'dialog');
   statsPop.setAttribute('aria-label', '✦ 星穹英文字母统计');
-  statsPop.innerHTML = `<div class="gcp-scard"><div class="gcp-shead"><span class="gcp-stitle" id="gcp-stitle">✦ 星穹英文字母统计</span><div class="gcp-sctrls"><button type="button" class="gcp-btn" id="gcp-sc-today">今日</button><button type="button" class="gcp-btn is-on" id="gcp-sc-all">累计</button><button type="button" class="gcp-btn" id="gcp-sc-close" aria-label="关闭统计">×</button></div></div><div class="gcp-grid" style="margin-top:8px"><div class="gcp-mc"><span class="gcp-mlbl" id="gcp-slbl-chars">累计英文</span><span class="gcp-mval" id="gcp-sval-chars">0 字母</span><span class="gcp-msub" id="gcp-ssub-chars">今日 0 字母</span></div><div class="gcp-mc"><span class="gcp-mlbl" id="gcp-slbl-keys">总击键</span><span class="gcp-mval" id="gcp-sval-keys">0 击</span><span class="gcp-msub" id="gcp-ssub-keys">今日 0 次</span></div><div class="gcp-mc usd"><span class="gcp-mlbl" id="gcp-slbl-top">最常用</span><span class="gcp-mval" id="gcp-sval-top">-</span><span class="gcp-msub" id="gcp-ssub-top">0 次</span></div></div><div class="gcp-wpm-row"><span class="gcp-wpm-item"><span id="gcp-slbl-wpm">⚡ 实时 WPM:</span> <strong id="gcp-sval-wpm">0</strong></span><span class="gcp-wpm-item"><span id="gcp-slbl-peak-wpm">🏆 峰值 WPM:</span> <strong id="gcp-sval-peak-wpm">0</strong></span></div><div class="gcp-rank-row" id="gcp-rank-row"><div class="gcp-rank-head"><span class="gcp-rank-title" id="gcp-rank-title">✦ Lv.1 星尘初遇</span><span class="gcp-rank-sub" id="gcp-rank-sub">0%</span></div><div class="gcp-rank-track"><div class="gcp-rank-fill" id="gcp-rank-fill" style="width:0%"></div></div></div><div class="gcp-stabs"><button type="button" class="gcp-stab is-on" id="gcp-tab-chars">英文字母</button><button type="button" class="gcp-stab" id="gcp-tab-keys">物理按键</button></div><div class="gcp-srank" id="gcp-srank"></div><div class="gcp-sfoot"><span id="gcp-sfoot-note">仅统计英文字母 (含拼音打字) · 不统计中文</span><button type="button" class="gcp-btn danger" id="gcp-sc-reset">清空统计</button></div></div>`;
+  statsPop.innerHTML = `<div class="gcp-scard"><div class="gcp-shead"><span class="gcp-stitle" id="gcp-stitle">✦ 星穹英文字母统计</span><div class="gcp-sctrls"><button type="button" class="gcp-btn" id="gcp-sc-today">今日</button><button type="button" class="gcp-btn is-on" id="gcp-sc-all">累计</button><button type="button" class="gcp-btn" id="gcp-sc-close" aria-label="关闭统计">×</button></div></div><div class="gcp-grid" style="margin-top:8px"><div class="gcp-mc"><span class="gcp-mlbl" id="gcp-slbl-chars">累计英文</span><span class="gcp-mval" id="gcp-sval-chars">0 字母</span><span class="gcp-msub" id="gcp-ssub-chars">今日 0 字母</span></div><div class="gcp-mc"><span class="gcp-mlbl" id="gcp-slbl-keys">总击键</span><span class="gcp-mval" id="gcp-sval-keys">0 击</span><span class="gcp-msub" id="gcp-ssub-keys">今日 0 次</span></div><div class="gcp-mc usd"><span class="gcp-mlbl" id="gcp-slbl-top">最常用</span><span class="gcp-mval" id="gcp-sval-top">-</span><span class="gcp-msub" id="gcp-ssub-top">0 次</span></div></div><div class="gcp-cpm-row"><span class="gcp-cpm-item"><span id="gcp-slbl-cpm">⚡ 实时 CPM:</span> <strong id="gcp-sval-cpm">0</strong></span><span class="gcp-cpm-item"><span id="gcp-slbl-peak-cpm">🏆 峰值 CPM:</span> <strong id="gcp-sval-peak-cpm">0</strong></span></div><div class="gcp-rank-row" id="gcp-rank-row"><div class="gcp-rank-head"><span class="gcp-rank-title" id="gcp-rank-title">✦ Lv.1 星尘初遇</span><span class="gcp-rank-sub" id="gcp-rank-sub">0%</span></div><div class="gcp-rank-track"><div class="gcp-rank-fill" id="gcp-rank-fill" style="width:0%"></div></div></div><div class="gcp-stabs"><button type="button" class="gcp-stab is-on" id="gcp-tab-chars">英文字母</button><button type="button" class="gcp-stab" id="gcp-tab-keys">物理按键</button><button type="button" class="gcp-stab" id="gcp-tab-heat">热力图</button></div><div class="gcp-srank" id="gcp-srank"></div><div class="gcp-sfoot"><span id="gcp-sfoot-note">仅统计英文字母 (含拼音打字) · 不统计中文</span><button type="button" class="gcp-btn danger" id="gcp-sc-reset">清空统计</button></div></div>`;
 
   const squeezeBubble = document.createElement('button');
   squeezeBubble.type = 'button';
@@ -1292,6 +1566,9 @@
   whisperEl.className = 'gcp-whisper';
   const todoBubbleEl = document.createElement('div');
   todoBubbleEl.className = 'gcp-todo-bubble';
+  const roadmapPanelEl = document.createElement('div');
+  roadmapPanelEl.className = 'gcp-rm-panel';
+  roadmapPanelEl.setAttribute('role', 'dialog');
   const topRailEl = document.createElement('div');
   topRailEl.className = 'gcp-top-rail';
   const railRow1El = document.createElement('div');
@@ -1311,8 +1588,26 @@
     zzzEl.appendChild(sp);
     return sp;
   });
-  const wpmPillEl = document.createElement('div');
-  wpmPillEl.className = 'gcp-wpm-pill';
+  const winkLayerEl = document.createElement('div');
+  winkLayerEl.className = 'gcp-wink-layer';
+  const cpmPillEl = document.createElement('button');
+  cpmPillEl.type = 'button';
+  cpmPillEl.className = 'gcp-cpm-pill';
+  cpmPillEl.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleSpeedUnit();
+  });
+  const cpmStatsRowEl = statsPop.querySelector('.gcp-cpm-row');
+  if (cpmStatsRowEl) {
+    cpmStatsRowEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleSpeedUnit();
+    });
+  }
+  const focusBadgeEl = document.createElement('span');
+  focusBadgeEl.className = 'gcp-focus-badge';
+  focusBadgeEl.setAttribute('aria-label', 'Focus mode DND');
+  focusBadgeEl.textContent = '☽ 勿扰';
   const agentBadgeEl = document.createElement('button');
   agentBadgeEl.type = 'button';
   agentBadgeEl.className = 'gcp-agent-badge';
@@ -1326,7 +1621,7 @@
   bugBadgeEl.className = 'gcp-bug-badge';
   const goodnightCardEl = document.createElement('div');
   goodnightCardEl.className = 'gcp-goodnight-card';
-  goodnightCardEl.innerHTML = '<div class="gcp-gn-title" id="gcp-gn-title">🌙 今日战绩 · 晚安喵</div><div class="gcp-gn-sub" id="gcp-gn-sub"></div>';
+  goodnightCardEl.innerHTML = '<div class="gcp-gn-title" id="gcp-gn-title">🌙 今日战绩 · 晚安喵</div><div class="gcp-gn-sub" id="gcp-gn-sub"></div><div class="gcp-gn-highlights" id="gcp-gn-highlights"></div>';
   const resetBtn = document.createElement('button');
   resetBtn.type = 'button';
   resetBtn.className = 'gcp-reset-btn';
@@ -1337,18 +1632,33 @@
   starStatsBtn.className = 'gcp-star-stats-btn';
   starStatsBtn.id = 'gcp-star-stats';
   starStatsBtn.textContent = '✦';
-  railLeftEl.append(agentBadgeEl, quotaWrapEl, wpmPillEl);
+  railLeftEl.append(focusBadgeEl, agentBadgeEl, quotaWrapEl, cpmPillEl);
   railRightEl.append(resetBtn, starStatsBtn);
   railRow1El.append(railLeftEl, railRightEl);
   topRailEl.append(railRow1El, keyPopupsEl);
-  stageWrap.append(glCanvas, fxCanvas, reachCanvas, topRailEl, zzzEl, bugBadgeEl, goodnightCardEl);
+  stageWrap.append(glCanvas, fxCanvas, reachCanvas, topRailEl, zzzEl, winkLayerEl, bugBadgeEl, goodnightCardEl);
+  const RIGHT_CLICK_HINT_KEY = 'gcp_right_click_hint_seen_v1';
+  let rightClickHintShown = false;
+  try { rightClickHintShown = Boolean(root.localStorage?.getItem(RIGHT_CLICK_HINT_KEY)); } catch (err) { logSwallowed('loadRightClickHint', err); }
+  let stageHovered = false;
+  rootWrap.addEventListener('mouseenter', () => {
+    stageHovered = true;
+    if (overlayBooted) positionFloatingOverlays();
+    if (!rightClickHintShown && sim && !state.locked && !state.squeezed && !sim.asleepInCorner && state.framing !== 'capsule' && sim.roamPhase === 'none' && sim.t >= sim.whisperUntil) {
+      rightClickHintShown = true;
+      try { root.localStorage?.setItem(RIGHT_CLICK_HINT_KEY, '1'); } catch (err) { logSwallowed('saveRightClickHint', err); }
+      setWhisper(t('rightClickHint'), 3.2, 'happy');
+    }
+  });
+  rootWrap.addEventListener('mouseleave', () => { stageHovered = false; });
+  let railRo = null;
   if (typeof ResizeObserver === 'function') {
     try {
-      const railRo = new ResizeObserver(() => { positionFloatingOverlays(); });
+      railRo = new ResizeObserver(() => { if (overlayBooted) positionFloatingOverlays(); });
       railRo.observe(topRailEl);
     } catch (err) { logSwallowed('railResizeObserver', err); }
   }
-  rootWrap.addEventListener('mouseenter', () => { positionFloatingOverlays(); });
+  rootWrap.addEventListener('mouseenter', () => { if (overlayBooted) positionFloatingOverlays(); });
 
   const hudCardEl = document.createElement('div');
   hudCardEl.className = 'gcp-hud-card';
@@ -1362,6 +1672,7 @@
       const cap = document.createElement('span');
       cap.className = `gcp-cap ${k.side}`;
       cap.style.flex = String(k.span);
+      if (k.code === 'ShiftLeft') { cap.style.minWidth = '48px'; cap.style.padding = '0 6px'; }
       cap.textContent = k.label;
       hudCapEls.set(k.code, cap);
       rDiv.appendChild(cap);
@@ -1397,14 +1708,139 @@
   const ownerMemCardEl = document.createElement('div');
   ownerMemCardEl.className = 'gcp-owner-mem';
   ownerMemCardEl.setAttribute('role', 'dialog');
+  const modalScrimEl = document.createElement('div');
+  modalScrimEl.className = 'gcp-modal-scrim';
   const aiBackdropEl = document.createElement('div');
   aiBackdropEl.className = 'gcp-ai-backdrop';
   const aiConfirmEl = document.createElement('div');
   aiConfirmEl.className = 'gcp-ai-confirm';
   aiConfirmEl.setAttribute('role', 'alertdialog');
-  rootWrap.append(statsPop, ownerMemCardEl, squeezeBubble, whisperEl, todoBubbleEl, stageWrap, hudCardEl, pillModeBtn);
-  shadow.append(styleEl, rootWrap, menuEl, submenuEl, subsubmenuEl, privacyModalEl, ownerNoticeEl, aiBackdropEl, aiConfirmEl, roamWrap);
+  rootWrap.append(statsPop, ownerMemCardEl, squeezeBubble, whisperEl, todoBubbleEl, roadmapPanelEl, stageWrap, hudCardEl, pillModeBtn);
+  shadow.append(styleEl, rootWrap, menuEl, submenuEl, subsubmenuEl, modalScrimEl, privacyModalEl, ownerNoticeEl, aiBackdropEl, aiConfirmEl, roamWrap);
+  let modalScrimObserver = null;
+  function syncModalScrim() {
+    const on = privacyModalEl.classList.contains('is-open') || ownerNoticeEl.classList.contains('is-open');
+    modalScrimEl.classList.toggle('is-open', on);
+  }
+  if (typeof MutationObserver === 'function') {
+    modalScrimObserver = new MutationObserver(syncModalScrim);
+    modalScrimObserver.observe(privacyModalEl, { attributes: true, attributeFilter: ['class'] });
+    modalScrimObserver.observe(ownerNoticeEl, { attributes: true, attributeFilter: ['class'] });
+  }
+  modalScrimEl.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const privacyWasOpen = privacyModalEl.classList.contains('is-open');
+    privacyModalEl.classList.remove('is-open');
+    ownerNoticeEl.classList.remove('is-open');
+    ownerNoticeEl.classList.remove('is-below-privacy');
+    if (privacyWasOpen) {
+      saveState({ privacyNoticeShown: true, privacyNoticeVersion: Number(SHARED_RULES.privacyNoticeVersion || 1) });
+    }
+    syncModalScrim();
+  });
   (document.body || document.documentElement).appendChild(hostEl);
+
+  const reducedMotionMq = typeof root.matchMedia === 'function' ? root.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  let prefersReducedMotion = Boolean(reducedMotionMq?.matches);
+  const darkSchemeMq = typeof root.matchMedia === 'function' ? root.matchMedia('(prefers-color-scheme: dark)') : null;
+  let activeThemeMode = 'light';
+  let lastThemeCheckAt = 0;
+  function parseRgbLuminance(str) {
+    const m = String(str || '').match(/rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([0-9.]+))?\)/i);
+    if (!m) return null;
+    const alpha = m[4] != null ? Number(m[4]) : 1;
+    if (alpha < 0.25) return null;
+    return (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
+  }
+  function detectHostTheme(force = false) {
+    const now = Date.now();
+    if (!force && now - lastThemeCheckAt < 2000) return activeThemeMode;
+    lastThemeCheckAt = now;
+    let next = darkSchemeMq?.matches ? 'dark' : 'light';
+    try {
+      const rootEl = document.documentElement;
+      const dt = String(rootEl?.getAttribute?.('data-theme') || document.body?.getAttribute?.('data-theme') || '').toLowerCase();
+      const cls = `${rootEl?.className || ''} ${document.body?.className || ''}`.toLowerCase();
+      if (dt.includes('dark') || /\b(vscode-dark|theme-dark|dark-theme|dark)\b/.test(cls)) next = 'dark';
+      else if (dt.includes('light') || /\b(vscode-light|theme-light|light-theme)\b/.test(cls)) next = 'light';
+      else {
+        const lum = parseRgbLuminance(root.getComputedStyle?.(document.body)?.backgroundColor)
+          ?? parseRgbLuminance(root.getComputedStyle?.(rootEl)?.backgroundColor);
+        if (lum != null) next = lum < 0.45 ? 'dark' : 'light';
+      }
+    } catch (err) { logSwallowed('detectHostTheme', err); }
+    if (next !== activeThemeMode || hostEl.dataset.gcpTheme !== next) {
+      activeThemeMode = next;
+      hostEl.dataset.gcpTheme = next;
+      syncActiveDeskTableProp();
+    }
+    return activeThemeMode;
+  }
+  let lastFrameRenderSig = '';
+  let frameDirty = true;
+  function markFrameDirty() {
+    frameDirty = true;
+    lastFrameRenderSig = '';
+  }
+  const onReducedMotionChange = (ev) => {
+    prefersReducedMotion = Boolean(ev?.matches);
+    markFrameDirty();
+    if (sim) renderFrame();
+  };
+  let themeRafId = 0;
+  const onDarkSchemeChange = () => { detectHostTheme(true); markFrameDirty(); if (sim) renderFrame(); };
+  let themeObserver = null;
+  if (typeof MutationObserver === 'function') {
+    try {
+      themeObserver = new MutationObserver(() => {
+        if (themeRafId || document.hidden) return;
+        themeRafId = root.requestAnimationFrame(() => {
+          themeRafId = 0;
+          const prev = activeThemeMode;
+          if (detectHostTheme(true) !== prev && sim) { markFrameDirty(); renderFrame(); }
+        });
+      });
+      if (document.documentElement) themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+      if (document.body) themeObserver.observe(document.body, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+    } catch (err) { logSwallowed('themeObserver', err); }
+  }
+  try { reducedMotionMq?.addEventListener?.('change', onReducedMotionChange); } catch (err) { logSwallowed('rmMq', err); }
+  try { darkSchemeMq?.addEventListener?.('change', onDarkSchemeChange); } catch (err) { logSwallowed('dsMq', err); }
+
+  function isReducedMotionActive() {
+    return Boolean(prefersReducedMotion || state?.reducedMotion);
+  }
+  let sfxAudioCtx = null;
+  function playSoftSfx(kind = 'tap') {
+    if (!state?.sfxEnabled) return;
+    const chKey = kind === 'purr' ? 'purr' : kind === 'chime' ? 'chime' : 'typing';
+    if (state.sfxChannels && state.sfxChannels[chKey] === false) return;
+    const vol = clamp(Number(state.sfxVolume ?? 0.65), 0, 1);
+    if (vol <= 0.005) return;
+    try {
+      const Ctx = root.AudioContext || root.webkitAudioContext;
+      if (!Ctx) return;
+      if (!sfxAudioCtx) sfxAudioCtx = new Ctx();
+      if (sfxAudioCtx.state === 'suspended') sfxAudioCtx.resume?.().catch(() => {});
+      const nowA = sfxAudioCtx.currentTime;
+      const osc = sfxAudioCtx.createOscillator();
+      const gain = sfxAudioCtx.createGain();
+      osc.type = chKey === 'purr' ? 'triangle' : 'sine';
+      const f0 = chKey === 'purr' ? 112 : chKey === 'chime' ? 740 : 520;
+      const f1 = chKey === 'purr' ? 88 : chKey === 'chime' ? 988 : 340;
+      const dur = chKey === 'purr' ? 0.22 : chKey === 'chime' ? 0.16 : 0.075;
+      const peak = (chKey === 'purr' ? 0.045 : chKey === 'chime' ? 0.036 : 0.032) * vol;
+      osc.frequency.setValueAtTime(f0, nowA);
+      osc.frequency.exponentialRampToValueAtTime(f1, nowA + dur * 0.8);
+      gain.gain.setValueAtTime(0.0001, nowA);
+      gain.gain.linearRampToValueAtTime(Math.max(0.0002, peak), nowA + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, nowA + dur);
+      osc.connect(gain);
+      gain.connect(sfxAudioCtx.destination);
+      osc.start(nowA);
+      osc.stop(nowA + dur + 0.015);
+    } catch (err) { logSwallowed('playSoftSfx', err); }
+  }
 
   const ctx = fxCanvas.getContext('2d');
   const reachCtx = reachCanvas.getContext('2d');
@@ -1415,43 +1851,96 @@
   let glRig = root.GeminiCatLive2DRig?.createLive2DRig
     ? root.GeminiCatLive2DRig.createLive2DRig(glCanvas, { manifest: activeManifest })
     : null;
-  const atlasImg = new Image();
+  function setGlCanvasDisplay(val) {
+    glCanvas.style.display = val;
+    const fb = glRig && typeof glRig.getFallbackCanvas === 'function' ? glRig.getFallbackCanvas() : null;
+    if (fb) fb.style.display = (val === 'block' && glRig.isContextLost && glRig.isContextLost()) ? 'block' : 'none';
+  }
+  function syncGlFallbackStyle() {
+    const fb = glRig && typeof glRig.getFallbackCanvas === 'function' ? glRig.getFallbackCanvas() : null;
+    if (!fb) return;
+    fb.style.opacity = glCanvas.style.opacity;
+    fb.style.transformOrigin = glCanvas.style.transformOrigin;
+    fb.style.transform = glCanvas.style.transform;
+    if (glRig.isContextLost && glRig.isContextLost()) {
+      fb.style.display = glCanvas.style.display === 'none' ? 'none' : 'block';
+    }
+  }
+  let atlasImg = new Image();
   let atlasLoaded = false;
   let currentAtlasSrc = ATLAS_SRC;
-  atlasImg.onload = () => {
-    atlasLoaded = true;
-    if (glRig) {
-      glRig.setAtlas(atlasImg, activeManifest);
-      if (deskTableProp?.isLoaded() && glRig.setDeskTableImage) {
-        glRig.setDeskTableImage(deskTableProp.img);
+  function attachAtlasHandlers(img) {
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (img !== atlasImg) return;
+      atlasLoaded = true;
+      if (glRig) {
+        glRig.setAtlas(atlasImg, activeManifest);
+        syncActiveDeskTableProp();
       }
+      markFrameDirty();
+      if (sim) { reportOverlayStatus(); resizeCanvas(); renderFrame(); }
+    };
+    img.onerror = () => {
+      if (img !== atlasImg) return;
+      atlasLoaded = false;
+      logSwallowed('atlasLoad', new Error(`Failed to load atlas: ${currentAtlasSrc}`));
+      if (sim) reportOverlayStatus();
+    };
+  }
+  function swapAtlasImage(nextImg, nextManifest) {
+    if (!nextImg || nextImg === atlasImg) {
+      if (glRig && atlasImg.complete && atlasImg.naturalWidth > 0) glRig.setAtlas(atlasImg, nextManifest || activeManifest);
+      return;
     }
-    if (sim) { reportOverlayStatus(); resizeCanvas(); renderFrame(); }
-  };
-  atlasImg.onerror = () => { atlasLoaded = false; if (sim) reportOverlayStatus(); };
+    const prevImg = atlasImg;
+    prevImg.onload = null;
+    prevImg.onerror = null;
+    prevImg.src = '';
+    atlasImg = nextImg;
+    attachAtlasHandlers(atlasImg);
+    atlasLoaded = Boolean(atlasImg.complete && atlasImg.naturalWidth > 0);
+    if (glRig && atlasLoaded) {
+      glRig.setAtlas(atlasImg, nextManifest || activeManifest);
+      syncActiveDeskTableProp();
+    }
+    markFrameDirty();
+  }
+  attachAtlasHandlers(atlasImg);
 
   const propImages = [];
   function createOptionalPropLoader(propUrl, fallbackWebp) {
     const img = new Image();
+    img.crossOrigin = 'anonymous';
     propImages.push(img);
     let loaded = false;
     img.onload = () => {
       loaded = img.naturalWidth > 0 && img.naturalHeight > 0;
+      markFrameDirty();
       if (sim) renderFrame();
     };
     img.onerror = () => {
       loaded = false;
     };
     if (propUrl) img.src = propUrl;
-    else if (!BOOT.atlasDataUrl && fallbackWebp) img.src = fallbackWebp;
+    else if (!BOOT.atlasDataUrl && !BOOT.atlasUrl && fallbackWebp) img.src = fallbackWebp;
+    else if (fallbackWebp && MEDIA_BASE) img.src = resolveMediaUrl(fallbackWebp.replace(/^\.\//, ''));
     return { img, isLoaded: () => loaded };
   }
   const deskTableProp = createOptionalPropLoader(PROPS.deskTable, './prop-desk-table.webp');
-  deskTableProp.img.addEventListener('load', () => {
-    if (deskTableProp.isLoaded() && glRig && glRig.setDeskTableImage) {
-      glRig.setDeskTableImage(deskTableProp.img);
-    }
-  });
+  const deskTableDarkProp = createOptionalPropLoader(PROPS.deskTableDark, './prop-desk-table-dark.webp');
+  function getActiveDeskTableProp() {
+    if (activeThemeMode === 'dark' && deskTableDarkProp.isLoaded()) return deskTableDarkProp;
+    return deskTableProp;
+  }
+  function syncActiveDeskTableProp() {
+    if (!glRig || !glRig.setDeskTableImage) return;
+    const active = getActiveDeskTableProp();
+    if (active?.isLoaded()) glRig.setDeskTableImage(active.img);
+  }
+  deskTableProp.img.addEventListener('load', syncActiveDeskTableProp);
+  deskTableDarkProp.img.addEventListener('load', syncActiveDeskTableProp);
+  detectHostTheme(true);
   const deskMouseProp = createOptionalPropLoader(PROPS.deskMouse, './prop-desk-mouse.webp');
   const milkTeaProp = createOptionalPropLoader(PROPS.milkTea, './prop-milk-tea.webp');
   const starFishProp = createOptionalPropLoader(PROPS.starFish, './prop-star-fish.webp');
@@ -1459,11 +1948,193 @@
   const sleepCapProp = createOptionalPropLoader(PROPS.sleepCap, './prop-sleep-cap.webp');
   const bellBowProp = createOptionalPropLoader(PROPS.bellBow, './prop-bell-bow.webp');
   const starHairpinsProp = createOptionalPropLoader(PROPS.starHairpins, './prop-star-hairpins.webp');
-  const roamWalkAProp = createOptionalPropLoader(PROPS.roamWalkA, './roam-walk-a.webp');
-  const roamWalkBProp = createOptionalPropLoader(PROPS.roamWalkB, './roam-walk-b.webp');
-  const roamPickupProp = createOptionalPropLoader(PROPS.roamPickup, './roam-pickup.webp');
-  const roamInspectProp = createOptionalPropLoader(PROPS.roamInspect, './roam-inspect.webp');
-  const hasFullRoamSprites = () => roamWalkAProp.isLoaded() || roamWalkBProp.isLoaded() || roamPickupProp.isLoaded() || roamInspectProp.isLoaded();
+  const strayStarProp = createOptionalPropLoader(PROPS.strayStar, './prop-stray-star.webp');
+  const fxPouncePawProp = createOptionalPropLoader(PROPS.fxPouncePaw, './fx-pounce-paw.webp');
+  const fxHeartProp = createOptionalPropLoader(PROPS.fxHeart, './fx-heart.webp');
+  const fxSparkleProp = createOptionalPropLoader(PROPS.fxSparkle, './fx-sparkle.webp');
+  const roamWalkAProp = createOptionalPropLoader(PROPS.roamWalkA, './actions/starry-dress/roam_walk-a.webp');
+  const roamWalkBProp = createOptionalPropLoader(PROPS.roamWalkB, './actions/starry-dress/roam_walk-b.webp');
+  const roamPickupProp = createOptionalPropLoader(PROPS.roamPickup, './actions/starry-dress/roam_pickup.webp');
+  const roamInspectProp = createOptionalPropLoader(PROPS.roamInspect, './actions/starry-dress/roam_inspect.webp');
+  const roamCrawlBackAProp = createOptionalPropLoader(PROPS.roamCrawlBackA, './actions/starry-dress/roam_crawl_back-a.webp');
+  const roamCrawlBackBProp = createOptionalPropLoader(PROPS.roamCrawlBackB, './actions/starry-dress/roam_crawl_back-b.webp');
+  const roamTurnHoldProp = createOptionalPropLoader(PROPS.roamTurnHold, './actions/starry-dress/roam_turn_hold.webp');
+  const hasFullRoamSprites = (outfitId = state?.outfit) => {
+    const oid = outfitId === 'starry-jk' ? 'starry-jk' : 'starry-dress';
+    const entry = getOutfitEntry(oid);
+    if (entry?.roamFrames && (entry.roamFrames['roam_walk-a'] || entry.roamFrames['roam_walk-b'])) {
+      return true;
+    }
+    if (oid === 'starry-dress') {
+      return roamWalkAProp.isLoaded() || roamWalkBProp.isLoaded() || roamPickupProp.isLoaded() || roamInspectProp.isLoaded();
+    }
+    return false;
+  };
+
+  const ACTION_FRAME_FOR_IDLE_ACTION = (ACTION_TRANSITIONS && ACTION_TRANSITIONS.actionFrameForIdle && typeof ACTION_TRANSITIONS.actionFrameForIdle === 'object')
+    ? { ...ACTION_TRANSITIONS.actionFrameForIdle }
+    : {
+        stretch_yawn: 'pose_stretch_yawn',
+        ear_radar: 'pose_ear_radar',
+        desk_doze: 'pose_desk_doze',
+        sip_milk_tea: 'pose_sip_tea',
+        groom_paw: 'pose_groom_paw',
+        play_tail: 'pose_tail_play',
+        catch_star: 'pose_catch_star',
+        chin_rest: 'pose_chin_rest',
+        look_around: 'pose_look_left',
+        shift_posture: 'pose_slouch',
+        count_stars: 'pose_count_stars',
+        peek_master: 'pose_peek_tilt',
+        warm_paws: 'pose_warm_paws',
+        double_blink_daze: 'pose_double_blink',
+      };
+  function getMultiPhaseActionPose(ia, iaP) {
+    if (!ia || ia === 'none') return null;
+    const p = clamp(Number(iaP) || 0, 0, 1);
+    const phases = ACTION_TRANSITIONS?.actionFramePhases?.[ia];
+    if (Array.isArray(phases) && phases.length > 0) {
+      for (const seg of phases) {
+        if (p >= Number(seg.fromP) && p <= Number(seg.toP)) {
+          return seg.pose || null;
+        }
+      }
+    }
+    if (ia === 'look_around') return p < 0.50 ? 'pose_look_left' : 'pose_look_right';
+    if (ia === 'peek_master') return (p >= 0.45 && p <= 0.85) ? 'pose_peek_wink' : 'pose_peek_tilt';
+    if (ia === 'shift_posture') return p < 0.52 ? 'pose_slouch' : null;
+    if (ia === 'catch_star') return p >= 0.54 ? 'pose_catch_star' : null;
+    return ACTION_FRAME_FOR_IDLE_ACTION[ia] || null;
+  }
+  const ACTION_FRAME_FOR_EVENT = (ACTION_TRANSITIONS && ACTION_TRANSITIONS.actionFrameForEvent && typeof ACTION_TRANSITIONS.actionFrameForEvent === 'object')
+    ? { ...ACTION_TRANSITIONS.actionFrameForEvent }
+    : {
+        headpat: 'pose_groom_paw',
+        belly_pet: 'pose_warm_paws',
+        tail_pet: 'pose_tail_play',
+        welcome: 'pose_wave_hi',
+        entrance_wave: 'pose_wave_hi',
+        unsqueezed: 'pose_stretch_yawn',
+        error_comfort: 'pose_warm_paws',
+        goodnight_wave: 'pose_wave_hi',
+        goodnight_sleep: 'pose_desk_doze',
+        goodnight_wake: 'pose_stretch_yawn',
+        idle_lounge: 'pose_desk_doze',
+        dizzy: 'pose_groom_paw',
+        bug_spot: 'pose_chin_rest',
+        fish_welcome: 'pose_wave_hi',
+        focus_on: 'pose_desk_doze',
+        focus_off: 'pose_wave_hi',
+        outfit_switch: 'pose_wave_hi',
+        locked: 'pose_chin_rest',
+        unlocked: 'pose_wave_hi',
+        exp3: 'pose_groom_paw',
+        exp4: 'pose_desk_doze',
+        rank_up: 'pose_wave_hi',
+        task_complete: 'pose_sip_tea',
+        reset_pos: 'pose_wave_hi',
+        no_task_record: 'pose_chin_rest',
+        scale_preset: 'pose_chin_rest',
+        quota_alert: 'pose_wave_hi',
+      };
+  const ROAM_ACTION_SPECS = (ACTION_TRANSITIONS && Array.isArray(ACTION_TRANSITIONS.roamActions) && ACTION_TRANSITIONS.roamActions.some((r) => r && r.strollPool))
+    ? ACTION_TRANSITIONS.roamActions.filter((r) => r && r.strollPool)
+    : [
+        { id: 'roam_stretch', holdSec: 3.4, zh: '离开椅子出来伸个大懒腰喵~ 主人也活动下肩膀吧 ☀️', en: 'Stepped away from the desk for a big stretch nya~ Roll your shoulders too ☀️' },
+        { id: 'roam_wave', holdSec: 3.2, zh: '哒哒哒~ 溜达到屏幕这边跟主人挥挥手喵 ✨', en: 'Tip-tap~ Strolled over to wave hi nya ✨' },
+        { id: 'roam_sip_tea', holdSec: 3.8, zh: '离开电竞桌摸鱼喝口星光奶茶，好幸福喵 🧋', en: 'Taking a tiny starry milk-tea break away from the desk nya 🧋' },
+        { id: 'roam_sit_edge', holdSec: 4.2, zh: '坐在屏幕底边晃腿陪主人写代码喵~ ♡', en: 'Perching right along the bottom edge to keep you company nya~ ♡' },
+        { id: 'roam_inspect', holdSec: 3.2, zh: '出来巡视一下页面~ 这边风平浪静没有 Bug 喵 ✨', en: 'Patrolling the viewport~ Calm skies and zero bugs over here nya ✨' },
+      ];
+  function getPoseProfile(poseKey) {
+    const prof = poseKey && ACTION_TRANSITIONS?.poseProfiles?.[poseKey];
+    if (prof && typeof prof === 'object') return prof;
+    return {
+      archetype: 'perk_pop',
+      anticipationMs: 110,
+      overshootMs: 195,
+      exitAnticipationMs: 85,
+      exitSettleMs: 165,
+      squashIn: [1.05, 0.93],
+      squashPeak: [0.96, 1.05],
+      offsetIn: [0, 6],
+      rotDegIn: -1.6,
+      blinkMask: false,
+      springImpulse: { ahoge: 0.6, hair: 0.5, tail: 0.5, sitBounce: 0.6, ear: 0.5 },
+      vfx: 'sparkle',
+    };
+  }
+  function getTransClass(clsName, fallback = {}) {
+    const spec = clsName && ACTION_TRANSITIONS?.transitionClasses?.[clsName];
+    return (spec && typeof spec === 'object') ? { ...fallback, ...spec } : fallback;
+  }
+
+  let outfitManifest = (BOOT.outfitManifest && typeof BOOT.outfitManifest === 'object') ? BOOT.outfitManifest : null;
+  const actionImgCache = new Map();
+  const outfitAtlasCache = new Map();
+  const getOutfitEntry = (oid) => {
+    const list = (outfitManifest && Array.isArray(outfitManifest.outfits)) ? outfitManifest.outfits : [];
+    return list.find((it) => it && it.id === oid) || null;
+  };
+  const getActionFrameImg = (outfitId, key) => {
+    if (!key) return null;
+    const oid = outfitId === 'starry-jk' ? 'starry-jk' : 'starry-dress';
+    const entry = getOutfitEntry(oid);
+    const meta = (entry?.seatedActions && entry.seatedActions[key]) || (entry?.roamFrames && entry.roamFrames[key]) || null;
+    if (outfitManifest && !meta) return null;
+    const cacheId = `${oid}:${key}`;
+    let rec = actionImgCache.get(cacheId);
+    if (rec) return (rec.loaded && rec.img.naturalWidth > 0) ? rec : null;
+    const rel = meta?.url || `actions/${oid}/${key}.webp`;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    rec = { img, loaded: false, failed: false, meta: meta || null };
+    img.onload = () => { rec.loaded = true; };
+    img.onerror = () => { rec.failed = true; };
+    img.src = resolveMediaUrl(rel);
+    actionImgCache.set(cacheId, rec);
+    return null;
+  };
+  const canUseRoamFrame = (key) => {
+    const oid = state?.outfit === 'starry-jk' ? 'starry-jk' : 'starry-dress';
+    const entry = getOutfitEntry(oid);
+    if (entry?.roamFrames && entry.roamFrames[key]) return true;
+    if (oid === 'starry-dress' && key === 'roam_crawl_back-a') return roamCrawlBackAProp.isLoaded();
+    if (oid === 'starry-dress' && key === 'roam_crawl_back-b') return roamCrawlBackBProp.isLoaded();
+    if (oid === 'starry-dress' && key === 'roam_turn_hold') return roamTurnHoldProp.isLoaded();
+    if (oid === 'starry-dress' && ['roam_walk-a', 'roam_walk-b', 'roam_pickup', 'roam_inspect'].includes(key)) {
+      return hasFullRoamSprites();
+    }
+    return false;
+  };
+  const isBakedWalkKey = (key) => typeof key === 'string' && /^roam_walk-[0-7]$/.test(key);
+  const resolveWalkFrame = (outfitId, walkPhase) => {
+    const oid = outfitId === 'starry-jk' ? 'starry-jk' : 'starry-dress';
+    const entry = getOutfitEntry(oid);
+    const hasEight = Boolean(entry?.roamFrames && entry.roamFrames['roam_walk-0'] && entry.roamFrames['roam_walk-4']);
+    if (hasEight) {
+      // Preload all 8 stride frames once so walking never stalls or flashes
+      for (let i = 0; i < 8; i++) getActionFrameImg(oid, `roam_walk-${i}`);
+      const cyc = ((walkPhase * 0.78) / (Math.PI * 2)) * 8;
+      const idx = ((Math.floor(cyc) % 8) + 8) % 8;
+      const key = `roam_walk-${idx}`;
+      const rec = getActionFrameImg(oid, key);
+      if (rec) return { key, rec };
+    }
+    const useB = (Math.floor(walkPhase / Math.PI) % 2) === 1;
+    const wantKey = useB ? 'roam_walk-b' : 'roam_walk-a';
+    const altKey = useB ? 'roam_walk-a' : 'roam_walk-b';
+    const rec = getActionFrameImg(oid, wantKey) || getActionFrameImg(oid, altKey);
+    return { key: wantKey, rec };
+  };
+  function refreshOutfitManifest() {
+    if ((!MEDIA_BASE && !API_BASE) || typeof fetch !== 'function') return;
+    fetch(resolveMediaUrl('outfitManifest.json'))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => { if (data && Array.isArray(data.outfits)) outfitManifest = data; })
+      .catch((err) => logSwallowed('outfitManifest', err));
+  }
+  refreshOutfitManifest();
 
   function isHybridV6Manifest(m) {
     if (!m || typeof m !== 'object') return false;
@@ -1480,7 +2151,7 @@
   }
   function selectActiveV6Expr(layers, opts = {}) {
     if (!layers) return [];
-    const blinkAmt = clamp(Math.max(Number(opts.blinkMix) || 0, Number(opts.winkR) || 0), 0, 1);
+    const blinkAmt = clamp(Number(opts.blinkMix) || 0, 0, 1);
     const happyMix = clamp(Number(opts.happyMix) || 0, 0, 1);
     const cozyMix = clamp(Number(opts.cozyMix) || 0, 0, 1);
     const typingMix = clamp(Number(opts.typingMix) || 0, 0, 1);
@@ -1514,7 +2185,12 @@
     activeManifest = m;
     activeLayers = m.layers || {};
     activeGeom = g;
-    DESK_KB_QUAD = g.deskKbQuad || [[128, 576], [336, 678], [298, 706], [102, 608]];
+    DESK_KB_QUAD = g.deskKbQuad || [[318.0, 780.0], [654.0, 780.0], [667.0, 864.0], [305.0, 864.0]];
+    if (Array.isArray(g.deskKeys104) && g.deskKeys104.length >= 40) {
+      DESK_KEYS = normalizeDeskKeysList(g.deskKeys104);
+      DESK_KEY_BY_CODE = new Map(DESK_KEYS.map((k) => [k.code, k]));
+    }
+    if (typeof lastKbOverlaySig !== 'undefined') lastKbOverlaySig = '';
     EYE_L = g.eyeLeftCenter || [423, 388];
     EYE_R = g.eyeRightCenter || [570.5, 391];
     EYE_RAD_L = g.eyeRadiiL || [32, 29];
@@ -1673,8 +2349,13 @@
     scale09Migrated: true,
     scale110Migrated: true,
     skin: migratedInitialSkin,
+    outfit: INITIAL_STATE.outfit === 'starry-jk' ? 'starry-jk' : 'starry-dress',
+    autoIdleRoam: INITIAL_STATE.autoIdleRoam !== false,
     framing: ['full', 'half', 'micro', 'capsule'].includes(INITIAL_STATE.framing) ? INITIAL_STATE.framing : 'full',
     keyHudMode: ['desk', 'compact', 'full', 'bubble', 'hidden'].includes(INITIAL_STATE.keyHudMode) ? INITIAL_STATE.keyHudMode : 'desk',
+    speedUnit: ['wpm', 'cpm'].includes(INITIAL_STATE.speedUnit)
+      ? INITIAL_STATE.speedUnit
+      : (SHARED_RULES.defaultSpeedUnit === 'cpm' ? 'cpm' : 'wpm'),
     locked: Boolean(INITIAL_STATE.locked),
     focusMode: Boolean(INITIAL_STATE.focusMode),
     companionRankSeen: Math.max(1, Math.round(Number(INITIAL_STATE.companionRankSeen) || 1)),
@@ -1690,6 +2371,15 @@
     showKeyBubbles: INITIAL_STATE.showKeyBubbles !== false,
     showKeyHeatmap: INITIAL_STATE.showKeyHeatmap !== false,
     mouseTracking: INITIAL_STATE.mouseTracking !== false,
+    sfxEnabled: Boolean(INITIAL_STATE.sfxEnabled),
+    sfxVolume: Number.isFinite(Number(INITIAL_STATE.sfxVolume)) ? clamp(Number(INITIAL_STATE.sfxVolume), 0, 1) : 0.65,
+    sfxChannels: {
+      typing: INITIAL_STATE.sfxChannels?.typing !== false,
+      purr: INITIAL_STATE.sfxChannels?.purr !== false,
+      chime: INITIAL_STATE.sfxChannels?.chime !== false,
+    },
+    reducedMotion: Boolean(INITIAL_STATE.reducedMotion),
+    onboardingDismissed: Boolean(INITIAL_STATE.onboardingDismissed),
     language: ['auto', 'zh', 'en'].includes(INITIAL_STATE.language) ? INITIAL_STATE.language : 'auto',
     catgirlWelcome: INITIAL_STATE.catgirlWelcome !== false,
     incompleteTasks: initialIncompleteTasks,
@@ -1700,11 +2390,64 @@
 
   let latestAgentState = INITIAL_AGENT_STATE;
   let latestQuotaSnapshot = INITIAL_QUOTA;
+  let latestLastRunUsage = INITIAL_LAST_RUN_USAGE;
+  let usagePopoverEl = null;
+  let _part_prism = null;
+  const dialogFocusReturnMap = new WeakMap();
+  function getDeepActiveElement() {
+    let ae = document.activeElement;
+    while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
+    return ae || null;
+  }
+  function getDialogFocusables(dialogEl) {
+    if (!dialogEl) return [];
+    return Array.from(dialogEl.querySelectorAll('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],[tabindex]:not([tabindex="-1"])')).filter((el) => el.offsetParent !== null || el.getClientRects?.().length > 0);
+  }
+  function syncDialogFocus(dialogEl, isOpen) {
+    if (!dialogEl) return;
+    if (isOpen) {
+      if (!dialogFocusReturnMap.has(dialogEl)) {
+        dialogFocusReturnMap.set(dialogEl, getDeepActiveElement());
+      }
+      if (!dialogEl.dataset.gcpTrapBound) {
+        dialogEl.dataset.gcpTrapBound = '1';
+        if (dialogEl.tabIndex < 0) dialogEl.tabIndex = -1;
+        dialogEl.addEventListener('keydown', (e) => {
+          if (e.key !== 'Tab') return;
+          const focusables = getDialogFocusables(dialogEl);
+          if (!focusables.length) return;
+          const cur = getDeepActiveElement();
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && (cur === first || !dialogEl.contains(cur))) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && cur === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        });
+      }
+      const focusables = getDialogFocusables(dialogEl);
+      const tgt = focusables[0] || dialogEl;
+      if (tgt && typeof tgt.focus === 'function') {
+        try { tgt.focus(); } catch (_err) {}
+      }
+    } else {
+      const ret = dialogFocusReturnMap.get(dialogEl);
+      dialogFocusReturnMap.delete(dialogEl);
+      if (ret && ret.isConnected && typeof ret.focus === 'function') {
+        try { ret.focus(); } catch (_err) {}
+      }
+    }
+  }
+
   const overlayUiCtx = {
     get root() { return root; },
     get ANCHOR_HEAD() { return ANCHOR_HEAD; },
     get API_BASE() { return API_BASE; },
     get API_TOKEN() { return API_TOKEN; },
+    get BOOT_I18N() { return BOOT_I18N; },
     get DEFAULT_SCALE() { return DEFAULT_SCALE; },
     get DISMISSED_TODO_STORAGE_KEY() { return DISMISSED_TODO_STORAGE_KEY; },
     get IDLE_MICRO_ACTIONS() { return IDLE_MICRO_ACTIONS; },
@@ -1717,6 +2460,9 @@
     get aiBackdropEl() { return aiBackdropEl; },
     get aiConfirmEl() { return aiConfirmEl; },
     announceTaskComplete: (...args) => announceTaskComplete(...args),
+    apiFetch: (...args) => apiFetch(...args),
+    hasApiBridge: () => hasApiBridge(),
+    syncDialogFocus: (...args) => syncDialogFocus(...args),
     get apiHeaders() { return _part_todo.apiHeaders; },
     applyLocaleToStaticDom: (...args) => applyLocaleToStaticDom(...args),
     get clamp() { return clamp; },
@@ -1731,7 +2477,7 @@
     hasUnseenTodoItems: (...args) => hasUnseenTodoItems(...args),
     get hostEl() { return hostEl; },
     installWelcomeGreetingObserver: (...args) => installWelcomeGreetingObserver(...args),
-    get isCompactPerchActive() { return isCompactPerchActive; },
+    get isCompactPerchActive() { return () => false; },
     get isOwnerStyleEnabled() { return _part_ownerQuota.isOwnerStyleEnabled; },
     get lastComposerFillAt() { return lastComposerFillAt; },
     set lastComposerFillAt(v) { lastComposerFillAt = v; },
@@ -1740,6 +2486,11 @@
     get lastTaskEvent() { return lastTaskEvent; },
     get latestAgentState() { return latestAgentState; },
     get latestQuotaSnapshot() { return latestQuotaSnapshot; },
+    get latestLastRunUsage() { return latestLastRunUsage; },
+    get usagePopoverEl() { return usagePopoverEl; },
+    set usagePopoverEl(v) { usagePopoverEl = v; },
+    get prismMenu() { return _part_prism; },
+    get hideUsagePopover() { return _part_ownerQuota?.hideUsagePopover; },
     get locallyResolvedTodoIds() { return locallyResolvedTodoIds; },
     logSwallowed: (...args) => logSwallowed(...args),
     get menuEl() { return menuEl; },
@@ -1761,15 +2512,27 @@
     resetPosAndScale: (...args) => resetPosAndScale(...args),
     resizeCanvas: (...args) => resizeCanvas(...args),
     saveState: (...args) => saveState(...args),
+    getSpeedUnit: () => getSpeedUnit(),
+    cpmToWpm: (v) => cpmToWpm(v),
+    toggleSpeedUnit: () => toggleSpeedUnit(),
     scalePresetFromValue: (...args) => scalePresetFromValue(...args),
     scanAndApplyWelcomeGreetings: (...args) => scanAndApplyWelcomeGreetings(...args),
     setCameraPreset: (...args) => setCameraPreset(...args),
     setSqueezed: (...args) => setSqueezed(...args),
     setWhisper: (...args) => setWhisper(...args),
     get showPrivacyNotice() { return _part_ownerQuota.showPrivacyNotice; },
+    get showOnboardingGuide() { return _part_ownerQuota.showOnboardingGuide; },
+    clearWhisper: () => {
+      if (!sim) return;
+      sim.whisperText = '';
+      sim.whisperUntil = -10;
+      domCache.whisper = '';
+      whisperEl.classList.remove('is-on');
+    },
     get sim() { return sim; },
     spawnSparkles: (...args) => spawnSparkles(...args),
     get stageWrap() { return stageWrap; },
+    get topRailEl() { return topRailEl; },
     startEntrance: (...args) => startEntrance(...args),
     startGoodnightRitual: (...args) => startGoodnightRitual(...args),
     get state() { return state; },
@@ -1780,6 +2543,12 @@
     get todoBubbleEl() { return todoBubbleEl; },
     get todoBubbleOpen() { return todoBubbleOpen; },
     set todoBubbleOpen(v) { todoBubbleOpen = v; },
+    get roadmapPanelEl() { return roadmapPanelEl; },
+    get roadmapOpen() { return roadmapOpen; },
+    set roadmapOpen(v) { roadmapOpen = v; },
+    get insertPromptIntoComposer() { return _part_todo.insertPromptIntoComposer; },
+    get toggleRoadmapPanel() { return _part_roadmap?.toggleRoadmapPanel; },
+    get getRoadmapMenuCount() { return _part_roadmap?.getMenuCountSuffix; },
     get todoFeedback() { return todoFeedback; },
     set todoFeedback(v) { todoFeedback = v; },
     get todoFeedbackTimer() { return todoFeedbackTimer; },
@@ -1803,11 +2572,29 @@
     triggerStarlightFishFeast: (...args) => triggerStarlightFishFeast(...args),
     triggerTailPet: (...args) => triggerTailPet(...args),
     get updateOwnerStyleConfig() { return _part_ownerQuota.updateOwnerStyleConfig; },
+    getOutfitManifest: () => outfitManifest,
+    resolveMediaUrl: (rel) => resolveMediaUrl(rel),
+    setOutfit: (oid) => setOutfit(oid),
+    triggerDeskIdleRoam: (aid) => triggerDeskIdleRoam(aid),
+    get shadowRoot() { return shadow; },
+    isOwnerMachine: () => isOwnerMachine === true,
+    toggleDebugInspector: () => (isOwnerMachine === true && _part_debug ? _part_debug.toggle() : false),
+    getDebugActionCatalog: () => (isOwnerMachine === true ? buildDebugActionCatalog() : []),
+    playDebugAction: (id) => (isOwnerMachine === true ? playDebugAction(id) : false),
+    playDebugTransition: (fromId, toId, dwellMs) => (isOwnerMachine === true ? playDebugTransition(fromId, toId, dwellMs) : false),
+    setDebugTimeScale: (sp) => (isOwnerMachine === true ? setDebugTimeScale(sp) : 1),
+    resetDebugPreview: () => resetDebugPreview(),
+    getDebugTelemetry: () => getDebugTelemetry(),
   };
   _part_ownerQuota = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createOwnerQuotaUi)(overlayUiCtx);
-  const { applyOwnerStyleMirror, applyOwnerStylePayload, closeAiDistillConfirmModal, fetchOwnerStyle, hideOwnerNotice, isOwnerStyleEnabled, isSmallScaleSimplified, openAiDistillConfirmModal, openOwnerStyleMd, renderAgentBadge, renderOwnerMemCard, renderQuotaRing, requestEnableOwnerStyle, showOwnerNotice, showPrivacyNotice, toggleOwnerMemCard } = _part_ownerQuota;
+  const { applyOwnerStyleMirror, applyOwnerStylePayload, closeAiDistillConfirmModal, fetchOwnerStyle, hideOwnerNotice, hideUsagePopover, isOwnerStyleEnabled, isSmallScaleSimplified, openAiDistillConfirmModal, openOwnerStyleMd, renderAgentBadge, renderOwnerMemCard, renderQuotaRing, requestEnableOwnerStyle, showOwnerNotice, showOnboardingGuide, showPrivacyNotice, toggleOwnerMemCard } = _part_ownerQuota;
+  _part_prism = (globalThis.__GeminiCatOverlayParts && typeof globalThis.__GeminiCatOverlayParts.createPrismMenu === 'function')
+    ? globalThis.__GeminiCatOverlayParts.createPrismMenu(overlayUiCtx)
+    : null;
 
   let todoBubbleOpen = hasUnseenTodoItems(state.incompleteTasks, state.dismissedTodoFingerprints);
+  let roadmapOpen = false;
+  let _part_roadmap = null;
   let todoLeadQuote = '';
   let todoLeadKey = '';
   const expandedTodoIds = new Set();
@@ -1834,7 +2621,7 @@
     }
     if (nextSrc && nextSrc !== currentAtlasSrc) {
       atlasLoaded = false;
-      glCanvas.style.display = 'none';
+      setGlCanvasDisplay('none');
       reachCanvas.style.display = 'none';
       currentAtlasSrc = nextSrc;
       atlasImg.src = nextSrc;
@@ -1845,19 +2632,206 @@
       saveState({ skin: normId });
     }
     if (opts.announce && typeof setWhisper === 'function') {
-      const wKey = normId === 'grown-adult' ? 'skinAdultWhisper' : 'skinAutoWhisper';
-      setWhisper(t(wKey), 2.8, 'happy');
+      setWhisper(t('skinAdultWhisper'), 2.8, 'happy');
     }
   }
 
   function syncAutoSkinForMilestone() {}
 
+  let outfitSwapGen = 0;
+  function parseRigManifestSafe(rawText) {
+    const txt = String(rawText || '');
+    const eqIdx = txt.indexOf('=');
+    const firstBrace = eqIdx >= 0 ? txt.indexOf('{', eqIdx) : txt.indexOf('{');
+    if (firstBrace < 0) return null;
+    let depth = 0, inStr = false, escaped = false, lastBrace = -1;
+    for (let i = firstBrace; i < txt.length; i++) {
+      const ch = txt[i];
+      if (inStr) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0) { lastBrace = i; break; }
+      }
+    }
+    if (lastBrace <= firstBrace) return null;
+    const parsed = JSON.parse(txt.slice(firstBrace, lastBrace + 1));
+    if (!parsed || typeof parsed !== 'object' || !parsed.layers || typeof parsed.layers !== 'object') return null;
+    return parsed;
+  }
+  function preloadImage(src) {
+    return new Promise((resolve) => {
+      if (!src) { resolve({ ok: false, img: null }); return; }
+      const probe = new Image();
+      probe.crossOrigin = 'anonymous';
+      let done = false;
+      const finish = (ok) => { if (done) return; done = true; clearTimeout(tm); probe.onload = null; probe.onerror = null; resolve({ ok, img: ok ? probe : null }); };
+      const tm = setTimeout(() => finish(false), 8000);
+      probe.onload = () => finish(probe.naturalWidth > 0 && probe.naturalHeight > 0);
+      probe.onerror = () => finish(false);
+      probe.src = src;
+    });
+  }
+
+  async function setOutfit(outfitId, opts = {}) {
+    const oid = outfitId === 'starry-jk' ? 'starry-jk' : 'starry-dress';
+    const gen = ++outfitSwapGen;
+    if (typeof closeContextMenu === 'function' && menuEl && menuEl.classList.contains('is-open')) closeContextMenu();
+    if (sim && sim.roamPhase !== 'none') retreatComposerRoam(true);
+    let jkSwapped = false;
+    let commitSwap = null;
+    if (oid === 'starry-jk') {
+      const entry = getOutfitEntry('starry-jk');
+      const hasJkAtlas = Boolean(entry && entry.atlasBuilt !== false && entry.atlasUrl);
+      if (hasJkAtlas) {
+        try {
+          let cached = outfitAtlasCache.get('starry-jk');
+          if (!cached) {
+            const jkSrc = resolveMediaUrl(entry.atlasUrl || 'gemini-cat-atlas-jk.webp');
+            if (root.GeminiCatRigManifestJk && typeof root.GeminiCatRigManifestJk === 'object' && root.GeminiCatRigManifestJk.layers) {
+              cached = { manifest: root.GeminiCatRigManifestJk, atlasSrc: jkSrc };
+              outfitAtlasCache.set('starry-jk', cached);
+            } else if ((MEDIA_BASE || API_BASE) && typeof fetch === 'function') {
+              let jkManifest = null;
+              const jsonUrl = resolveMediaUrl(entry.manifestJsonUrl || 'catRigManifestJk.json');
+              try {
+                const jRes = await fetch(jsonUrl);
+                if (jRes.ok) {
+                  const parsed = await jRes.json();
+                  if (parsed && typeof parsed === 'object' && parsed.layers && typeof parsed.layers === 'object') {
+                    jkManifest = parsed;
+                  }
+                }
+              } catch (jsonErr) {
+                logSwallowed('loadJkManifestJson', jsonErr);
+              }
+              if (!jkManifest) {
+                const res = await fetch(resolveMediaUrl(entry.manifestUrl || 'catRigManifestJk.js'));
+                if (res.ok) jkManifest = parseRigManifestSafe(await res.text());
+              }
+              if (jkManifest) {
+                cached = { manifest: jkManifest, atlasSrc: jkSrc };
+                outfitAtlasCache.set('starry-jk', cached);
+              }
+            }
+          }
+          if (gen !== outfitSwapGen) return;
+          if (cached && cached.manifest && cached.atlasSrc) {
+            const pre = (cached.atlasSrc === currentAtlasSrc && atlasLoaded) ? { ok: true, img: atlasImg } : await preloadImage(cached.atlasSrc);
+            if (gen !== outfitSwapGen) return;
+            if (pre.ok) {
+              jkSwapped = true;
+              commitSwap = () => {
+                syncActiveSkinGeometry(cached.manifest);
+                if (currentAtlasSrc !== cached.atlasSrc) {
+                  currentAtlasSrc = cached.atlasSrc;
+                  // P6: share single decoded Image instance between glRig & 2D fallback/peek.
+                  swapAtlasImage(pre.img, cached.manifest);
+                }
+              };
+            }
+          }
+        } catch (err) {
+          logSwallowed('loadJkAtlas', err);
+        }
+      }
+    } else {
+      const baseEntry = SKINS['grown-adult'] || null;
+      const baseManifest = (baseEntry && baseEntry.manifest) || MANIFEST;
+      const baseSrc = (baseEntry && baseEntry.atlasDataUrl) || ATLAS_SRC;
+      const pre = (baseSrc === currentAtlasSrc && atlasLoaded) ? { ok: true, img: atlasImg } : await preloadImage(baseSrc);
+      if (gen !== outfitSwapGen) return;
+      if (pre.ok) {
+        commitSwap = () => {
+          syncActiveSkinGeometry(baseManifest);
+          if (baseSrc && currentAtlasSrc !== baseSrc) {
+            currentAtlasSrc = baseSrc;
+            swapAtlasImage(pre.img, baseManifest);
+          }
+        };
+      }
+    }
+    if (gen !== outfitSwapGen) return;
+    const finishFeedback = () => {
+      if (typeof triggerEventPose === 'function') triggerEventPose('outfit_switch', 2.4);
+      if (opts.announce !== false && typeof setWhisper === 'function') {
+        const jkEntry = oid === 'starry-jk' ? getOutfitEntry('starry-jk') : null;
+        const jkFull = Boolean(jkEntry && jkEntry.hasFullExpressions === true);
+        const wKey = oid === 'starry-jk' ? (jkSwapped && jkFull ? 'outfitJkWhisper' : 'outfitJkPendingWhisper') : 'outfitDressWhisper';
+        setWhisper(t(wKey), 2.8, 'happy', { force: true });
+      }
+      if (_part_prism && _part_prism.isOpen()) _part_prism.refresh();
+    };
+    const useQuickSwap = !opts.instant && sim && sim.catVisible && !state.squeezed && !prefersReducedMotion;
+    if (useQuickSwap) {
+      // Q1: Clean ~200ms subtle squat + blink quick-swap (ZERO light/white/yellow/pink curtain flash!)
+      const cfg = getTransClass('outfit_switch', { anticipationMs: 85, overshootMs: 115, totalMs: 200 });
+      sim.outfitTrans = {
+        phase: 'anticipation',
+        targetOutfit: oid,
+        elapsed: 0,
+        antSec: (Number(cfg.anticipationMs) || 85) / 1000,
+        overSec: (Number(cfg.overshootMs) || 115) / 1000,
+        swapped: false,
+        blinkReq: true,
+        sqX: 1,
+        sqY: 1,
+        pendingSwap: () => {
+          state.outfit = oid;
+          if (opts.persist !== false && typeof saveState === 'function') saveState({ outfit: oid });
+          if (commitSwap) commitSwap();
+          finishFeedback();
+        },
+      };
+    } else {
+      state.outfit = oid;
+      if (opts.persist !== false && typeof saveState === 'function') saveState({ outfit: oid });
+      if (commitSwap) commitSwap();
+      finishFeedback();
+    }
+  }
+
   applySkin(state.skin, { persist: false, announce: false, milestoneId: resolveMilestone(initialLifetimeTokens, migratedMilestoneOverride).id });
+  if (state.outfit === 'starry-jk') { void setOutfit('starry-jk', { persist: false, announce: false, instant: true }); }
 
   function saveState(patch) {
+    const prevLocked = state.locked;
+    const prevFocus = state.focusMode;
+    const prevHeat = state.showKeyHeatmap;
     Object.assign(state, patch || {});
-    if (patch && patch.locked === true && sim && sim.roamPhase !== 'none') {
-      retreatComposerRoam();
+    if (patch && typeof patch.showKeyHeatmap === 'boolean' && patch.showKeyHeatmap !== prevHeat) {
+      lastKbOverlaySig = '';
+    }
+    if (patch && typeof patch.locked === 'boolean' && patch.locked !== prevLocked && typeof triggerEventPose === 'function') {
+      triggerEventPose(patch.locked ? 'locked' : 'unlocked', 2.2);
+    }
+    if (patch && typeof patch.focusMode === 'boolean' && patch.focusMode !== prevFocus && typeof triggerEventPose === 'function') {
+      triggerEventPose(patch.focusMode ? 'focus_on' : 'focus_off', 2.4);
+    }
+    if (patch && patch.expressionOverride === 'blink' && typeof triggerEventPose === 'function') {
+      triggerEventPose('exp3', 3.4);
+    } else if (patch && patch.expressionOverride === 'cozy' && typeof triggerEventPose === 'function') {
+      triggerEventPose('exp4', 4.0);
+    }
+    if (patch && patch.locked === true) {
+      if (sim && sim.roamPhase !== 'none') retreatComposerRoam();
+      if (typeof closeContextMenu === 'function') closeContextMenu();
+      if (typeof hideUsagePopover === 'function') hideUsagePopover(true);
+      toggleStatsPopover(false);
+      todoBubbleOpen = false;
+      renderTodoBubble();
+      if (typeof toggleOwnerMemCard === 'function') toggleOwnerMemCard(false);
+      privacyModalEl.classList.remove('is-open');
+      ownerNoticeEl.classList.remove('is-open', 'is-below-privacy');
+      aiConfirmEl.classList.remove('is-open');
+      aiBackdropEl.classList.remove('is-open');
+      syncModalScrim();
     }
     if (patch && patch.focusMode === true && sim) {
       if (sim.roamPhase !== 'none') retreatComposerRoam(true);
@@ -1872,15 +2846,23 @@
       type: 'state.save',
       patch: {
         x: state.x, y: state.y, scale: state.scale, scaleCompactMigrated: state.scaleCompactMigrated, scaleHalfMigrated: state.scaleHalfMigrated, scale125Migrated: state.scale125Migrated, scale09Migrated: state.scale09Migrated, scale110Migrated: state.scale110Migrated,
-        skin: state.skin, framing: state.framing,
-        keyHudMode: state.keyHudMode, locked: state.locked, focusMode: state.focusMode,
+        skin: state.skin, outfit: state.outfit, autoIdleRoam: state.autoIdleRoam, framing: state.framing,
+        keyHudMode: state.keyHudMode, speedUnit: getSpeedUnit(), locked: state.locked, focusMode: state.focusMode,
         companionRankSeen: state.companionRankSeen, autoSqueeze: state.autoSqueeze,
         autoComposerRoam: state.autoComposerRoam,
         squeezed: state.manualSqueeze, expressionOverride: state.expressionOverride, sceneOverride: state.sceneOverride,
         milestoneOverride: state.milestoneOverride, showKeyBubbles: state.showKeyBubbles,
         showKeyHeatmap: state.showKeyHeatmap, lastFishMilestoneTier: state.lastFishMilestoneTier,
-        mouseTracking: state.mouseTracking, language: state.language, catgirlWelcome: state.catgirlWelcome,
+        mouseTracking: state.mouseTracking,
+        sfxEnabled: Boolean(state.sfxEnabled),
+        sfxVolume: clamp(Number(state.sfxVolume ?? 0.65), 0, 1),
+        sfxChannels: { typing: state.sfxChannels?.typing !== false, purr: state.sfxChannels?.purr !== false, chime: state.sfxChannels?.chime !== false },
+        reducedMotion: Boolean(state.reducedMotion),
+        onboardingDismissed: Boolean(state.onboardingDismissed),
+        language: state.language, catgirlWelcome: state.catgirlWelcome,
         dismissedTodoFingerprints: state.dismissedTodoFingerprints,
+        ...(patch && Object.hasOwn(patch, 'privacyNoticeShown') ? { privacyNoticeShown: Boolean(state.privacyNoticeShown) } : {}),
+        ...(patch && Object.hasOwn(patch, 'privacyNoticeVersion') ? { privacyNoticeVersion: Number(state.privacyNoticeVersion || 0) } : {}),
       },
     });
   }
@@ -1948,7 +2930,7 @@
   const lastLocalKeyAt = new Map();
   const lastRemoteKeyAt = new Map();
   const localKeyDownAt = new Map();
-  let entranceRestoreFraming = state.framing && state.framing !== 'capsule' ? state.framing : 'half';
+  let entranceRestoreFraming = state.framing && state.framing !== 'capsule' ? state.framing : 'full';
   let cachedPillH = 48;
   let lastCanvasLayoutKey = '';
   let lastHostPosKey = '';
@@ -2017,9 +2999,12 @@
   const scResetBtn = shadow.getElementById('gcp-sc-reset');
   const tabCharsBtn = shadow.getElementById('gcp-tab-chars');
   const tabKeysBtn = shadow.getElementById('gcp-tab-keys');
+  const tabHeatBtn = shadow.getElementById('gcp-tab-heat');
 
   const _part_todo = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createTodoUi)(overlayUiCtx);
   const { hydrateIncompleteTasks, renderTodoBubble, syncIncompleteTasks } = _part_todo;
+  _part_roadmap = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createRoadmapUi)(overlayUiCtx);
+  const { applyRoadmapPayload, hydrateRoadmaps, renderRoadmapPanel, setRoadmapOpen } = _part_roadmap;
 
   function applyLocaleToStaticDom() {
     const loc = getLocale();
@@ -2033,25 +3018,47 @@
     scCloseBtn.setAttribute('aria-label', t('closeStats'));
     setTxt('gcp-slbl-keys', 'lblKeys');
     setTxt('gcp-slbl-top', 'lblTop');
-    setTxt('gcp-slbl-wpm', 'liveWpm');
-    setTxt('gcp-slbl-peak-wpm', 'peakWpm');
+    const useWpm = getSpeedUnit() === 'wpm';
+    setTxt('gcp-slbl-cpm', useWpm ? 'liveWpm' : 'liveCpm');
+    setTxt('gcp-slbl-peak-cpm', useWpm ? 'peakWpm' : 'peakCpm');
+    const unitTip = t('speedUnitToggleTip');
+    cpmPillEl.title = unitTip;
+    cpmPillEl.setAttribute('aria-label', unitTip);
+    if (cpmStatsRowEl) cpmStatsRowEl.title = unitTip;
     tabCharsBtn.textContent = t('tabChars');
     tabKeysBtn.textContent = t('tabKeys');
+    if (tabHeatBtn) tabHeatBtn.textContent = loc === 'en' ? 'Heatmap' : '热力图';
+    focusBadgeEl.textContent = `☽ ${t('focusBadge')}`;
     setTxt('gcp-sfoot-note', 'statsFoot');
     setTxt('gcp-gn-title', 'gnTitle');
     resetBtn.title = t('resetBtnTitle');
     resetBtn.setAttribute('aria-label', t('resetBtnTitle'));
     starStatsBtn.setAttribute('aria-label', t('statsAria'));
+    if (_part_prism && _part_prism.isOpen()) _part_prism.refresh();
     statsDirty = true;
     domCache.starStatsTitle = '';
     domCache.pillHtml = '';
     domCache.gnKey = '';
+    if (isOwnerMachine === true && _part_debug && typeof _part_debug.refreshTelemetry === 'function') {
+      _part_debug.refreshTelemetry();
+    }
     if (todoBubbleOpen) renderTodoBubble();
+    if (roadmapOpen) renderRoadmapPanel();
     if ((_part_ownerQuota ? typeof _part_ownerQuota.ownerMemOpen : 'undefined') !== 'undefined' && _part_ownerQuota.ownerMemOpen && typeof renderOwnerMemCard === 'function') renderOwnerMemCard();
   }
 
   const CENTER_KEY_CODES = new Set(['KeyG', 'KeyH', 'KeyT', 'KeyY', 'KeyB', 'KeyN', 'KeyF', 'KeyJ', 'KeyV', 'KeyM', 'Digit5', 'Digit6']);
   const PRIMARY_CENTER_KEYS = new Set(['KeyG', 'KeyH']);
+
+  function comfortZoneOffset(sideKey, rawDx, rawDy) {
+    const x = Number(rawDx) || 0;
+    const y = Number(rawDy) || 0;
+    const loX = sideKey === 'L' ? -128.0 : -125.0;
+    const hiX = sideKey === 'L' ? 204.0 : 128.0;
+    const dx = x < loX ? loX : x > hiX ? hiX : x;
+    const dy = y < -14.0 ? -14.0 : y > 74.0 ? 74.0 : y;
+    return [dx, dy];
+  }
 
   function getTypingCenterReachParams() {
     let activeL = null, activeR = null;
@@ -2066,12 +3073,10 @@
     const calcSide = (code, side) => {
       if (!code || !DESK_KEY_BY_CODE.has(code)) return { dx: 0, reach: 0 };
       const kin = (side === 'L' ? ARM_KINEMATICS.L : ARM_KINEMATICS.R) || {};
-      const idleX = kin.idleTarget?.[0] ?? (side === 'L' ? 366 : 634);
-      const [kx] = getKeycapStagePos(code, side === 'L' ? 'left' : 'right');
-      const rawDx = kx - idleX;
-      const dx = side === 'L' ? clamp(rawDx * 0.65, -20, 48) : clamp(rawDx * 0.65, -48, 20);
-      const reach = PRIMARY_CENTER_KEYS.has(code) ? 1.0 : CENTER_KEY_CODES.has(code) ? 0.72 : 0.16;
-      return { dx, reach };
+      const restPt = kin.tipRest || kin.idleTarget || (side === 'L' ? [366, 789] : [620, 788]);
+      const [kx, ky] = getKeycapStagePos(code, side === 'L' ? 'left' : 'right');
+      const [dx] = comfortZoneOffset(side, kx - restPt[0], ky - restPt[1]);
+      return { dx, reach: 0 };
     };
     const L = calcSide(activeL, 'L');
     const R = calcSide(activeR, 'R');
@@ -2079,17 +3084,29 @@
   }
 
   function positionFloatingOverlays(forceLayout = false) {
+    if (!overlayBooted) return;
     const railH = Math.max(36, (topRailEl.offsetHeight || 32) + 8);
     rootWrap.style.setProperty('--gcp-rail-h', `${railH}px`);
-    const hasFloating = statsOpen || whisperEl.classList.contains('is-on') || todoBubbleEl.classList.contains('is-on') || hudCardEl.classList.contains('is-on');
+    const hasFloating = statsOpen || ownerMemCardEl.classList.contains('is-open') || whisperEl.classList.contains('is-on') || todoBubbleEl.classList.contains('is-on') || roadmapPanelEl.classList.contains('is-on') || hudCardEl.classList.contains('is-on');
     if (!forceLayout && !hasFloating) return;
     const r = hostEl.getBoundingClientRect();
-    topRailEl.classList.toggle('is-inside', r.top < (railH + 14));
+    const railRect = topRailEl.getBoundingClientRect();
+    const railOvf = railRect.width > 0 ? Math.max(0, Math.round(r.left - railRect.left)) : 0;
+    rootWrap.style.setProperty('--gcp-rail-ovf', `${railOvf}px`);
+    ownerMemCardEl.classList.toggle('is-above', r.left - railOvf - 404 < 12);
+    const wasInside = topRailEl.classList.contains('is-inside');
+    topRailEl.classList.toggle('is-inside', wasInside ? (r.top < 62) : (r.top < 44));
     if (!hasFloating) return;
     const vh = root.innerHeight || 800;
     const vw = root.innerWidth || 1280;
-    const statsAbove = r.left < 312;
+    const compForAvoid = findAntigravityComposer();
+    const compRect = (compForAvoid && compForAvoid.rect && compForAvoid.rect.top >= vh * 0.45) ? compForAvoid.rect : null;
+    const sidePopupLeft = r.left - railOvf - 364;
+    const overlapsComposerLeft = Boolean(compRect && sidePopupLeft < compRect.right + 8 && r.left > compRect.left - 8 && r.bottom > compRect.top - 8);
+    const statsAbove = r.left < 312 || overlapsComposerLeft;
     statsPop.classList.toggle('is-above', statsAbove);
+    const memOverlapsComp = Boolean(compRect && (r.left - railOvf - 404) < compRect.right + 8 && r.left > compRect.left - 8 && r.bottom > compRect.top - 8);
+    if (memOverlapsComp) ownerMemCardEl.classList.add('is-above');
     const needSideRight = statsOpen && statsAbove;
     const hudOn = hudCardEl.classList.contains('is-on');
     const hudH = hudOn ? Math.max(82, hudCardEl.offsetHeight || 110) : 0;
@@ -2109,6 +3126,13 @@
     whisperEl.classList.toggle('is-below', needBelow);
     const todoH = todoBubbleEl.classList.contains('is-on') ? Math.min(340, Math.max(150, (todoBubbleEl.offsetHeight || 200) + 48)) : 248;
     todoBubbleEl.classList.toggle('is-below', r.top < todoH && r.bottom + todoH <= vh + 24);
+    const rmH = roadmapPanelEl.classList.contains('is-on') ? Math.min(540, Math.max(220, (roadmapPanelEl.offsetHeight || 360) + 48)) : 360;
+    const rmBelow = r.top < rmH && r.bottom + rmH <= vh + 24;
+    roadmapPanelEl.classList.toggle('is-below', rmBelow);
+    if (roadmapPanelEl.classList.contains('is-on')) {
+      const availH = rmBelow ? Math.max(260, vh - r.bottom - 20) : Math.max(260, r.top - (railH + 22));
+      roadmapPanelEl.style.maxHeight = `${Math.round(Math.min(620, availH))}px`;
+    }
   }
 
   function renderStatsPopover() {
@@ -2123,9 +3147,10 @@
     const isToday = statsScope === 'today';
     scTodayBtn.classList.toggle('is-on', isToday);
     scAllBtn.classList.toggle('is-on', !isToday);
-    if (statsTab !== 'keys') statsTab = 'chars';
+    if (statsTab !== 'keys' && statsTab !== 'heatmap') statsTab = 'chars';
     tabCharsBtn.classList.toggle('is-on', statsTab === 'chars');
     tabKeysBtn.classList.toggle('is-on', statsTab === 'keys');
+    if (tabHeatBtn) tabHeatBtn.classList.toggle('is-on', statsTab === 'heatmap');
 
     const charTotal = isToday ? typingStats.todayChars : typingStats.totalChars;
     const keyTotal = isToday ? typingStats.todayKeystrokes : typingStats.totalKeystrokes;
@@ -2142,12 +3167,14 @@
       : t('subTodayKeysFmt', { n: typingStats.todayKeystrokes.toLocaleString() });
     shadow.getElementById('gcp-sval-top').textContent = top ? top.display : '-';
     shadow.getElementById('gcp-ssub-top').textContent = top ? t('subTopFmt', { n: top.count, pct: top.pct }) : t('noData');
-    const wpmEl = shadow.getElementById('gcp-sval-wpm');
-    const peakWpmEl = shadow.getElementById('gcp-sval-peak-wpm');
-    if (wpmEl) wpmEl.textContent = `${sim.currentWpm} WPM`;
-    if (peakWpmEl) peakWpmEl.textContent = `${sim.peakWpm} WPM`;
-    domCache.renderedWpm = sim.currentWpm;
-    domCache.renderedPeakWpm = sim.peakWpm;
+    const cpmEl = shadow.getElementById('gcp-sval-cpm');
+    const peakCpmEl = shadow.getElementById('gcp-sval-peak-cpm');
+    const curUnit = getSpeedUnit();
+    if (cpmEl) cpmEl.textContent = formatSpeedValue(sim.currentCpm, curUnit);
+    if (peakCpmEl) peakCpmEl.textContent = formatSpeedValue(sim.peakCpm, curUnit);
+    domCache.renderedCpm = sim.currentCpm;
+    domCache.renderedPeakCpm = sim.peakCpm;
+    domCache.renderedSpeedUnit = curUnit;
 
     const rankInfo = resolveCompanionRank(state.lifetimeTokens, typingStats.totalKeystrokes);
     const rankTitleEl = shadow.getElementById('gcp-rank-title');
@@ -2169,13 +3196,62 @@
     }
 
     const rankEl = shadow.getElementById('gcp-srank');
-    if (!ranked.length) {
-      rankEl.innerHTML = `<div class="gcp-sempty">${escHtml(t('emptyStats'))}</div>`;
+    rankEl.textContent = '';
+    if (statsTab === 'heatmap') {
+      const countsMap = isToday ? (typingStats.todayCharCounts || typingStats.charCounts || {}) : (typingStats.charCounts || {});
+      const letters = 'abcdefghijklmnopqrstuvwxyz'.split('');
+      let maxH = 0;
+      for (const ch of letters) maxH = Math.max(maxH, Number(countsMap[ch] || 0));
+      const grid = document.createElement('div');
+      grid.className = 'gcp-sheat-grid';
+      for (const ch of letters) {
+        const cnt = Math.max(0, Number(countsMap[ch] || 0));
+        const ratio = maxH > 0 ? Math.log1p(cnt) / Math.log1p(maxH) : 0;
+        const cell = document.createElement('div');
+        cell.className = 'gcp-sheat-cell';
+        if (cnt > 0) {
+          const alpha = (0.18 + ratio * 0.62).toFixed(2);
+          cell.style.background = `rgba(99, 102, 241, ${alpha})`;
+          if (ratio > 0.52) cell.style.color = '#ffffff';
+        }
+        const kLbl = document.createElement('span');
+        kLbl.textContent = ch.toUpperCase();
+        const kCnt = document.createElement('small');
+        kCnt.textContent = String(cnt);
+        cell.append(kLbl, kCnt);
+        grid.appendChild(cell);
+      }
+      rankEl.appendChild(grid);
+    } else if (!ranked.length) {
+      const emp = document.createElement('div');
+      emp.className = 'gcp-sempty';
+      emp.textContent = t('emptyStats');
+      rankEl.appendChild(emp);
     } else {
       const maxCount = Math.max(1, ranked[0].count);
-      rankEl.innerHTML = ranked.map((it, i) =>
-        `<div class="gcp-srow"><span class="gcp-snum">#${i + 1}</span><span class="gcp-schar">${escHtml(it.display)}</span><div class="gcp-sbar-track"><div class="gcp-sbar-fill" style="width:${Math.max(8, Math.round((it.count / maxCount) * 100))}%"></div></div><span class="gcp-scnt">${it.count} · ${it.pct}%</span></div>`
-      ).join('');
+      const frag = document.createDocumentFragment();
+      ranked.forEach((it, i) => {
+        const row = document.createElement('div');
+        row.className = 'gcp-srow';
+        const num = document.createElement('span');
+        num.className = 'gcp-snum';
+        num.textContent = `#${i + 1}`;
+        const ch = document.createElement('span');
+        ch.className = 'gcp-schar';
+        ch.textContent = String(it.display ?? '');
+        const track = document.createElement('div');
+        track.className = 'gcp-sbar-track';
+        const fill = document.createElement('div');
+        fill.className = 'gcp-sbar-fill';
+        fill.style.width = `${Math.max(8, Math.round((it.count / maxCount) * 100))}%`;
+        track.appendChild(fill);
+        const cnt = document.createElement('span');
+        cnt.className = 'gcp-scnt';
+        cnt.textContent = `${it.count} · ${it.pct}%`;
+        row.append(num, ch, track, cnt);
+        frag.appendChild(row);
+      });
+      rankEl.appendChild(frag);
     }
     scResetBtn.textContent = Date.now() < resetArmedUntil ? t('confirmClear') : t('clearStats');
     statsDirty = false;
@@ -2186,10 +3262,13 @@
     state.x = null;
     state.y = null;
     state.scale = DEFAULT_SCALE;
-    saveState({ x: null, y: null, scale: DEFAULT_SCALE });
+    saveState({ x: null, y: null, scale: DEFAULT_SCALE, scale09Migrated: true, scale110Migrated: true });
     resizeCanvas();
+    if (sim) renderFrame();
+    if (_part_prism && _part_prism.isOpen()) _part_prism.refresh();
     if (announce && sim) {
       sim.sitBounceSpring.vel -= 90;
+      triggerEventPose('reset_pos', 2.4);
       spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1], 6, 42);
       setWhisper(t('resetDone'), 2.6, 'happy');
     }
@@ -2200,8 +3279,8 @@
     if (statsOpen) flushStatsDelta();
     statsDirty = true;
     renderStatsPopover();
+    syncDialogFocus(statsPop, statsOpen);
   }
-  const isCompactPerchActive = () => false;
   resetBtn.addEventListener('click', (e) => { e.stopPropagation(); resetPosAndScale(true); });
   starStatsBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleStatsPopover(); });
   scCloseBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleStatsPopover(false); });
@@ -2209,6 +3288,7 @@
   scAllBtn.addEventListener('click', (e) => { e.stopPropagation(); statsScope = 'all'; renderStatsPopover(); });
   tabCharsBtn.addEventListener('click', (e) => { e.stopPropagation(); statsTab = 'chars'; renderStatsPopover(); });
   tabKeysBtn.addEventListener('click', (e) => { e.stopPropagation(); statsTab = 'keys'; renderStatsPopover(); });
+  if (tabHeatBtn) tabHeatBtn.addEventListener('click', (e) => { e.stopPropagation(); statsTab = 'heatmap'; renderStatsPopover(); });
   scResetBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     const now = Date.now();
@@ -2227,7 +3307,7 @@
     targetCam: { ...CAMERAS.full }, cameraPreset: 'full',
     pressedExtended: new Set(), pressedLocal: new Set(), pressedRemote: new Set(),
     totalPresses: 0, keyBubbles: [], keyPressTimestamps: [],
-    recentKeySeq: [], wpmTimestamps: [], currentWpm: 0, peakWpm: 0,
+    recentKeySeq: [], cpmTimestamps: [], currentCpm: 0, peakCpm: 0,
     lastTypingAt: -10, lastTypedSide: 'left',
     lastTypedKeyBySide: { left: null, right: null },
     keyGlows: new Map(), keyPressAnim: new Map(), keyRipples: [],
@@ -2237,6 +3317,7 @@
       right: Array.from({ length: 5 }, (_, i) => ({ x: 600 + i * 16, y: 840, press: 0, lift: 0, code: null, active: false })),
     },
     leftDown: false, rightDown: false, leftTapPulse: 0, rightTapPulse: 0,
+    leftTapSmooth: 0, rightTapSmooth: 0,
     leftTapHoldUntil: -10, rightTapHoldUntil: -10, spaceHandToggle: false, spaceActiveSide: 'left',
     leftArmMix: 0, rightArmMix: 0, reachArmMix: 0, cuteFistMix: 0, happyMix: 0, cozyMix: 0,
     blushMix: 0.32, squintMix: 0, browY: 0, eyeOpenL: 1, eyeOpenR: 1,
@@ -2252,6 +3333,10 @@
     lockRSpring: { pos: 0, vel: 0 }, ahogeSpring: { pos: 0, vel: 0 }, sitBounceSpring: { pos: 0, vel: 0 },
     bellySpring: { pos: 0, vel: 0 }, tailSpring: { pos: 0, vel: 0 }, squashSpring: { pos: 0, vel: 0 },
     dragVx: 0, dragVy: 0, dragPrevX: 0, dragPrevY: 0, dragPrevT: 0,
+    throwVx: 0, throwVy: 0, throwing: false,
+    headpatFxStart: -10, pounceFxStart: -10, pounceSide: 'left',
+    idleHistory: [], idleLastUsedAt: {},
+    errorsFixedCount: 0, focusStartAt: 0, longestFocusSec: 0,
     tailChain: Array.from({ length: 5 }, () => ({ ang: 0, dx: 0, dy: 0, vAng: 0, vx: 0, vy: 0 })),
     arms: {
       left: { targetX: 298, targetY: 796, wristDeg: 0, tapMix: 0, tapPulse: 0, reachMix: 0, alpha: 1 },
@@ -2277,6 +3362,17 @@
     bugProgress: 0, bugSlapTrig: false, bugWinTrig: false,
     activeWorkSec: 0,
     idleAction: 'none', idleActionStart: -10, idleActionDur: 0, nextIdleActionAt: 16, lastIdleActionKind: '', idlePreviewIdx: 0,
+    eventPoseKey: null, eventPoseUntil: -10, actionPoseMix: 0, activeActionPoseKey: null, nextAutoIdleRoamAt: 42,
+    poseTrans: { phase: 'idle', className: '', fromId: null, toId: null, elapsed: 0, antSec: 0.11, overSec: 0.195, swapped: false, profile: null, offsetX: 0, offsetY: 0, rotDeg: 0, sqX: 1, sqY: 1, blinkReq: false },
+    cuteFistsActive: false,
+    cuteFistsTrans: { phase: 'idle', target: false, elapsed: 0, antSec: 0.09, overSec: 0.19, swapped: false },
+    mouseGrabActive: false,
+    mouseGrabTrans: { phase: 'idle', target: false, elapsed: 0, antSec: 0.07, overSec: 0.12, swapped: false },
+    currentV6BaseExpr: null,
+    exprTrans: { phase: 'idle', target: null, elapsed: 0, closeSec: 0.05, openSec: 0.09, swapped: false },
+    outfitTrans: { phase: 'idle', targetOutfit: null, elapsed: 0, antSec: 0.085, overSec: 0.115, swapped: false, blinkReq: false, sqX: 1, sqY: 1, pendingSwap: null },
+    debugPreview: { active: false, timeScale: 1, forcePoseKey: null, forceRigPose: null, forceScene: null, abState: null },
+    roamVisibleSwapped: false,
     fishPhase: 'none', fishElapsed: 0, fishTierM: 10, fishBiteTrig: 0, fishCrumbs: [],
     goodnightPhase: 'none', goodnightElapsed: 0, goodnightAlpha: 1,
     goodnightSummary: INITIAL_SUMMARY, goodnightWaveWhispered: false, asleepInCorner: false,
@@ -2284,6 +3380,8 @@
     roamStartCenter: [0, 0], roamPerchCenter: [0, 0], roamCurRect: null, roamLastAt: -9999,
     roamBurstKeys: 0, roamBurstWindowStart: -10,
     roamPlan: null, roamFootprints: [],
+    idleSlouchSec: 0, slouchFactor: 0, shiftStartSlouch: 0,
+    tailReleasedAt: -10, winkSpawnedForRun: -1, winkParticles: [], starCatchBurstAt: -10, lookSwapTrig: false, dazeSnapTrig: false,
   };
 
   function stepSpring(sp, target, stiffness, damping, dt) {
@@ -2292,6 +3390,7 @@
     return sp.pos;
   }
   function spawnSparkles(x, y, count = 5, speed = 42, kindOverride = null) {
+    if (isReducedMotionActive()) return;
     const midX = Number(PIVOTS.torso_body?.[0] ?? HIP_ANCHOR[0] ?? 500);
     const crownY = Number(activeGeom.crownY || 160);
     const deskCutY = Number(activeGeom.deskCutY || 724);
@@ -2346,6 +3445,7 @@
       if (announce && !state.focusMode && !sim.asleepInCorner && !state.squeezed) {
         const title = getLocale() === 'en' ? rankInfo.en : rankInfo.zh;
         sim.happyUntil = Math.max(sim.happyUntil, sim.t + 3.2);
+        if (typeof triggerEventPose === 'function') triggerEventPose('rank_up', 3.0);
         spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1], 10, 56);
         setWhisper(t('rankUpWhisper', { badge: rankInfo.badge, rank: rankInfo.rank, title }), 5.2, 'happy');
       }
@@ -2360,7 +3460,7 @@
   }
 
   function startEntrance() {
-    entranceRestoreFraming = state.framing && state.framing !== 'capsule' ? state.framing : 'half';
+    entranceRestoreFraming = state.framing && state.framing !== 'capsule' ? state.framing : 'full';
     sim.entranceActive = true; sim.entranceElapsed = 0;
     sim.entTrigWalk = sim.entTrigSit = sim.entTrigZoom = false;
     setCameraPreset('full', true); syncEntranceState(true);
@@ -2372,23 +3472,28 @@
   }
   function syncEntranceState(trig) {
     const el = sim.entranceElapsed;
-    const endFraming = entranceRestoreFraming && entranceRestoreFraming !== 'capsule' ? entranceRestoreFraming : 'half';
+    const endFraming = entranceRestoreFraming && entranceRestoreFraming !== 'capsule' ? entranceRestoreFraming : 'full';
     if (el < 0.42) {
       sim.entrancePhase = 'empty_chair'; sim.catVisible = false; sim.entranceAlpha = 0;
       sim.entranceOffsetX = 280; sim.entranceHopY = 0; sim.entranceTiltDeg = 0;
     } else if (el < 1.82) {
       if (trig && !sim.entTrigWalk) { sim.entTrigWalk = true; setWhisper(t('entranceWalkWhisper'), 2.4, 'happy'); }
       const p = (el - 0.42) / 1.40;
-      const s = Math.sin(((p * 3) % 1) * Math.PI), env = Math.sin(p * Math.PI);
+      const eased = easeOutCubic(p);
+      const distPx = 280 * eased;
+      const strideRad = (distPx / 48) * Math.PI;
+      const s = Math.sin(strideRad), env = Math.sin(p * Math.PI);
       sim.entrancePhase = 'walk_in'; sim.catVisible = true;
-      sim.entranceOffsetX = 280 * (1 - easeOutCubic(p));
+      sim.entranceOffsetX = 280 * (1 - eased);
       sim.entranceAlpha = smoothStep(clamp(p / 0.22, 0, 1));
-      sim.entranceHopY = -(s * s) * 18 * (0.35 + 0.65 * env);
-      sim.entranceTiltDeg = -2.8 * env;
+      sim.walkStridePhase = strideRad;
+      sim.entranceHopY = -(s * s) * 14 * (0.35 + 0.65 * env);
+      sim.entranceTiltDeg = -2.2 * env;
       sim.happyUntil = Math.max(sim.happyUntil, sim.t + 0.3);
     } else if (el < 2.38) {
       if (trig && !sim.entTrigSit) {
         sim.entTrigSit = true; sim.sitBounceSpring.vel -= 125; sim.ahogeSpring.vel -= 110;
+        triggerEventPose('entrance_wave', 2.4);
         sim.happyUntil = Math.max(sim.happyUntil, sim.t + 1.0);
         spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1], 7, 46);
       }
@@ -2397,10 +3502,10 @@
     } else if (el < 3.20) {
       if (trig && !sim.entTrigZoom) {
         sim.entTrigZoom = true; sim.cameraPreset = endFraming;
-        sim.targetCam = { ...(CAMERAS[endFraming] || CAMERAS.half || CAMERAS.full) };
+        sim.targetCam = { ...(CAMERAS[endFraming] || CAMERAS.full) };
       }
       const k = easeInOutCubic((el - 2.38) / 0.82);
-      const cf = CAMERAS.full, ch = CAMERAS[endFraming] || CAMERAS.half || cf;
+      const cf = CAMERAS.full, ch = CAMERAS[endFraming] || cf;
       sim.curScale = lerp(cf.scale, ch.scale, k);
       sim.curCx = lerp(cf.centerX, ch.centerX, k);
       sim.curCy = lerp(cf.centerY, ch.centerY, k);
@@ -2412,19 +3517,413 @@
     }
   }
 
+  function spawnPoseVfx(profile, cx = ANCHOR_HEAD[0], cy = ANCHOR_HEAD[1]) {
+    const vfx = String(profile?.vfx || 'sparkle');
+    if (vfx === 'heart') {
+      spawnSparkles(cx - 58, cy + 16, 4, 40, 'heart');
+      spawnSparkles(cx + 58, cy + 16, 4, 40, 'heart');
+    } else if (vfx === 'steam') {
+      spawnSparkles(cx - 28, cy + 68, 5, 30, 'orb');
+    } else if (vfx === 'dust') {
+      spawnSparkles(HIP_ANCHOR[0] - 42, HIP_ANCHOR[1] + 55, 6, 46, 'orb');
+      spawnSparkles(HIP_ANCHOR[0] + 42, HIP_ANCHOR[1] + 55, 6, 46, 'orb');
+    } else if (vfx === 'zzz') {
+      spawnSparkles(cx + 64, cy - 10, 3, 24, 'orb');
+    } else if (vfx === 'paw') {
+      spawnSparkles(cx + 34, cy + 36, 5, 36, 'heart');
+    } else {
+      spawnSparkles(cx - 48, cy - 6, 5, 44, 'star');
+      spawnSparkles(cx + 48, cy - 6, 5, 44, 'star');
+    }
+  }
+  function applyPoseSpringImpulse(imp, dir = 1) {
+    if (!imp || typeof imp !== 'object') return;
+    sim.ahogeSpring.vel -= (Number(imp.ahoge) || 0) * 120 * dir;
+    sim.hairBackSpring.vel += (Number(imp.hair) || 0) * 65 * dir;
+    sim.tailSpring.vel += (Number(imp.tail) || 0) * 135 * dir;
+    sim.sitBounceSpring.vel -= (Number(imp.sitBounce) || 0) * 95;
+    if (Math.abs(Number(imp.ear) || 0) > 0.25) {
+      sim.twitchStart = sim.t;
+      sim.twitchSide = dir >= 0 ? 'right' : 'left';
+    }
+  }
+  function stepPoseTransition(wantPose, dt) {
+    const pt = sim.poseTrans;
+    const curPose = sim.activeActionPoseKey || null;
+    if (!pt) return;
+    if (pt.phase === 'idle') {
+      pt.offsetX = 0; pt.offsetY = 0; pt.rotDeg = 0; pt.sqX = 1; pt.sqY = 1; pt.blinkReq = false;
+      if (wantPose === curPose) return;
+      if (prefersReducedMotion) {
+        sim.activeActionPoseKey = wantPose;
+        sim.actionPoseMix = wantPose ? 1 : 0;
+        if (wantPose) spawnPoseVfx(getPoseProfile(wantPose));
+        return;
+      }
+      const isDirect = Boolean(curPose && wantPose && curPose !== wantPose);
+      const isEnter = Boolean(!curPose && wantPose);
+      const profile = getPoseProfile(wantPose || curPose);
+      const p2pCfg = getTransClass('pose_to_pose', { anticipationMs: 90, overshootMs: 160 });
+      pt.className = isDirect ? 'pose_to_pose' : 'desk_to_pose';
+      pt.fromId = curPose;
+      pt.toId = wantPose;
+      pt.profile = profile;
+      pt.antSec = (isDirect ? (Number(p2pCfg.anticipationMs) || 90) : (isEnter ? (Number(profile.anticipationMs) || 110) : (Number(profile.exitAnticipationMs) || 85))) / 1000;
+      pt.overSec = (isDirect ? (Number(p2pCfg.overshootMs) || 160) : (isEnter ? (Number(profile.overshootMs) || 195) : (Number(profile.exitSettleMs) || 165))) / 1000;
+      pt.elapsed = 0;
+      pt.swapped = false;
+      pt.phase = 'anticipation';
+      pt.blinkReq = Boolean(profile.blinkMask);
+    }
+    if (pt.phase === 'anticipation') {
+      pt.elapsed += dt;
+      const u = clamp(pt.elapsed / Math.max(0.02, pt.antSec), 0, 1);
+      const k = smoothStep(u);
+      const sqIn = Array.isArray(pt.profile?.squashIn) ? pt.profile.squashIn : [1.05, 0.93];
+      const offIn = Array.isArray(pt.profile?.offsetIn) ? pt.profile.offsetIn : [0, 6];
+      const rotIn = Number(pt.profile?.rotDegIn) || -1.6;
+      pt.sqX = lerp(1, Number(sqIn[0]) || 1.05, k);
+      pt.sqY = lerp(1, Number(sqIn[1]) || 0.93, k);
+      pt.offsetX = (Number(offIn[0]) || 0) * k;
+      pt.offsetY = (Number(offIn[1]) || 0) * k;
+      pt.rotDeg = rotIn * k;
+      if (u >= 1 && !pt.swapped) {
+        pt.swapped = true;
+        pt.phase = 'peak_swap';
+        // Single-frame binary peak swap (zero double-exposure alpha crossfade; A->B bypasses desk rig!).
+        sim.activeActionPoseKey = pt.toId || null;
+        sim.actionPoseMix = pt.toId ? 1 : 0;
+        applyPoseSpringImpulse(pt.profile?.springImpulse, pt.toId ? 1 : -1);
+        if (pt.toId) spawnPoseVfx(pt.profile);
+        else spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1] + 20, 4, 34);
+        pt.phase = 'overshoot';
+        pt.elapsed = 0;
+        pt.blinkReq = false;
+      }
+      return;
+    }
+    if (pt.phase === 'overshoot') {
+      pt.elapsed += dt;
+      const u = clamp(pt.elapsed / Math.max(0.02, pt.overSec), 0, 1);
+      const decay = 1 - easeOutCubic(u);
+      const sqPk = Array.isArray(pt.profile?.squashPeak) ? pt.profile.squashPeak : [0.96, 1.05];
+      pt.sqX = lerp(1, Number(sqPk[0]) || 0.96, decay);
+      pt.sqY = lerp(1, Number(sqPk[1]) || 1.05, decay);
+      pt.offsetX = 0;
+      pt.offsetY = -4.0 * decay;
+      pt.rotDeg = (-(Number(pt.profile?.rotDegIn) || 0) * 0.35) * decay;
+      if (u >= 1) {
+        pt.phase = 'idle';
+        pt.offsetX = 0; pt.offsetY = 0; pt.rotDeg = 0; pt.sqX = 1; pt.sqY = 1;
+        pt.fromId = null; pt.toId = null; pt.className = '';
+        // If target changed mid-flight, chain immediately into next 4-beat transition!
+        if (wantPose !== sim.activeActionPoseKey) stepPoseTransition(wantPose, 0.004);
+      }
+    }
+  }
+
+  function buildDebugActionCatalog() {
+    if (isOwnerMachine !== true) return [];
+    const oid = state.outfit === 'starry-jk' ? 'starry-jk' : 'starry-dress';
+    const entry = getOutfitEntry(oid);
+    const out = [];
+    const rigList = (ACTION_TRANSITIONS && Array.isArray(ACTION_TRANSITIONS.rigPoses))
+      ? ACTION_TRANSITIONS.rigPoses
+      : [
+          { id: 'idle', labelZh: '桌前待机骨骼', labelEn: 'Desk Idle Rig', note: 'Baseline rig' },
+          { id: 'pose_left_tap', labelZh: '右臂抓鼠标（原名左敲）', labelEn: 'Right Arm Mouse Grab (legacy pose_left_tap)', note: 'Reversed legacy name' },
+          { id: 'pose_right_tap', labelZh: '左臂轻敲键盘（原名右敲）', labelEn: 'Left Arm Key Tap (legacy pose_right_tap)', note: 'Reversed legacy name' },
+          { id: 'pose_cute_fists', labelZh: '双拳卖萌（替换躯干）', labelEn: 'Cute Fists (torso replace)', note: 'Replaces torso' },
+        ];
+    for (const r of rigList) {
+      out.push({ id: `rig:${r.id}`, category: 'rig', group: 'rig', groupLabelZh: '骨骼姿态', groupLabelEn: 'Rig Poses', labelZh: r.labelZh || r.id, labelEn: r.labelEn || r.id, note: r.note || '', available: true });
+    }
+    const poseMap = ACTION_TRANSITIONS?.poseProfiles || {
+      pose_stretch_yawn: { archetype: 'stretch_rise', labelZh: '伸懒腰打哈欠', labelEn: 'Stretch & Yawn' },
+      pose_desk_doze: { archetype: 'dip_drop', labelZh: '桌边浅眠打盹', labelEn: 'Desk Doze' },
+      pose_sip_tea: { archetype: 'cup_lift', labelZh: '喝口星光奶茶', labelEn: 'Sip Milk Tea' },
+      pose_chin_rest: { archetype: 'lean_side', labelZh: '单手托腮思考', labelEn: 'Chin Rest' },
+      pose_wave_hi: { archetype: 'perk_pop', labelZh: '元气挥挥手', labelEn: 'Wave Hi' },
+      pose_groom_paw: { archetype: 'tuck_groom', labelZh: '舔舔小肉垫', labelEn: 'Groom Paw' },
+      pose_warm_paws: { archetype: 'cup_lift', labelZh: '捧手哈气暖爪', labelEn: 'Warm Paws' },
+      pose_tail_play: { archetype: 'lean_side', labelZh: '逗逗自家尾巴', labelEn: 'Tail Play' },
+    };
+    for (const [pk, prof] of Object.entries(poseMap)) {
+      const avail = !entry?.seatedActions || Boolean(entry.seatedActions[pk]);
+      out.push({ id: `pose:${pk}`, category: 'pose', group: 'poses', groupLabelZh: '坐姿动作卡', groupLabelEn: 'Seated Action Cards', labelZh: prof.labelZh || pk, labelEn: prof.labelEn || pk, archetype: prof.archetype || '', available: avail });
+    }
+    for (const a of IDLE_MICRO_ACTIONS) {
+      out.push({ id: `idle:${a.id}`, category: 'idle', group: 'idle', groupLabelZh: '空闲微动作', groupLabelEn: 'Idle Micro-Actions', labelZh: a.labelZh, labelEn: a.labelEn, available: true });
+    }
+    const coreEvents = [
+      ['headpat', '摸头杀', 'Headpat'],
+      ['belly_pet', '摸肚皮', 'Belly Pet'],
+      ['tail_pet', 'rua尾巴', 'Tail Pet'],
+      ['cuteFists', '双拳卖萌事件', 'Cute Fists Event'],
+      ['pounce', '扑鼠标', 'Cursor Pounce'],
+      ['dizzy', '转晕晕', 'Dizzy'],
+      ['bugSwat', '拍Bug', 'Bug Swat'],
+      ['fishFeast', '星光鱼盛宴', 'Starlight Fish Feast'],
+      ['entrance', '入场动画', 'Entrance'],
+      ['goodnight', '晚安仪式', 'Goodnight Ritual'],
+    ];
+    const seenEv = new Set();
+    for (const [ek, zh, en] of coreEvents) {
+      seenEv.add(ek);
+      out.push({ id: `event:${ek}`, category: 'event', group: 'events', groupLabelZh: '互动与事件', groupLabelEn: 'Events & Interactions', labelZh: zh, labelEn: en, available: true });
+    }
+    for (const ek of Object.keys(ACTION_FRAME_FOR_EVENT)) {
+      if (seenEv.has(ek)) continue;
+      out.push({ id: `event:${ek}`, category: 'event', group: 'events', groupLabelZh: '互动与事件', groupLabelEn: 'Events & Interactions', labelZh: ek, labelEn: ek, archetype: ACTION_FRAME_FOR_EVENT[ek], available: true });
+    }
+    const roamList = (ACTION_TRANSITIONS && Array.isArray(ACTION_TRANSITIONS.roamActions))
+      ? ACTION_TRANSITIONS.roamActions
+      : ROAM_ACTION_SPECS;
+    for (const rm of roamList) {
+      const avail = !entry?.roamFrames || Boolean(entry.roamFrames[rm.id]);
+      out.push({ id: `roam:${rm.id}`, category: 'roam', group: 'roam', groupLabelZh: '漫游状态', groupLabelEn: 'Roam States', labelZh: rm.labelZh || rm.id, labelEn: rm.labelEn || rm.id, archetype: rm.category || '', available: avail });
+    }
+    for (const ex of ['auto', 'happy', 'blink', 'cozy']) {
+      out.push({ id: `expr:${ex}`, category: 'meta', group: 'meta', groupLabelZh: '表情/场景/换装', groupLabelEn: 'Expr / Scene / Outfit', labelZh: `表情: ${ex}`, labelEn: `Expr: ${ex}`, available: true });
+    }
+    for (const sc of ['auto', 'academic', 'turbo', 'night', 'comfort', 'casual']) {
+      out.push({ id: `scene:${sc}`, category: 'meta', group: 'meta', groupLabelZh: '表情/场景/换装', groupLabelEn: 'Expr / Scene / Outfit', labelZh: `场景: ${sc}`, labelEn: `Scene: ${sc}`, available: true });
+    }
+    for (const ofId of ['starry-dress', 'starry-jk']) {
+      out.push({ id: `outfit:${ofId}`, category: 'meta', group: 'meta', groupLabelZh: '表情/场景/换装', groupLabelEn: 'Expr / Scene / Outfit', labelZh: `换装: ${ofId}`, labelEn: `Outfit: ${ofId}`, available: true });
+    }
+    return out;
+  }
+
+  function applyDebugSingleAction(fullId, opts = {}) {
+    if (isOwnerMachine !== true) return false;
+    const raw = String(fullId || '');
+    const sepIdx = raw.indexOf(':');
+    const kind = sepIdx >= 0 ? raw.slice(0, sepIdx) : 'pose';
+    const id = sepIdx >= 0 ? raw.slice(sepIdx + 1) : raw;
+    sim.debugPreview.active = true;
+    if (!opts.fromAb) sim.debugPreview.abState = null;
+    sim.lastActivityAt = sim.t;
+    if (kind === 'rig' || kind === 'desk') {
+      if (sim.roamPhase !== 'none') retreatComposerRoam(true);
+      sim.debugPreview.forcePoseKey = null;
+      sim.idleAction = 'none';
+      sim.eventPoseUntil = -10;
+      sim.debugPreview.forceRigPose = (id === 'idle') ? null : id;
+      if (id === 'idle') {
+        sim.cuteFistsUntil = -10;
+        sim.lastMouseWaveT = -10;
+      }
+      return true;
+    }
+    if (kind === 'pose') {
+      if (sim.roamPhase !== 'none') retreatComposerRoam(true);
+      sim.debugPreview.forceRigPose = null;
+      sim.debugPreview.forcePoseKey = id;
+      return true;
+    }
+    if (kind === 'idle') {
+      if (sim.roamPhase !== 'none') retreatComposerRoam(true);
+      sim.debugPreview.forceRigPose = null;
+      sim.debugPreview.forcePoseKey = null;
+      triggerIdleAction(id, { fromPreview: true });
+      return true;
+    }
+    if (kind === 'event') {
+      if (sim.roamPhase !== 'none') retreatComposerRoam(true);
+      sim.debugPreview.forceRigPose = null;
+      sim.debugPreview.forcePoseKey = null;
+      if (id === 'headpat') triggerHeadpat();
+      else if (id === 'belly_pet') triggerBellyPet();
+      else if (id === 'tail_pet') triggerTailPet();
+      else if (id === 'cuteFists') triggerCuteFistPose(3.2);
+      else if (id === 'pounce') triggerCursorPounce('left');
+      else if (id === 'dizzy') triggerCursorDizzy();
+      else if (id === 'bugSwat') triggerBugSwat();
+      else if (id === 'fishFeast') triggerStarlightFishFeast(20);
+      else if (id === 'entrance') startEntrance();
+      else if (id === 'goodnight') startGoodnightRitual(sim.goodnightSummary);
+      else triggerEventPose(id, 3.0);
+      return true;
+    }
+    if (kind === 'roam') {
+      sim.debugPreview.forceRigPose = null;
+      sim.debugPreview.forcePoseKey = null;
+      if (id === 'roam_pickup') {
+        triggerComposerRoam(true, 'Starlight');
+      } else if (id === 'roam_walk-a' || id === 'roam_walk-b') {
+        triggerDeskIdleRoam('roam_inspect');
+      } else {
+        triggerDeskIdleRoam(id);
+      }
+      return true;
+    }
+    if (kind === 'expr') {
+      // Purely in-memory during debug preview (never persisted!)
+      sim.expressionOverride = id;
+      return true;
+    }
+    if (kind === 'scene') {
+      sim.debugPreview.forceScene = id === 'auto' ? null : id;
+      sim.activeScene = id === 'auto' ? 'casual' : id;
+      return true;
+    }
+    if (kind === 'outfit') {
+      void setOutfit(id, { persist: false, announce: true });
+      return true;
+    }
+    return false;
+  }
+
+  function playDebugAction(fullId) {
+    return applyDebugSingleAction(fullId, { fromAb: false });
+  }
+
+  function playDebugTransition(fromId, toId, dwellMs = 800) {
+    if (isOwnerMachine !== true) return false;
+    sim.debugPreview.active = true;
+    const dwellSec = clamp((Number(dwellMs) || 800) / 1000, 0.15, 5.0);
+    sim.debugPreview.abState = { fromId, toId, dwellSec, elapsed: 0, stage: 'dwell_a' };
+    applyDebugSingleAction(fromId, { fromAb: true });
+    return true;
+  }
+
+  function setDebugTimeScale(sp) {
+    if (isOwnerMachine !== true) return 1;
+    const val = clamp(Number(sp) || 1, 0.25, 2.0);
+    sim.debugPreview.active = true;
+    sim.debugPreview.timeScale = val;
+    return val;
+  }
+
+  function resetDebugPreview() {
+    sim.debugPreview.active = false;
+    sim.debugPreview.timeScale = 1;
+    sim.debugPreview.forcePoseKey = null;
+    sim.debugPreview.forceRigPose = null;
+    sim.debugPreview.forceScene = null;
+    sim.debugPreview.abState = null;
+    sim.expressionOverride = state.expressionOverride || 'auto';
+    sim.eventPoseUntil = -10;
+    sim.idleAction = 'none';
+    if (sim.roamPhase !== 'none') retreatComposerRoam(true);
+    return true;
+  }
+
+  function getDebugTelemetry() {
+    const pt = sim.poseTrans || {};
+    const cft = sim.cuteFistsTrans || {};
+    const et = sim.exprTrans || {};
+    const ot = sim.outfitTrans || {};
+    const ab = sim.debugPreview?.abState;
+    let phase = 'idle';
+    let fromId = pt.fromId || null;
+    let toId = pt.toId || null;
+    let progress = 0;
+    if (ot.phase && ot.phase !== 'idle') {
+      phase = `outfit:${ot.phase}`;
+      fromId = state.outfit;
+      toId = ot.targetOutfit;
+      const tot = Math.max(0.02, (ot.antSec || 0.115) + (ot.overSec || 0.165));
+      progress = ot.phase === 'anticipation' ? (ot.elapsed / tot) : (((ot.antSec || 0.115) + ot.elapsed) / tot);
+    } else if (pt.phase && pt.phase !== 'idle') {
+      phase = pt.phase;
+      const tot = Math.max(0.02, (pt.antSec || 0.1) + (pt.overSec || 0.18));
+      progress = pt.phase === 'anticipation' ? (pt.elapsed / tot) : (((pt.antSec || 0.1) + pt.elapsed) / tot);
+    } else if (cft.phase && cft.phase !== 'idle') {
+      phase = cft.phase;
+      fromId = cft.target ? 'torso_body' : 'pose_cute_fists';
+      toId = cft.target ? 'pose_cute_fists' : 'torso_body';
+      const tot = Math.max(0.02, (cft.antSec || 0.09) + (cft.overSec || 0.19));
+      progress = cft.phase === 'anticipation' ? (cft.elapsed / tot) : (((cft.antSec || 0.09) + cft.elapsed) / tot);
+    } else if (et.phase && et.phase !== 'idle') {
+      phase = et.phase;
+      fromId = sim.currentV6BaseExpr || 'neutral';
+      toId = et.target || 'neutral';
+      const tot = Math.max(0.02, (et.closeSec || 0.05) + (et.openSec || 0.09));
+      progress = et.phase === 'closing' ? (et.elapsed / tot) : (((et.closeSec || 0.05) + et.elapsed) / tot);
+    } else if (ab && ab.stage === 'dwell_a') {
+      phase = 'dwell';
+      fromId = ab.fromId;
+      toId = ab.toId;
+      progress = clamp(ab.elapsed / Math.max(0.05, ab.dwellSec), 0, 1);
+    }
+    return {
+      outfit: state.outfit,
+      framing: state.framing,
+      activeAction: sim.activeActionPoseKey || (sim.cuteFistsActive ? 'pose_cute_fists' : (sim.roamPhase !== 'none' ? sim.roamPhase : (sim.idleAction !== 'none' ? sim.idleAction : 'idle'))),
+      transitionPhase: phase,
+      fromId,
+      toId,
+      progress: clamp(progress, 0, 1),
+      timeScale: (isOwnerMachine === true && sim.debugPreview?.active) ? Number(sim.debugPreview.timeScale || 1) : 1,
+    };
+  }
+
+  async function hydrateLastRunUsage() {
+    if (!hasApiBridge()) return;
+    try {
+      const res = await apiFetch('/api/powertools-usage', { method: 'GET' });
+      if (!res || !res.ok) return;
+      const data = await res.json();
+      if (data && typeof data === 'object') {
+        latestLastRunUsage = data;
+        renderQuotaRing();
+        if (_part_prism && _part_prism.isOpen()) _part_prism.refresh();
+      }
+    } catch (err) {
+      logSwallowed('hydrateLastRunUsage', err);
+    }
+  }
+
+  async function verifyOwnerMachine() {
+    if (!BOOT_IS_OWNER_MACHINE || !hasApiBridge()) return false;
+    try {
+      const res = await apiFetch('/api/state', { method: 'GET' });
+      if (!res || !res.ok) return false;
+      const data = await res.json();
+      if (data && data.lastRunUsage && typeof data.lastRunUsage === 'object') {
+        latestLastRunUsage = data.lastRunUsage;
+        renderQuotaRing();
+      }
+      if (data && data.isOwnerMachine === true) {
+        isOwnerMachine = true;
+        if (!_part_debug && globalThis.__GeminiCatOverlayParts && typeof globalThis.__GeminiCatOverlayParts.createDebugUi === 'function') {
+          _part_debug = globalThis.__GeminiCatOverlayParts.createDebugUi(overlayUiCtx);
+        }
+        if (_part_prism && _part_prism.isOpen()) _part_prism.refresh();
+        return true;
+      }
+    } catch (err) {
+      logSwallowed('verifyOwnerMachine', err);
+    }
+    isOwnerMachine = false;
+    return false;
+  }
+
   function cancelIdleAction() {
     if (sim.idleAction !== 'none') sim.idleAction = 'none';
   }
+  function triggerEventPose(eventKey, durSec = 2.6) {
+    const pose = ACTION_FRAME_FOR_EVENT[String(eventKey || '')];
+    if (!pose) return null;
+    sim.eventPoseKey = pose;
+    sim.eventPoseUntil = Math.max(sim.eventPoseUntil || -10, sim.t + Math.max(0.8, Number(durSec) || 2.6));
+    return pose;
+  }
   function triggerHeadpat() {
-    sim.lastActivityAt = sim.t; cancelIdleAction();
+    sim.lastActivityAt = sim.t; cancelIdleAction(); triggerEventPose('headpat', 2.5);
     sim.headpatUntil = sim.happyUntil = sim.t + 2.4;
+    sim.headpatFxStart = sim.t;
     sim.ahogeSpring.vel -= 140; sim.lockLSpring.vel += 60; sim.lockRSpring.vel -= 60;
     triggerSquashImpulse(-1.15);
-    spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1] - 12, 7, 48);
+    spawnSparkles(ANCHOR_HEAD[0] - 26, ANCHOR_HEAD[1] - 18, 4, 42, 'heart');
+    spawnSparkles(ANCHOR_HEAD[0] + 26, ANCHOR_HEAD[1] - 18, 4, 42, 'heart');
+    playSoftSfx('purr');
     setWhisper(pickAgeQuote('headpat'), 2.8, 'happy');
   }
   function triggerBellyPet() {
-    sim.lastActivityAt = sim.t; cancelIdleAction();
+    sim.lastActivityAt = sim.t; cancelIdleAction(); triggerEventPose('belly_pet', 2.6);
     sim.bellyPetUntil = sim.t + 2.5;
     sim.happyUntil = Math.max(sim.happyUntil, sim.t + 2.2);
     sim.bellySpring.vel += 180;
@@ -2434,10 +3933,11 @@
     triggerSquashImpulse(-1.35);
     const [bx0, by0, bx1, by1] = BELLY_REGION;
     spawnSparkles(((bx0 + bx1) * 0.5) * 1024, ((by0 + by1) * 0.5) * 1024, 8, 44);
+    playSoftSfx('purr');
     setWhisper(pickAgeQuote('bellyPet'), 3.0, 'happy');
   }
   function triggerTailPet() {
-    sim.lastActivityAt = sim.t; cancelIdleAction();
+    sim.lastActivityAt = sim.t; cancelIdleAction(); triggerEventPose('tail_pet', 2.5);
     sim.tailSpring.vel += 220;
     sim.tailPetUntil = sim.t + 2.4;
     sim.happyUntil = Math.max(sim.happyUntil, sim.t + 1.8);
@@ -2447,6 +3947,7 @@
     sim.nextTwitchAt = Math.max(sim.nextTwitchAt, sim.t + 1.5);
     triggerSquashImpulse(-0.95);
     spawnSparkles(ANCHOR_TAIL[0], ANCHOR_TAIL[1], 7, 44);
+    playSoftSfx('purr');
     setWhisper(pickAgeQuote('tailPet'), 3.0, 'happy');
   }
   function triggerCuteFistPose(durSec = 3.2) {
@@ -2475,23 +3976,49 @@
     return 'late_night';
   }
   function triggerIdleAction(kind = null, opts = {}) {
-    const perch = isCompactPerchActive();
-    const pool = IDLE_MICRO_ACTIONS.filter((a) => (!perch || a.perchOk));
+    const pool = IDLE_MICRO_ACTIONS;
+    const cdCfg = (SHARED_RULES.idleCooldowns && typeof SHARED_RULES.idleCooldowns === 'object') ? SHARED_RULES.idleCooldowns : {};
+    const lruSize = clamp(Math.round(Number(cdCfg.lruWindowSize) || 4), 2, 6);
+    const defCdSec = Math.max(0, Number(cdCfg.defaultCooldownSec) || 35);
+    const perActCd = (cdCfg.perActionCooldownSec && typeof cdCfg.perActionCooldownSec === 'object') ? cdCfg.perActionCooldownSec : {};
+    const moodWMap = (cdCfg.moodWeights && typeof cdCfg.moodWeights === 'object') ? cdCfg.moodWeights : {};
+    const minGapSec = Math.max(4, Number(cdCfg.minGapSec) || 12);
+    const maxGapSec = Math.max(minGapSec + 2, Number(cdCfg.maxGapSec) || 21);
     let spec = kind && IDLE_MICRO_ACTION_BY_ID.get(kind);
-    if (spec && perch && !spec.perchOk) spec = null;
     if (!spec) {
       if (opts.cyclePreview) {
         spec = pool[sim.idlePreviewIdx % pool.length];
         sim.idlePreviewIdx += 1;
       } else {
         const tod = getTimeBucket();
-        const sceneMode = state.sceneOverride !== 'auto' ? state.sceneOverride : sim.activeScene;
-        const candidates = pool.filter((a) => a.id !== sim.lastIdleActionKind);
-        const list = candidates.length ? candidates : pool;
+        const sceneMode = (isOwnerMachine === true && sim.debugPreview?.active && sim.debugPreview.forceScene)
+          ? sim.debugPreview.forceScene
+          : (state.sceneOverride !== 'auto' ? state.sceneOverride : sim.activeScene);
+        const hist = Array.isArray(sim.idleHistory) ? sim.idleHistory : [];
+        const lruSet = new Set(hist.slice(-lruSize));
+        const usedMap = sim.idleLastUsedAt && typeof sim.idleLastUsedAt === 'object' ? sim.idleLastUsedAt : {};
+        const afterLru = pool.filter((a) => !lruSet.has(a.id));
+        const afterCd = afterLru.filter((a) => {
+          const cd = Number(perActCd[a.id] ?? defCdSec);
+          const last = Number(usedMap[a.id]);
+          return !Number.isFinite(last) || (sim.t - last) >= cd;
+        });
+        const list = afterCd.length ? afterCd : (afterLru.length ? afterLru : pool.filter((a) => a.id !== sim.lastIdleActionKind));
+        const moodKey = sim.bugPhase !== 'none' || sceneMode === 'comfort'
+          ? 'comfort'
+          : (sim.slouchFactor >= 0.45 || sceneMode === 'night')
+            ? 'tired'
+            : (sim.t < sim.happyUntil || sim.fishPhase !== 'none')
+              ? 'celebrate'
+              : (sceneMode === 'academic' || state.focusMode)
+                ? 'focus'
+                : 'neutral';
+        const mWeights = moodWMap[moodKey] || {};
         const weighted = list.map((a) => {
           let w = 1.0;
           if (a.times.includes(tod)) w += 1.8;
           if (a.scenes.includes(sceneMode)) w += 1.6;
+          w *= Math.max(0.25, Number(mWeights[a.id]) || 1.0);
           return { a, w };
         });
         const totW = weighted.reduce((s, x) => s + x.w, 0);
@@ -2503,11 +4030,31 @@
         }
       }
     }
+    // Always clear previous outfit/stretch whisper immediately before starting the new idle action
+    sim.whisperText = '';
+    sim.whisperUntil = -10;
+    domCache.whisper = '';
+    whisperEl.classList.remove('is-on');
     sim.idleAction = spec.id;
     sim.idleActionStart = sim.t;
     sim.idleActionDur = spec.dur || 3.6;
     sim.lastIdleActionKind = spec.id;
-    sim.nextIdleActionAt = sim.t + sim.idleActionDur + 12 + Math.random() * 9;
+    if (!Array.isArray(sim.idleHistory)) sim.idleHistory = [];
+    sim.idleHistory = sim.idleHistory.filter((id) => id !== spec.id);
+    sim.idleHistory.push(spec.id);
+    if (sim.idleHistory.length > lruSize) sim.idleHistory.splice(0, sim.idleHistory.length - lruSize);
+    if (!sim.idleLastUsedAt || typeof sim.idleLastUsedAt !== 'object') sim.idleLastUsedAt = {};
+    sim.idleLastUsedAt[spec.id] = sim.t;
+    sim.nextIdleActionAt = sim.t + sim.idleActionDur + minGapSec + Math.random() * (maxGapSec - minGapSec);
+    sim.tailReleasedAt = -10;
+    sim.winkSpawnedForRun = -1;
+    if (spec.id !== 'peek_master') sim.winkParticles = [];
+    sim.starCatchBurstAt = -10;
+    sim.lookSwapTrig = false;
+    sim.dazeSnapTrig = false;
+    if (spec.id === 'shift_posture') {
+      sim.shiftStartSlouch = Math.max(0.65, sim.slouchFactor || 0);
+    }
     const canWhisper = opts.fromPreview || sim.t >= sim.whisperUntil;
     const loc = getLocale();
     if (spec.id === 'stretch_yawn' || spec.id === 'shift_posture') {
@@ -2517,9 +4064,9 @@
       sim.ahogeSpring.vel -= 75;
       spawnSparkles(ANCHOR_HEAD[0] - 85, ANCHOR_HEAD[1] + 18, 4, 34);
     } else if (spec.id === 'play_tail') {
-      sim.tailSpring.vel += 190;
+      sim.tailSpring.vel += 65;
     } else if (spec.id === 'catch_star' || spec.id === 'count_stars') {
-      spawnSparkles(ANCHOR_HEAD[0] + 65, ANCHOR_HEAD[1] - 10, 5, 42);
+      spawnSparkles(ANCHOR_HEAD[0] - 110, 48, 5, 42);
     } else if (spec.id === 'double_blink_daze') {
       sim.blinkStart = sim.t;
       sim.doubleBlinkAt = sim.t + 0.34;
@@ -2589,29 +4136,28 @@
     setWhisper(t('fishFeastWhisper', { tier: sim.fishTierM }), 5.4, 'happy');
   }
   function triggerCursorPounce(side = 'left') {
+    const isRight = side === 'right';
     sim.lastActivityAt = sim.t; cancelIdleAction();
+    sim.cuteFistsUntil = -10;
+    sim.cuteFistsActive = false;
     sim.clawSlashStart = sim.t;
-    sim.clawSlashSide = side === 'right' ? 'right' : 'left';
-    sim.ahogeSpring.vel -= 110;
-    if (isHybridV6Manifest(activeManifest)) {
-      sim.lockLSpring.vel -= 45;
-      sim.lockRSpring.vel += 45;
-      spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1] + 18, 4, 38);
-      setWhisper(pickAgeQuote('cursorChase'), 2.4, 'happy');
-      return;
-    }
-    sim.chaseUntil = Math.max(sim.chaseUntil, sim.t + 2.2);
+    sim.clawSlashSide = isRight ? 'right' : 'left';
+    sim.pounceFxStart = sim.t;
+    sim.pounceSide = sim.clawSlashSide;
+    sim.ahogeSpring.vel -= 120;
+    sim.tailSpring.vel += isRight ? 130 : -130;
+    sim.chaseUntil = Math.max(sim.chaseUntil, sim.t + 1.6);
     if (sim.t - sim.lastCursorMoveT > 1.2) {
-      sim.cursorTargetBx = sim.clawSlashSide === 'right' ? 804 : 220;
-      sim.cursorTargetBy = 320;
+      sim.cursorTargetBx = isRight ? 820 : 196;
+      sim.cursorTargetBy = 340;
     }
-    const sh = sim.clawSlashSide === 'right' ? (PIVOTS.arm_right_idle || [624, 526]) : (PIVOTS.arm_left_idle || [400, 526]);
-    spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1] + 20, 4, 42);
-    spawnSparkles(sh[0], sh[1] - 40, 4, 44);
-    setWhisper(pickAgeQuote('cursorChase'), 2.8, 'happy');
+    sim.lockLSpring.vel += isRight ? 40 : -95;
+    sim.lockRSpring.vel += isRight ? 95 : -40;
+    spawnSparkles(isRight ? 740 : 284, 340, 6, 48, 'star');
+    setWhisper(pickAgeQuote('cursorChase'), 2.6, 'happy');
   }
   function triggerCursorDizzy() {
-    sim.lastActivityAt = sim.t; cancelIdleAction();
+    sim.lastActivityAt = sim.t; cancelIdleAction(); triggerEventPose('dizzy', 2.8);
     sim.dizzyUntil = sim.t + 3.2; sim.cursorSpinRad = sim.cursorFastSec = 0;
     sim.ahogeSpring.vel += 140; sim.lockLSpring.vel -= 90; sim.lockRSpring.vel += 90;
     spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1] - 18, 6, 44);
@@ -2636,6 +4182,7 @@
   }
   function wakeFromGoodnight() {
     sim.asleepInCorner = false; sim.goodnightPhase = 'none'; sim.goodnightAlpha = 1;
+    triggerEventPose('goodnight_wake', 2.4);
     setWhisper(t('goodnightWakeWhisper'), 2.6, 'happy');
     resizeCanvas();
   }
@@ -2654,6 +4201,7 @@
   }
 
   function clearLocalPressedKeys() {
+    mouseHeldDeskKey = null;
     localKeyDownAt.clear();
     if (sim.pressedLocal.size > 0) {
       sim.pressedLocal.clear();
@@ -2661,27 +4209,73 @@
     }
   }
 
-  const isWpmKeyCode = (code) => /^Key[A-Z]$|^Digit[0-9]$|^Space$/.test(code);
-  function updateWpmMetrics() {
-    sim.wpmTimestamps = sim.wpmTimestamps.filter((ts) => ts >= sim.t - 12.0);
+  const isCpmKeyCode = (code) => /^(?:Key[A-Z]|Digit[0-9]|Space)$/.test(code);
+  function updateCpmMetrics() {
+    const cpmCfg = (SHARED_RULES.cpm && typeof SHARED_RULES.cpm === 'object') ? SHARED_RULES.cpm : {};
+    const winSec = Number(cpmCfg.windowSec) || 10.0;
+    const minSpan = Number(cpmCfg.minSpanSec) || 2.0;
+    const decayStart = Number(cpmCfg.decayStartSec) || 3.0;
+    const decayDur = Number(cpmCfg.decayDurSec) || 3.5;
+    sim.cpmTimestamps = sim.cpmTimestamps.filter((ts) => ts >= sim.t - winSec);
     sim.recentKeySeq = sim.recentKeySeq.filter((it) => it.t >= sim.t - 8.0);
-    if (sim.wpmTimestamps.length === 0) {
-      sim.currentWpm = 0;
+    if (sim.cpmTimestamps.length === 0) {
+      sim.currentCpm = 0;
     } else {
-      const oldest = sim.wpmTimestamps[0];
-      const newest = sim.wpmTimestamps[sim.wpmTimestamps.length - 1];
+      const oldest = sim.cpmTimestamps[0];
+      const newest = sim.cpmTimestamps[sim.cpmTimestamps.length - 1];
       const idleAfter = sim.t - newest;
-      const spanSec = clamp(Math.max(sim.t - oldest, 2.5), 2.5, 12.0);
-      const rawWpm = Math.round((sim.wpmTimestamps.length / 5) * (60 / spanSec));
-      if (idleAfter <= 4.0) {
-        sim.currentWpm = rawWpm;
+      const spanSec = clamp(Math.max(sim.t - oldest, minSpan), minSpan, winSec);
+      const rawCpm = Math.round(sim.cpmTimestamps.length * (60 / spanSec));
+      if (idleAfter <= decayStart) {
+        sim.currentCpm = rawCpm;
       } else {
-        const decay = clamp(1 - (idleAfter - 4.0) / 3.5, 0, 1);
-        sim.currentWpm = Math.round(rawWpm * decay);
+        const decay = clamp(1 - (idleAfter - decayStart) / Math.max(0.1, decayDur), 0, 1);
+        sim.currentCpm = Math.round(rawCpm * decay);
       }
-      if (sim.currentWpm > sim.peakWpm) sim.peakWpm = sim.currentWpm;
+      if (sim.currentCpm > sim.peakCpm) sim.peakCpm = sim.currentCpm;
     }
     if (sim.t - sim.lastKeyDownT > 2.5) sim.streakCount = 0;
+  }
+  function cpmToWpm(cpm) {
+    return Math.round(Math.max(0, Number(cpm) || 0) / Math.max(1, Number(SHARED_RULES.wpmCharsPerWord) || 5));
+  }
+  function getSpeedUnit() {
+    return state && state.speedUnit === 'cpm' ? 'cpm' : 'wpm';
+  }
+  function formatSpeedValue(cpm, unit = getSpeedUnit()) {
+    const val = unit === 'cpm' ? Math.round(Math.max(0, Number(cpm) || 0)) : cpmToWpm(cpm);
+    return `${val} ${unit.toUpperCase()}`;
+  }
+  function toggleSpeedUnit() {
+    const next = getSpeedUnit() === 'wpm' ? 'cpm' : 'wpm';
+    saveState({ speedUnit: next });
+    domCache.cpmText = '';
+    domCache.lastStaticLocale = '';
+    domCache.gnKey = '';
+    statsDirty = true;
+    syncStaticLocale();
+    if (_part_prism && _part_prism.isOpen()) _part_prism.refresh();
+    renderFrame();
+    return next;
+  }
+
+  function pickSpaceHandSide(spaceCode = 'Space') {
+    let hasLeftOther = false;
+    let hasRightOther = false;
+    for (const kc of sim.pressedExtended) {
+      if (kc === spaceCode) continue;
+      const km = DESK_KEY_BY_CODE.get(kc);
+      if (!km) continue;
+      if (km.side === 'left') hasLeftOther = true;
+      else if (km.side === 'right') hasRightOther = true;
+    }
+    if (hasRightOther && !hasLeftOther) sim.spaceActiveSide = 'left';
+    else if (hasLeftOther && !hasRightOther) sim.spaceActiveSide = 'right';
+    else {
+      sim.spaceHandToggle = !sim.spaceHandToggle;
+      sim.spaceActiveSide = sim.spaceHandToggle ? 'right' : 'left';
+    }
+    return sim.spaceActiveSide;
   }
 
   function syncPressedKeys(fromRemote = false, allowStroke = true) {
@@ -2707,7 +4301,7 @@
       sim.keyGlows.set(c, 1);
       sim.keyRipples.push({ u: m.u + m.uw * 0.5, v: m.v + m.vh * 0.5, age: 0, dur: 0.46, side: m.side });
       if (sim.keyRipples.length > 18) sim.keyRipples.shift();
-      if (sim.roamPhase !== 'none' && sim.roamPhase !== 'return_chair') {
+      if (sim.roamPhase !== 'none' && !['return_chair', 'return_crawl_down', 'return_turn_hold', 'return_walk', 'return_enter'].includes(sim.roamPhase)) {
         if (sim.t - sim.roamBurstWindowStart > 1.8) {
           sim.roamBurstWindowStart = sim.t;
           sim.roamBurstKeys = 1;
@@ -2718,9 +4312,7 @@
       }
       let activeSide;
       if (m.side === 'space') {
-        sim.spaceHandToggle = !sim.spaceHandToggle;
-        sim.spaceActiveSide = sim.spaceHandToggle ? 'right' : 'left';
-        activeSide = sim.spaceActiveSide;
+        activeSide = pickSpaceHandSide(c);
       } else {
         activeSide = m.side === 'right' ? 'right' : 'left';
       }
@@ -2739,11 +4331,14 @@
         if (!remoteCoveredByLocal) {
           sim.keyPressTimestamps.push(sim.t);
           sim.recentKeySeq.push({ code: c, t: sim.t });
-          if (isWpmKeyCode(c)) sim.wpmTimestamps.push(sim.t);
+          if (isCpmKeyCode(c)) sim.cpmTimestamps.push(sim.t);
           sim.streakCount = sim.t - sim.lastKeyDownT <= 0.75 ? sim.streakCount + 1 : 1;
           sim.lastKeyDownT = sim.t;
-          updateWpmMetrics();
-          if (sim.recentKeySeq.length >= 16 && sim.currentWpm >= 55 && sim.t - sim.lastStreakWhisperT > 12) {
+          sim.idleSlouchSec = 0;
+          sim.slouchFactor = 0;
+          updateCpmMetrics();
+          const burstMinCpm = Number(SHARED_RULES.cpm?.burstThresholdCpm) || 275;
+          if (sim.recentKeySeq.length >= 16 && sim.currentCpm >= burstMinCpm && sim.t - sim.lastStreakWhisperT > 12) {
             const counts = new Map();
             let maxFreq = 0;
             for (const it of sim.recentKeySeq) {
@@ -2791,10 +4386,12 @@
     const dur = formatDurationMs(ev.durationMs || 0).replace(/ /g, '\u00A0');
     if (isErrorTaskEvent(ev)) {
       triggerBugSwat();
+      triggerEventPose('error_comfort', 5.2);
       const customErr = pickOwnerCustomLine('errorComfort', { tokens: formatCompactTokens(tot) });
       setWhisper(customErr || t('taskErrorWhisper', { tokens: formatCompactTokens(tot) }), 7.5, 'cozy');
     } else {
       sim.happyUntil = Math.max(sim.happyUntil, sim.t + 2.6);
+      triggerEventPose('task_complete', 3.4);
       spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1], 8, 50);
       setWhisper(pickAgeQuote('taskComplete', { tokens: formatCompactTokens(tot), dur }), 7.5, 'happy');
     }
@@ -2892,13 +4489,22 @@
     const targetRoot = document.body || document.documentElement;
     if (!targetRoot) return;
     welcomeObserver = new MutationObserver((mutations) => {
-      if (applyingWelcomePatch || state.catgirlWelcome === false) return;
-      const relevant = mutations.some((m) => m.target && !hostEl.contains(m.target));
+      if (applyingWelcomePatch || state.catgirlWelcome === false || document.hidden) return;
+      let relevant = false;
+      for (let mi = 0; mi < mutations.length; mi++) {
+        const m = mutations[mi];
+        if (!m.target || hostEl.contains(m.target) || !m.addedNodes || !m.addedNodes.length) continue;
+        for (let ni = 0; ni < m.addedNodes.length; ni++) {
+          const n = m.addedNodes[ni];
+          if (n && n.nodeType === 1) { relevant = true; break; }
+        }
+        if (relevant) break;
+      }
       if (!relevant) return;
       if (welcomeTimer) clearTimeout(welcomeTimer);
-      welcomeTimer = setTimeout(() => { welcomeTimer = 0; scanAndApplyWelcomeGreetings(); }, 60);
+      welcomeTimer = setTimeout(() => { welcomeTimer = 0; if (!document.hidden) scanAndApplyWelcomeGreetings(); }, 1200);
     });
-    welcomeObserver.observe(targetRoot, { childList: true, subtree: true, characterData: true });
+    welcomeObserver.observe(targetRoot, { childList: true, subtree: true });
   }
 
   // Composer Roaming & Plucked Word Play
@@ -2944,6 +4550,9 @@
     get atlasLoaded() { return atlasLoaded; },
     bilerpQuad: (...args) => bilerpQuad(...args),
     get bugBeetleProp() { return bugBeetleProp; },
+    get fxPouncePawProp() { return fxPouncePawProp; },
+    get fxHeartProp() { return fxHeartProp; },
+    get fxSparkleProp() { return fxSparkleProp; },
     get clamp() { return clamp; },
     get deskMouseProp() { return deskMouseProp; },
     drawBox: (...args) => drawBox(...args),
@@ -2957,7 +4566,7 @@
     get glRig() { return glRig; },
     get hasFullRoamSprites() { return hasFullRoamSprites; },
     get hostEl() { return hostEl; },
-    get isCompactPerchActive() { return isCompactPerchActive; },
+    get isCompactPerchActive() { return () => false; },
     isHybridV6Manifest: (...args) => isHybridV6Manifest(...args),
     get isSmallScaleSimplified() { return isSmallScaleSimplified; },
     get kbOverlayCanvas() { return kbOverlayCanvas; },
@@ -2977,13 +4586,29 @@
     skipEntrance: (...args) => skipEntrance(...args),
     get smoothStep() { return smoothStep; },
     get stageWrap() { return stageWrap; },
+    get topRailEl() { return topRailEl; },
     get starFishProp() { return starFishProp; },
     get state() { return state; },
     get statsOpen() { return statsOpen; },
     toggleStatsPopover: (...args) => toggleStatsPopover(...args),
+    ROAM_ACTION_SPECS,
+    ACTION_TRANSITIONS,
+    SHARED_RULES,
+    get typingStats() { return typingStats; },
+    sampleBlueVioletHeat: (...args) => sampleBlueVioletHeat(...args),
+    canUseRoamFrame: (k) => canUseRoamFrame(k),
+    onNoRoamFallback: (word) => {
+      const reply = buildComposerWordReply(word);
+      sim.lastActivityAt = sim.t;
+      cancelIdleAction();
+      triggerEventPose('welcome', 2.8);
+      sim.happyUntil = Math.max(sim.happyUntil, sim.t + 2.6);
+      spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1], 6, 44);
+      setWhisper(reply, 3.6, 'happy');
+    },
   };
   const _part_roam = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createRoamController)(overlayStageCtx);
-  const { buildComposerWordReply, findAntigravityComposer, getRoamStateAtElapsed, readComposerText, retreatComposerRoam, triggerComposerRoam } = _part_roam;
+  const { buildComposerWordReply, findAntigravityComposer, getRoamStateAtElapsed, readComposerText, retreatComposerRoam, triggerComposerRoam, triggerDeskIdleRoam } = _part_roam;
 
   // Sizing, DPR<=3 & Auto-Squeeze
   let rightDrawerOffset = 0, lastDpr = 1, curFpsCap = 60, hiddenPaused = Boolean(document.hidden);
@@ -2991,13 +4616,13 @@
     const s = state.scale;
     if (sim.asleepInCorner || state.framing === 'capsule') return { w: Math.round(212 * s), h: 0, stageH: 0 };
     if (state.squeezed) return { w: Math.round(244 * s), h: Math.round(88 * s), stageH: Math.round(88 * s) };
-    return { w: Math.round(250 * s), h: Math.round(224 * s), stageH: Math.round(224 * s) };
+    return { w: Math.round(268 * s), h: Math.round(224 * s), stageH: Math.round(224 * s) };
   }
   function applyHostPosition(dims, forcePos = false) {
     const vw = Math.max(320, root.innerWidth || 1200), vh = Math.max(240, root.innerHeight || 800);
     const isPill = sim.asleepInCorner || state.framing === 'capsule' || dims.h <= 0;
     const totalH = dims.h > 0 ? dims.h : Math.max(48, cachedPillH || 48);
-    const showBottomHud = !isPill && !state.squeezed && !isCompactPerchActive() && (state.keyHudMode === 'full' || state.keyHudMode === 'compact');
+    const showBottomHud = !isPill && !state.squeezed && (state.keyHudMode === 'full' || state.keyHudMode === 'compact');
     const hudReserve = showBottomHud ? Math.round((state.keyHudMode === 'full' ? 96 : 68) * state.scale) : 0;
     const posKey = `${state.locked ? 1 : 0}|${state.squeezed ? 1 : 0}|${state.x ?? 'auto'}|${state.y ?? 'auto'}|${dims.w}|${totalH}|${hudReserve}|${rightDrawerOffset}|${vw}|${vh}`;
     if (!forcePos && posKey === lastHostPosKey) return;
@@ -3005,7 +4630,7 @@
     rootWrap.classList.toggle('is-lock', state.locked);
     if (state.squeezed) {
       hostEl.style.left = hostEl.style.top = '';
-      hostEl.style.right = `${20 + rightDrawerOffset}px`; hostEl.style.bottom = '8px';
+      hostEl.style.right = `${20 + rightDrawerOffset}px`; hostEl.style.bottom = '0px';
     } else if (state.x != null && state.y != null) {
       hostEl.style.right = hostEl.style.bottom = '';
       const safeR = Math.max(12, Math.round(14 * state.scale));
@@ -3043,7 +4668,7 @@
       lastCanvasLayoutKey = canvasKey;
       const pw = Math.round(dims.w * lastDpr), ph = Math.round(dims.h * lastDpr);
       if (isPill) {
-        glCanvas.style.display = 'none';
+        setGlCanvasDisplay('none');
         fxCanvas.style.display = 'none';
         reachCanvas.style.display = 'none';
         if (fxCanvas.width !== 2 || fxCanvas.height !== 2) { fxCanvas.width = 2; fxCanvas.height = 2; }
@@ -3080,11 +4705,16 @@
     applyHostPosition(dims);
     return dims;
   }
-  function detectAntigravityRightDrawer() {
+  let lastDrawerCheckAt = 0;
+  let cachedDrawerResult = { squeeze: false, offsetRight: 0 };
+  function detectAntigravityRightDrawer(force = false) {
     if (!state.autoSqueeze) return { squeeze: false, offsetRight: 0 };
+    const now = Date.now();
+    if (!force && now - lastDrawerCheckAt < 2000) return cachedDrawerResult;
+    lastDrawerCheckAt = now;
     const vw = root.innerWidth || 0, vh = root.innerHeight || 0;
-    if (vw <= 0 || vh <= 0) return { squeeze: false, offsetRight: 0 };
-    if (vw < 780) return { squeeze: true, offsetRight: 0 };
+    if (vw <= 0 || vh <= 0) return (cachedDrawerResult = { squeeze: false, offsetRight: 0 });
+    if (vw < 780) return (cachedDrawerResult = { squeeze: true, offsetRight: 0 });
     const els = document.querySelectorAll('[data-testid="sidecar-iframe-slot"][data-visible="true"],aside,[role="complementary"],[class*="drawer"],[class*="Drawer"],[class*="sidebar"],[class*="Sidebar"]');
     let maxW = 0;
     for (const el of els) {
@@ -3094,7 +4724,7 @@
         if (r.width > maxW) maxW = r.width;
       }
     }
-    return maxW > 0 ? { squeeze: true, offsetRight: Math.round(maxW) } : { squeeze: false, offsetRight: 0 };
+    return (cachedDrawerResult = maxW > 0 ? { squeeze: true, offsetRight: Math.round(maxW) } : { squeeze: false, offsetRight: 0 });
   }
   function setSqueezed(flag, isManual = false, quoteOverride = null) {
     const next = Boolean(flag), was = state.squeezed;
@@ -3115,6 +4745,7 @@
       rightDrawerOffset = drawer.squeeze ? drawer.offsetRight : 0;
       saveState({ x: null, y: null, squeezed: false });
       sim.sitBounceSpring.vel -= 110;
+      triggerEventPose('unsqueezed', 2.8);
       spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1], 6, 42);
       setWhisper(t('unsqueezedWhisper'), 2.8, 'happy');
     }
@@ -3129,13 +4760,29 @@
       return { zoomY: sim.curScale, zoomX: sim.curScale / Math.max(0.35, sw / Math.max(1, sh)), cx: sim.curCx, cy: sim.curCy + neckShiftY };
     }
     const growthExtra = Math.max(0, bs - 1.03);
-    const zoomY = sim.curScale / (1 + growthExtra * 0.55);
-    return { zoomY, zoomX: zoomY / Math.max(0.35, sw / Math.max(1, sh)), cx: sim.curCx, cy: sim.curCy - growthExtra * 145 };
+    const smallCameo = isSmallScaleSimplified() && state.framing === 'full' && sim?.cameraPreset !== 'micro';
+    const baseZoomY = smallCameo ? sim.curScale * 1.16 : sim.curScale;
+    const baseCy = smallCameo ? Math.min(sim.curCy, 438) : sim.curCy;
+    const zoomY = baseZoomY / (1 + growthExtra * 0.55);
+    return { zoomY, zoomX: zoomY / Math.max(0.35, sw / Math.max(1, sh)), cx: sim.curCx, cy: baseCy - growthExtra * 145 };
   }
   function hitTestStage(lx, ly, dims) {
     const cam = getCameraProj(dims.w, Math.max(1, dims.stageH));
     const bx = (cam.cx + (((lx / Math.max(1, dims.w)) * 2 - 1) * 512) / Math.max(0.01, cam.zoomX)) / 1024;
     const by = (cam.cy + (((ly / Math.max(1, dims.stageH)) * 2 - 1) * 512) / Math.max(0.01, cam.zoomY)) / 1024;
+    const zones = Array.isArray(activeManifest?.partHitZones) ? activeManifest.partHitZones : [];
+    for (const entry of zones) {
+      if (!Array.isArray(entry) || !Array.isArray(entry[1]) || entry[1].length < 4) continue;
+      const [x0, y0, x1, y1] = entry[1];
+      if (bx >= x0 && bx <= x1 && by >= y0 && by <= y1) {
+        const part = String(entry[0] || '');
+        const grp = String(entry[2] || 'body');
+        if (part === 'tail' || grp === 'tail') return 'tail';
+        if (part.includes('belly') || grp === 'belly') return 'belly';
+        if (grp === 'head') return 'head';
+        if (grp === 'body' || grp === 'stage') return 'body';
+      }
+    }
     if (bx >= HEAD_REGION[0] && bx <= HEAD_REGION[2] && by >= HEAD_REGION[1] && by <= HEAD_REGION[3]) return 'head';
     if (bx >= TAIL_REGION[0] && bx <= TAIL_REGION[2] && by >= TAIL_REGION[1] && by <= TAIL_REGION[3]) return 'tail';
     if (bx >= BELLY_REGION[0] && bx <= BELLY_REGION[2] && by >= BELLY_REGION[1] && by <= BELLY_REGION[3]) return 'belly';
@@ -3185,16 +4832,23 @@
   }
   function drawCrystalStar(c, cx, cy, r, rot, palIdx, alpha) {
     if (r < 1.2 || alpha <= 0.02) return;
-    const ir = r * 0.28, cosR = Math.cos(rot), sinR = Math.sin(rot);
-    const rotPt = (x, y) => [cx + x * cosR - y * sinR, cy + x * sinR + y * cosR];
-    const tips = [rotPt(0, -r), rotPt(r * 0.92, 0), rotPt(0, r), rotPt(-r * 0.92, 0)];
-    const mids = [rotPt(ir, -ir), rotPt(ir, ir), rotPt(-ir, ir), rotPt(-ir, -ir)];
-    const pal = STAR_PALETTES[palIdx % STAR_PALETTES.length];
-    c.save(); c.globalAlpha *= alpha;
-    for (let k = 0; k < 4; k++) {
-      c.fillStyle = pal[k]; c.beginPath(); c.moveTo(cx, cy);
-      c.lineTo(mids[(k + 3) % 4][0], mids[(k + 3) % 4][1]); c.lineTo(tips[k][0], tips[k][1]); c.lineTo(mids[k][0], mids[k][1]);
-      c.closePath(); c.fill();
+    c.save();
+    c.globalAlpha *= alpha;
+    c.translate(cx, cy);
+    c.rotate(rot);
+    if (fxSparkleProp.isLoaded()) {
+      const img = fxSparkleProp.img;
+      const sz = r * 2.55;
+      const h = sz * (img.naturalHeight / Math.max(1, img.naturalWidth));
+      c.drawImage(img, -sz * 0.5, -h * 0.5, sz, h);
+    } else {
+      const pal = STAR_PALETTES[palIdx % STAR_PALETTES.length];
+      const rg = c.createRadialGradient(0, 0, 0.2, 0, 0, r * 1.15);
+      rg.addColorStop(0, 'rgba(255,255,255,0.95)');
+      rg.addColorStop(0.42, pal[0] || 'rgba(125,211,252,0.72)');
+      rg.addColorStop(1, 'rgba(255,255,255,0)');
+      c.fillStyle = rg;
+      c.beginPath(); c.arc(0, 0, r * 1.15, 0, Math.PI * 2); c.fill();
     }
     c.restore();
   }
@@ -3204,29 +4858,64 @@
     c.translate(cx, cy);
     c.rotate(rot);
     c.globalAlpha *= alpha;
-    c.fillStyle = '#f472b6';
-    c.strokeStyle = '#be185d';
-    c.lineWidth = Math.max(0.8, r * 0.14);
-    c.beginPath();
-    c.moveTo(0, r * 0.35);
-    c.bezierCurveTo(-r * 0.95, -r * 0.28, -r * 0.55, -r * 0.95, 0, -r * 0.42);
-    c.bezierCurveTo(r * 0.55, -r * 0.95, r * 0.95, -r * 0.28, 0, r * 0.35);
-    c.closePath();
-    c.fill(); c.stroke();
+    if (fxHeartProp.isLoaded()) {
+      const img = fxHeartProp.img;
+      const sz = r * 2.35;
+      const h = sz * (img.naturalHeight / Math.max(1, img.naturalWidth));
+      c.drawImage(img, -sz * 0.5, -h * 0.5, sz, h);
+    } else {
+      const rg = c.createRadialGradient(0, 0, 0.2, 0, 0, r * 1.1);
+      rg.addColorStop(0, 'rgba(255,241,246,0.95)');
+      rg.addColorStop(0.48, 'rgba(244,114,182,0.72)');
+      rg.addColorStop(1, 'rgba(244,114,182,0)');
+      c.fillStyle = rg;
+      c.beginPath(); c.arc(0, 0, r * 1.1, 0, Math.PI * 2); c.fill();
+    }
     c.restore();
   }
 
   // Dirty-checked Shadow DOM overlay updater (no DOM thrashing at 60fps)
   const domCache = {
     whisper: '', whisperKind: '', squeeze: '', starStatsTitle: '',
-    hudMode: '', pillHtml: '', pillCls: '', kpopKey: '', sunOn: false, wpmText: '',
-    renderedWpm: -1, renderedPeakWpm: -1, bugKey: '', gnKey: '',
+    hudMode: '', pillHtml: '', pillCls: '', kpopKey: '', sunOn: false, cpmText: '',
+    renderedCpm: -1, renderedPeakCpm: -1, renderedSpeedUnit: '', bugKey: '', gnKey: '',
     roamBubble: '', roamWord: '', roamShown: false, roamHeld: false, lastStaticLocale: '',
   };
 
   function syncRoamOverlay() {
     const active = sim.roamPhase !== 'none' && !state.squeezed && !sim.asleepInCorner && state.framing !== 'capsule';
     if (!active) {
+      if (domCache.roamShown) {
+        roamWrap.style.display = 'none';
+        roamWrap.style.opacity = '1';
+        roamWordEl.classList.remove('is-held');
+        domCache.roamShown = false;
+        domCache.roamHeld = false;
+      }
+      sim.roamVisibleSwapped = false;
+      sim.roamCurRect = null;
+      return;
+    }
+    const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
+    const pose = getRoamStateAtElapsed(sim.roamElapsed, sim.roamPlan);
+    // Strict binary peak swap: desk rig squats during anticipation (u < 0.25), then swaps in 1 frame to opaque roam sprite.
+    const wantRoamSprite = !(
+      (sim.roamPhase === 'stand_walk_out' && pose.u < 0.25) ||
+      (sim.roamPhase === 'return_enter' && pose.u >= 0.55) ||
+      (sim.roamPhase === 'return_chair' && pose.u >= 0.80)
+    );
+    if (wantRoamSprite !== sim.roamVisibleSwapped) {
+      sim.roamVisibleSwapped = wantRoamSprite;
+      if (wantRoamSprite) {
+        spawnSparkles(HIP_ANCHOR[0] - 40, HIP_ANCHOR[1] + 40, 8, 52);
+        sim.sitBounceSpring.vel -= 75;
+      } else {
+        sim.sitBounceSpring.vel -= 145;
+        triggerSquashImpulse(-1.35);
+        spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1] + 60, 7, 48);
+      }
+    }
+    if (!wantRoamSprite) {
       if (domCache.roamShown) {
         roamWrap.style.display = 'none';
         roamWordEl.classList.remove('is-held');
@@ -3238,22 +4927,16 @@
     }
     if (!domCache.roamShown) {
       roamWrap.style.display = 'block';
+      roamWrap.style.opacity = '1';
       domCache.roamShown = true;
     }
-    const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
-    const pose = getRoamStateAtElapsed(sim.roamElapsed, sim.roamPlan);
     const [cx, cy] = pose.center;
     const half = ROAM_BOX_SIZE * 0.5;
     const left = Math.round(clamp(cx - half, 4, Math.max(4, vw - ROAM_BOX_SIZE - 4)));
     const top = Math.round(clamp(cy - half, 4, Math.max(4, vh - ROAM_BOX_SIZE - 4)));
-    let alpha = 1;
-    if (sim.roamPhase === 'stand_walk_out') alpha = smoothStep(clamp(pose.u / 0.22, 0, 1));
-    else if (sim.roamPhase === 'return_chair' && pose.u > 0.72) {
-      alpha = 1 - smoothStep(clamp((pose.u - 0.72) / 0.28, 0, 1));
-    }
     roamWrap.style.left = `${left}px`;
     roamWrap.style.top = `${top}px`;
-    roamWrap.style.opacity = alpha.toFixed(3);
+    roamWrap.style.opacity = '1';
     sim.roamCurRect = { left, top, width: ROAM_BOX_SIZE, height: ROAM_BOX_SIZE };
 
     const bubbleText = sim.roamReply || buildComposerWordReply(sim.roamWord);
@@ -3263,9 +4946,12 @@
     }
     roamBubbleEl.classList.toggle('is-below', top < 84);
     const fullRoamOn = hasFullRoamSprites();
-    roamBubbleEl.style.transform = (fullRoamOn && sim.roamPhase === 'reach_pickup') ? `translate(-50%, ${Math.round(ROAM_BOX_SIZE * 0.13)}px)` : '';
+    const isCrouching = fullRoamOn && sim.roamPhase === 'reach_pickup' && pose.u >= 0.30 && pose.u < 0.78;
+    roamBubbleEl.style.transform = isCrouching
+      ? `translate(-50%, ${Math.round(ROAM_BOX_SIZE * 0.28)}px)`
+      : ((fullRoamOn && sim.roamPhase === 'reach_pickup') ? `translate(-50%, ${Math.round(ROAM_BOX_SIZE * 0.12)}px)` : '');
 
-    // Word card anchors smoothly from crouched reach (41.4%, 89.8%) up to raised palms (50%, 37.5%)
+    // Anchor word pill over 0.74x-scaled crouching hands (41.1%, 85.4%) then onto raised outer palm (39%/61%, 36.5%) clear of face
     const showHeldWord = Boolean(sim.roamWord) && Boolean(pose.holdWord);
     if (showHeldWord !== domCache.roamHeld) {
       roamWordEl.classList.toggle('is-held', showHeldWord);
@@ -3277,20 +4963,20 @@
         roamWordEl.textContent = wLabel;
         domCache.roamWord = wLabel;
       }
-      if (fullRoamOn && sim.roamPhase === 'reach_pickup') {
-        const liftU = smoothStep(clamp((pose.u - 0.45) / 0.55, 0, 1));
-        roamWordEl.style.left = `${lerp(41.4, 50.0, liftU).toFixed(1)}%`;
-        roamWordEl.style.top = `${Math.round(ROAM_BOX_SIZE * lerp(0.898, 0.375, liftU))}px`;
-      } else if (fullRoamOn) {
-        const bobY = sim.roamPhase === 'inspect_hold' ? Math.sin(sim.t * 3.4) * 1.8 : (pose.dropU * 10);
-        roamWordEl.style.left = '50%';
-        roamWordEl.style.top = `${Math.round(ROAM_BOX_SIZE * 0.375 + bobY)}px`;
+      const palmX = sim.roamPhase === 'return_turn_hold' ? 50.0 : (pose.facingRight ? 61.0 : 39.0);
+      const palmTx = sim.roamPhase === 'return_turn_hold' ? -50.0 : (pose.facingRight ? -8.0 : -92.0);
+      const crouchHandX = pose.facingRight ? 58.9 : 41.1;
+      if (sim.roamPhase === 'reach_pickup') {
+        const liftU = smoothStep(clamp((pose.u - 0.58) / 0.42, 0, 1));
+        roamWordEl.style.left = `${lerp(crouchHandX, palmX, liftU).toFixed(1)}%`;
+        roamWordEl.style.top = `${Math.round(ROAM_BOX_SIZE * lerp(0.854, 0.365, liftU))}px`;
+        roamWordEl.style.transform = `translate(${lerp(-50.0, palmTx, liftU).toFixed(1)}%, -100%)`;
       } else {
-        const bobY = sim.roamPhase === 'inspect_hold' ? Math.sin(sim.t * 3.4) * 2.2 : (pose.dropU * 10);
-        roamWordEl.style.left = '50%';
-        roamWordEl.style.top = `${Math.round(114 + bobY)}px`;
+        const bobY = (sim.roamPhase === 'inspect_hold' || sim.roamPhase === 'return_turn_hold') ? Math.sin(sim.t * 3.4) * 2.0 : (pose.dropU * 10);
+        roamWordEl.style.left = `${palmX}%`;
+        roamWordEl.style.top = `${Math.round(ROAM_BOX_SIZE * (sim.roamPhase === 'return_turn_hold' ? 0.145 : 0.365) + bobY)}px`;
+        roamWordEl.style.transform = `translate(${palmTx}%, -100%)`;
       }
-      roamWordEl.style.transform = 'translate(-50%, -50%)';
     }
   }
 
@@ -3299,6 +4985,9 @@
     const isStageVisible = !sim.asleepInCorner && state.framing !== 'capsule' && !state.squeezed;
     stageWrap.style.display = sim.asleepInCorner || state.framing === 'capsule' ? 'none' : 'block';
     stageWrap.classList.toggle('is-soft-bottom', isStageVisible && (state.framing === 'half' || state.framing === 'micro'));
+    stageWrap.classList.toggle('is-small-simplified', isStageVisible && isSmallScaleSimplified());
+    focusBadgeEl.classList.toggle('is-on', isStageVisible && Boolean(state.focusMode));
+    rootWrap.classList.toggle('is-focus', Boolean(state.focusMode));
     topRailEl.style.display = isStageVisible ? 'flex' : 'none';
 
     // 1. Pill mode (asleep / capsule)
@@ -3307,10 +4996,25 @@
     pillModeBtn.classList.toggle('asleep', sim.asleepInCorner);
     if (pillOn) {
       const tokLabel = lastTaskEvent ? `${formatCompactTokens(getEventTotalTokens(lastTaskEvent))} tok` : t('pillReady');
-      const pHtml = sim.asleepInCorner
-        ? escHtml(t('pillAsleep'))
-        : `<span>${escHtml(t('pillBrand'))}</span><span class="gcp-pill-usd">${escHtml(tokLabel)}</span><span style="color:#64748b;font-size:11.5px">${escHtml(t('pillExpand'))}</span>`;
-      if (pHtml !== domCache.pillHtml) { pillModeBtn.innerHTML = pHtml; domCache.pillHtml = pHtml; }
+      const pKey = sim.asleepInCorner ? `asleep:${t('pillAsleep')}` : `cap:${t('pillBrand')}|${tokLabel}|${t('pillExpand')}`;
+      if (pKey !== domCache.pillHtml) {
+        pillModeBtn.textContent = '';
+        if (sim.asleepInCorner) {
+          pillModeBtn.textContent = t('pillAsleep');
+        } else {
+          const s1 = document.createElement('span');
+          s1.textContent = t('pillBrand');
+          const s2 = document.createElement('span');
+          s2.className = 'gcp-pill-usd';
+          s2.textContent = tokLabel;
+          const s3 = document.createElement('span');
+          s3.style.color = '#64748b';
+          s3.style.fontSize = '11.5px';
+          s3.textContent = t('pillExpand');
+          pillModeBtn.append(s1, s2, s3);
+        }
+        domCache.pillHtml = pKey;
+      }
     }
 
     // 2. Squeezed Light Celestial Speech Bubble
@@ -3319,9 +5023,10 @@
     squeezeBubble.classList.toggle('is-on', Boolean(sqText));
     if (sqText && sqText !== domCache.squeeze) { squeezeBubble.textContent = sqText; domCache.squeeze = sqText; }
 
-    // 3. Whisper Pill (anchored above topRail, suppressed while todoBubble is actively shown)
+    // 3. Whisper Pill (anchored above topRail, suppressed while todoBubble or goodnightCard is actively shown)
+    const gnOn = isStageVisible && sim.goodnightPhase !== 'none' && sim.goodnightPhase !== 'done';
     const showTodo = isStageVisible && todoBubbleOpen && state.incompleteTasks.length > 0;
-    const wText = isStageVisible && !showTodo && sim.roamPhase === 'none' && sim.whisperText && sim.t < sim.whisperUntil ? sim.whisperText : '';
+    const wText = isStageVisible && !showTodo && !gnOn && sim.roamPhase === 'none' && sim.whisperText && sim.t < sim.whisperUntil ? sim.whisperText : '';
     whisperEl.classList.toggle('is-on', Boolean(wText));
     if (wText) {
       if (wText !== domCache.whisper) { whisperEl.textContent = wText; domCache.whisper = wText; }
@@ -3346,67 +5051,101 @@
       for (const [code, el] of hudCapEls.entries()) el.classList.toggle('is-down', sim.pressedExtended.has(code));
     }
 
-    // 6. Floating Key Popups (Row 2 directly beneath Row 1, centered above head/halo, zero mid-pill clipping, 1.4s TTL fade)
-    let kpHtml = '';
+    // 6. Floating Key Popups (Row 2 chronological left-to-right order, newest 6, tooltip per keycap, 1.4s TTL fade)
+    let kpSig = '';
     const kpItems = [];
     if (isStageVisible && state.showKeyBubbles && (state.keyHudMode === 'desk' || state.keyHudMode === 'bubble')) {
-      const seen = new Set();
-      for (let i = sim.keyBubbles.length - 1; i >= 0; i--) {
+      const ordered = new Map();
+      for (let i = 0; i < sim.keyBubbles.length; i++) {
         const b = sim.keyBubbles[i];
-        if (!seen.has(b.label)) {
-          seen.add(b.label);
-          const rem = Math.max(0, b.dur - (sim.t - b.startT));
-          const fade = rem < 0.35 ? clamp(rem / 0.35, 0, 1) : 1;
-          kpItems.push({ label: b.label, side: b.side, isCenter: CENTER_KEY_CODES.has(b.code), op: fade });
-        }
+        const rem = Math.max(0, b.dur - (sim.t - b.startT));
+        const fade = rem < 0.35 ? clamp(rem / 0.35, 0, 1) : 1;
+        ordered.delete(b.label);
+        ordered.set(b.label, { label: b.label, side: b.side, isCenter: CENTER_KEY_CODES.has(b.code), op: fade, code: b.code });
       }
       for (const c of sim.pressedExtended) {
         const m = DESK_KEY_BY_CODE.get(c);
-        if (m && !seen.has(m.label)) {
-          seen.add(m.label);
-          kpItems.push({ label: m.label, side: m.side, isCenter: CENTER_KEY_CODES.has(c), op: 1 });
+        if (m && !ordered.has(m.label)) {
+          ordered.set(m.label, { label: m.label, side: m.side, isCenter: CENTER_KEY_CODES.has(c), op: 1, code: c });
         }
       }
-      const shown = kpItems.slice(0, 6);
-      kpHtml = shown.map((it) => `<span class="gcp-kpop ${it.side}${it.isCenter ? ' center' : ''}">${escHtml(it.label)}</span>`).join('');
+      const all = Array.from(ordered.values());
+      const shown = all.length > 6 ? all.slice(all.length - 6) : all;
+      for (const it of shown) kpItems.push(it);
+      kpSig = shown.map((it) => `${it.side}:${it.isCenter ? 1 : 0}:${it.label}`).join('|');
     }
-    if (kpHtml !== domCache.kpopKey) {
-      keyPopupsEl.innerHTML = kpHtml;
-      keyPopupsEl.classList.toggle('is-on', Boolean(kpHtml));
-      domCache.kpopKey = kpHtml;
+    if (kpSig !== domCache.kpopKey) {
+      keyPopupsEl.textContent = '';
+      if (kpItems.length > 0) {
+        const tipPrefix = getLocale() === 'en' ? 'Key: ' : '按键: ';
+        const frag = document.createDocumentFragment();
+        for (const it of kpItems) {
+          const safeSide = it.side === 'right' || it.side === 'space' ? it.side : 'left';
+          const sp = document.createElement('span');
+          sp.className = `gcp-kpop ${safeSide}${it.isCenter ? ' center' : ''}`;
+          sp.title = tipPrefix + String(it.label ?? '');
+          sp.textContent = String(it.label ?? '');
+          frag.appendChild(sp);
+        }
+        keyPopupsEl.appendChild(frag);
+      }
+      keyPopupsEl.classList.toggle('is-on', kpItems.length > 0);
+      domCache.kpopKey = kpSig;
       positionFloatingOverlays(true);
     }
     if (kpItems.length > 0 && keyPopupsEl.children.length > 0) {
-      const shown = kpItems.slice(0, 6);
-      for (let i = 0; i < Math.min(shown.length, keyPopupsEl.children.length); i++) {
+      for (let i = 0; i < Math.min(kpItems.length, keyPopupsEl.children.length); i++) {
         const el = keyPopupsEl.children[i];
-        const opStr = shown[i].op.toFixed(2);
+        const opStr = kpItems[i].op.toFixed(2);
         if (el.style.opacity !== opStr) el.style.opacity = opStr;
       }
     }
 
-    // 7. WPM Pill & Goodnight Card
-    const wpmOn = isStageVisible && sim.currentWpm >= 10;
-    const wpmText = wpmOn ? `⚡ ${sim.currentWpm} WPM` : '';
-    if (wpmText !== domCache.wpmText) {
-      wpmPillEl.classList.toggle('is-on', wpmOn);
-      if (wpmOn) wpmPillEl.textContent = wpmText;
-      domCache.wpmText = wpmText;
+    // 7. Live WPM/CPM Pill & Goodnight Card (default WPM; click pill to toggle WPM <-> CPM)
+    const speedUnit = getSpeedUnit();
+    const curSpeedVal = speedUnit === 'wpm' ? cpmToWpm(sim.currentCpm) : sim.currentCpm;
+    const cpmOn = isStageVisible && (sim.currentCpm >= 1 || statsOpen);
+    const cpmText = cpmOn ? `⚡ ${curSpeedVal} ${speedUnit.toUpperCase()}` : '';
+    if (cpmText !== domCache.cpmText) {
+      cpmPillEl.classList.toggle('is-on', cpmOn);
+      if (cpmOn) cpmPillEl.textContent = cpmText;
+      cpmPillEl.dataset.speedUnit = speedUnit;
+      domCache.cpmText = cpmText;
     }
-    const gnOn = isStageVisible && sim.goodnightPhase !== 'none' && sim.goodnightPhase !== 'done';
+    const gnParts = [];
+    if (gnOn) {
+      if (sim.longestFocusSec >= 60) gnParts.push(t('gnHighlightFocusFmt', { dur: formatDurationMs(Math.round(sim.longestFocusSec * 1000)) }));
+      if (sim.peakCpm >= 1) {
+        gnParts.push(speedUnit === 'wpm'
+          ? t('gnHighlightWpmFmt', { wpm: cpmToWpm(sim.peakCpm) })
+          : t('gnHighlightCpmFmt', { cpm: sim.peakCpm }));
+      }
+      if (sim.errorsFixedCount > 0) gnParts.push(t('gnHighlightFixesFmt', { n: sim.errorsFixedCount }));
+    }
+    const gnHlText = gnParts.slice(0, 2).join(' · ');
     const gnText = gnOn ? t('gnSubFmt', {
       tasks: sim.goodnightSummary.taskCount || 0,
       tok: formatCompactTokens(sim.goodnightSummary.totalTokens || 0),
       usd: formatUsd(sim.goodnightSummary.totalCostUsd || 0),
     }) : '';
-    if (gnText !== domCache.gnKey) {
+    const gnSig = `${gnText}|${gnHlText}`;
+    if (gnSig !== domCache.gnKey) {
       goodnightCardEl.classList.toggle('is-on', gnOn);
-      if (gnOn) shadow.getElementById('gcp-gn-sub').textContent = gnText;
-      domCache.gnKey = gnText;
+      if (gnOn) {
+        shadow.getElementById('gcp-gn-sub').textContent = gnText;
+        const hlEl = shadow.getElementById('gcp-gn-highlights');
+        if (hlEl) {
+          hlEl.textContent = gnHlText;
+          hlEl.style.display = gnHlText ? 'block' : 'none';
+        }
+      }
+      domCache.gnKey = gnSig;
     }
 
     // 8. Night / Desk-Doze Zzz & Bug Badge
-    const sceneMode = state.sceneOverride !== 'auto' ? state.sceneOverride : sim.activeScene;
+    const sceneMode = (isOwnerMachine === true && sim.debugPreview?.active && sim.debugPreview.forceScene)
+      ? sim.debugPreview.forceScene
+      : (state.sceneOverride !== 'auto' ? state.sceneOverride : sim.activeScene);
     const sw = dims.w, sh = dims.stageH, cam = getCameraProj(sw, Math.max(1, sh));
     const toPx = (bx) => (((bx - cam.cx) / 512) * cam.zoomX * 0.5 + 0.5) * sw;
     const toPy = (by) => (((by - cam.cy) / 512) * cam.zoomY * 0.5 + 0.5) * sh;
@@ -3426,6 +5165,31 @@
       }
     } else zzzEl.classList.remove('is-on');
 
+    if (isStageVisible && Array.isArray(sim.winkParticles) && sim.winkParticles.length > 0) {
+      while (winkLayerEl.children.length > sim.winkParticles.length) winkLayerEl.lastChild.remove();
+      while (winkLayerEl.children.length < sim.winkParticles.length) {
+        const sp = document.createElement('span');
+        sp.className = 'gcp-wink-text';
+        sp.textContent = 'wink~~~';
+        winkLayerEl.appendChild(sp);
+      }
+      for (let i = 0; i < sim.winkParticles.length; i++) {
+        const wp = sim.winkParticles[i];
+        const el = winkLayerEl.children[i];
+        const u = clamp(wp.age / Math.max(0.05, wp.dur), 0, 1);
+        const al = clamp(smoothStep(u / 0.14) * (1 - smoothStep((u - 0.55) / 0.45)), 0, 1);
+        const wx = toPx(wp.x + wp.vx * wp.age);
+        const wy = toPy(wp.y + wp.vy * wp.age + Math.sin(wp.age * 7.5) * 6.0);
+        const scW = 0.88 + 0.24 * Math.sin(Math.min(1, u * 3) * Math.PI * 0.5);
+        const rot = -8 + Math.sin(wp.age * 5.0) * 3.5;
+        el.style.fontSize = `${Math.max(12, Math.round(16 * state.scale))}px`;
+        el.style.opacity = al.toFixed(3);
+        el.style.transform = `translate3d(${wx.toFixed(1)}px,${wy.toFixed(1)}px,0) translate(0,-50%) rotate(${rot.toFixed(1)}deg) scale(${scW.toFixed(3)})`;
+      }
+    } else if (winkLayerEl.children.length > 0) {
+      winkLayerEl.textContent = '';
+    }
+
     if (isStageVisible && (sim.bugPhase === 'spot' || sim.bugPhase === 'slap')) {
       bugBadgeEl.classList.add('is-on');
       if (sim.bugPhase === 'spot') {
@@ -3440,7 +5204,7 @@
       }
     } else bugBadgeEl.classList.remove('is-on');
 
-    if (statsOpen && (sim.currentWpm !== domCache.renderedWpm || sim.peakWpm !== domCache.renderedPeakWpm)) statsDirty = true;
+    if (statsOpen && (sim.currentCpm !== domCache.renderedCpm || sim.peakCpm !== domCache.renderedPeakCpm || getSpeedUnit() !== domCache.renderedSpeedUnit)) statsDirty = true;
     syncRoamOverlay();
     const cardVisSig = `${statsOpen ? 1 : 0}|${whisperEl.classList.contains('is-on') ? 1 : 0}|${todoBubbleEl.classList.contains('is-on') ? 1 : 0}|${hudCardEl.classList.contains('is-on') ? 1 : 0}|${pillOn ? 1 : 0}`;
     const cardVisChanged = cardVisSig !== domCache.cardVisSig;
@@ -3456,7 +5220,9 @@
     const hs = Number(sim.milestone.headScale || 1) * ov;
     const poise = Number(sim.milestone.poiseFactor || 1);
     const ornament = sim.milestone.ornament || 'kitten_bows';
-    const sceneMode = state.sceneOverride !== 'auto' ? state.sceneOverride : sim.activeScene;
+    const sceneMode = (isOwnerMachine === true && sim.debugPreview?.active && sim.debugPreview.forceScene)
+      ? sim.debugPreview.forceScene
+      : (state.sceneOverride !== 'auto' ? state.sceneOverride : sim.activeScene);
     const catAwayRoaming = sim.roamPhase !== 'none';
     const entX = sim.entranceOffsetX, entY = sim.entranceHopY, entAlpha = clamp(sim.entranceAlpha, 0, 1);
     const walkingIn = sim.catVisible && !catAwayRoaming && (Math.abs(entX) > 1.5 || entAlpha < 0.99);
@@ -3469,41 +5235,82 @@
     const ia = iaActive ? sim.idleAction : 'none';
 
     const breathFreq = ia === 'desk_doze' ? (1.15 * Math.PI * 2) : (2.05 * (0.85 + 0.15 * poise));
-    const breathPhase = t * breathFreq;
-    const breathWave = Math.sin(breathPhase) * 0.8 + fbm1D(t * 0.35, 3.7, 2) * 0.25;
-    const breath = breathWave * (ia === 'desk_doze' ? 1.35 : 1.0) * poise;
+    const breathPhase = isReducedMotionActive() ? 0 : t * breathFreq;
+    const breathWave = isReducedMotionActive() ? 0 : (Math.sin(breathPhase) * 0.8 + fbm1D(t * 0.35, 3.7, 2) * 0.25);
+    const breath = isReducedMotionActive() ? 0 : breathWave * (ia === 'desk_doze' ? 1.35 : 1.0) * poise;
 
-    const stretchOffsetY = ia === 'stretch_yawn' ? -12.0 * iaEnv : ia === 'shift_posture' ? -6.5 * Math.sin(iaP * Math.PI * 2) : 0;
-    const dozeSnortBounce = ia === 'desk_doze' && iaP > 0.82 ? -Math.sin(((iaP - 0.82) / 0.18) * Math.PI) * 5.5 : 0;
-    const dozeNodWave = ia === 'desk_doze' ? Math.sin(iaEl * 2.4) * 3.2 * iaEnv : 0;
-    const dozeNodY = ia === 'desk_doze' ? (32.0 * smoothStep(Math.min(1, iaP * 3.0)) * smoothStep(Math.min(1, (1 - iaP) * 4.5)) + dozeNodWave + dozeSnortBounce) : 0;
-    const radarTiltDeg = ia === 'ear_radar' ? Math.sin(iaP * Math.PI * 2.4) * 8.5 * smoothStep(Math.min(1, iaP * 4)) * smoothStep(Math.min(1, (1 - iaP) * 4))
-      : ia === 'peek_master' ? 11.5 * iaEnv : ia === 'music_bob' ? Math.sin(iaEl * 7.2) * 5.8 * iaEnv : ia === 'chin_rest' ? -9.5 * iaEnv
-      : ia === 'groom_paw' ? 9.5 * iaEnv : ia === 'play_tail' ? 6.5 * iaEnv : ia === 'count_stars' ? 6.0 * iaEnv : ia === 'double_blink_daze' ? 5.5 * iaEnv : 0;
+    const slouchF = clamp(Number(sim.slouchFactor) || 0, 0, 1);
+    const slouchDropY = slouchF * 18.0;
+    const slouchHeadDipY = slouchF * 8.5;
+    const slouchTiltDeg = slouchF * 3.6;
+    const shiftWiggleX = ia === 'shift_posture' && iaP >= 0.22 && iaP <= 0.72
+      ? Math.sin(((iaP - 0.22) / 0.50) * Math.PI * 3.0) * 14.0 * Math.sin(((iaP - 0.22) / 0.50) * Math.PI)
+      : 0;
+    const shiftRiseY = ia === 'shift_posture'
+      ? (iaP < 0.22 ? 6.0 * Math.sin((iaP / 0.22) * Math.PI * 0.5)
+        : iaP < 0.72 ? lerp(6.0, -9.0, smoothStep((iaP - 0.22) / 0.50))
+          : lerp(-9.0, 0.0, smoothStep((iaP - 0.72) / 0.28)))
+      : 0;
+    const stretchOffsetY = ia === 'stretch_yawn'
+      ? (iaP < 0.20 ? 5.0 * (iaP / 0.20) : iaP < 0.72 ? -15.0 * Math.sin(((iaP - 0.20) / 0.52) * Math.PI) : 3.0 * Math.sin(((iaP - 0.72) / 0.28) * Math.PI))
+      : shiftRiseY;
+    const dozeSnortBounce = ia === 'desk_doze' && iaP > 0.80 ? -Math.sin(((iaP - 0.80) / 0.20) * Math.PI) * 8.5 : 0;
+    const dozeNodWave = ia === 'desk_doze' ? Math.sin(iaEl * 2.4) * 4.2 * iaEnv : 0;
+    const dozeNodY = ia === 'desk_doze' ? (30.0 * smoothStep(Math.min(1, iaP * 3.5)) * smoothStep(Math.min(1, (1 - iaP) * 4.8)) + dozeNodWave + dozeSnortBounce) : 0;
+    const peekTiltEnv = ia === 'peek_master' ? smoothStep(clamp(iaP / 0.36, 0, 1)) * (1 - smoothStep(clamp((iaP - 0.85) / 0.15, 0, 1))) : 0;
+    const lookSweepYaw = ia === 'look_around'
+      ? (iaP < 0.18 ? lerp(0, -1, easeInOutCubic(iaP / 0.18))
+        : iaP < 0.40 ? -1
+          : iaP < 0.60 ? lerp(-1, 1, easeInOutCubic((iaP - 0.40) / 0.20))
+            : iaP < 0.82 ? 1
+              : lerp(1, 0, easeInOutCubic((iaP - 0.82) / 0.18)))
+      : 0;
+    const tailReleaseShock = ia === 'play_tail' && iaP >= 0.48 && iaP < 0.66
+      ? Math.sin(((iaP - 0.48) / 0.18) * Math.PI)
+      : 0;
+    const dazeNod = ia === 'double_blink_daze' ? (iaP > 0.40 && iaP < 0.82 ? Math.sin(((iaP - 0.40) / 0.42) * Math.PI) * 5.0 : 0) : 0;
+    const radarTiltDeg = ia === 'ear_radar' ? Math.sin(iaP * Math.PI * 2.6) * 9.5 * smoothStep(Math.min(1, iaP * 4)) * smoothStep(Math.min(1, (1 - iaP) * 4))
+      : ia === 'peek_master' ? 12.8 * peekTiltEnv
+      : ia === 'look_around' ? lookSweepYaw * 8.5
+      : ia === 'shift_posture' ? (shiftWiggleX * 0.42)
+      : ia === 'music_bob' ? Math.sin(iaEl * 7.6) * 6.8 * iaEnv
+      : ia === 'chin_rest' ? -9.5 * iaEnv
+      : ia === 'groom_paw' ? (8.5 + Math.sin(iaEl * 8.0) * 3.0) * iaEnv
+      : ia === 'play_tail' ? (iaP < 0.48 ? 6.0 * smoothStep(iaP / 0.48) : 6.0 - tailReleaseShock * 8.0 + Math.sin(iaEl * 11) * 2.5)
+      : ia === 'count_stars' ? (-5.5 * Math.sin(iaP * Math.PI))
+      : ia === 'warm_paws' ? Math.sin(iaEl * 6.0) * 3.2 * iaEnv
+      : ia === 'double_blink_daze' ? 5.5 * smoothStep(clamp((iaP - 0.32) / 0.25, 0, 1)) * (1 - smoothStep(clamp((iaP - 0.78) / 0.22, 0, 1)))
+      : 0;
     const isFishMunch = sim.fishPhase === 'munch';
     const munchBounce = isFishMunch ? Math.abs(Math.sin((sim.fishElapsed - 2.2) * 11.5)) * 4.5 : 0;
 
     const chairY = sim.sitBounceSpring.pos * 0.18 + breath * 1.4;
-    const bodyX = ia === 'shift_posture' ? Math.sin(iaP * Math.PI * 2) * 11.0 * iaEnv : 0;
-    const bodyY = breath * 2.2 + sim.sitBounceSpring.pos * 0.22 + stretchOffsetY * 0.85 - munchBounce * 0.4;
+    const bodyX = ia === 'shift_posture' ? shiftWiggleX : (ia === 'music_bob' ? Math.sin(iaEl * 3.8) * 6.5 * iaEnv : (ia === 'look_around' ? lookSweepYaw * 6.0 : 0));
+    const bodyY = breath * 2.2 + sim.sitBounceSpring.pos * 0.22 + stretchOffsetY * 0.85 + slouchDropY - munchBounce * 0.4 - tailReleaseShock * 7.0;
     const typingHeadTilt = clamp(sim.typingFocusMix * sim.typingGazeSmoothX * 2.0, -0.9, 0.9);
     const cuteHeadBob = sim.cuteFistMix * Math.sin(t * 7.2) * 2.4;
-    const noiseTilt = fbm1D(t * 0.45, 7.1, 2) * 1.1 * poise;
-    const headRotDeg = clamp(sim.lookX * 2.5 + Math.sin(t * 1.35) * 0.5 * poise + noiseTilt + typingHeadTilt + radarTiltDeg * 0.65 + cuteHeadBob + (t < sim.dizzyUntil ? Math.sin(t * 16) * 4.5 : 0), -8.5, 8.5);
-    const headTx = clamp(sim.lookX * 4.8 + fbm1D(t * 0.4, 1.3, 2) * 1.4 * poise + (ia === 'chin_rest' ? 5.0 * iaEnv : ia === 'peek_master' ? -4.0 * iaEnv : bodyX * 0.35), -6.5, 6.5);
-    const headTy = clamp(sim.lookY * 3.2 + bodyY * 0.65 + sim.typingFocusMix * 3.0 + stretchOffsetY * 0.2 + clamp(dozeNodY, -4.0, 10.0) + munchBounce * 0.5 + (ia === 'chin_rest' ? 3.0 * iaEnv : ia === 'peek_master' ? 3.5 * iaEnv : ia === 'music_bob' ? Math.abs(Math.sin(iaEl * 7.2)) * 2.4 : 0), -4.5, 7.0);
+    const noiseTilt = prefersReducedMotion ? 0 : fbm1D(t * 0.45, 7.1, 2) * 1.1 * poise;
+    const headRotDeg = clamp(sim.lookX * 2.5 + (prefersReducedMotion ? 0 : Math.sin(t * 1.35) * 0.5 * poise) + noiseTilt + typingHeadTilt + radarTiltDeg * 0.72 + slouchTiltDeg + (prefersReducedMotion ? 0 : cuteHeadBob) + (!prefersReducedMotion && t < sim.dizzyUntil ? Math.sin(t * 16) * 4.5 : 0), -11.5, 11.5);
+    const headTx = clamp(sim.lookX * 4.8 + (prefersReducedMotion ? 0 : fbm1D(t * 0.4, 1.3, 2) * 1.4 * poise) + (ia === 'chin_rest' ? 5.0 * iaEnv : ia === 'peek_master' ? -5.0 * peekTiltEnv : ia === 'look_around' ? lookSweepYaw * 5.8 : bodyX * 0.45), -7.5, 7.5);
+    const headTy = clamp(sim.lookY * 3.2 + bodyY * 0.55 + sim.typingFocusMix * 3.0 + stretchOffsetY * 0.25 + clamp(dozeNodY, -5.0, 11.0) + slouchHeadDipY * 0.45 + dazeNod + munchBounce * 0.5 + (ia === 'chin_rest' ? 3.0 * iaEnv : ia === 'peek_master' ? 3.2 * peekTiltEnv : ia === 'music_bob' ? Math.abs(Math.sin(iaEl * 7.6)) * 3.2 : ia === 'catch_star' ? -3.2 * iaEnv : 0), -6.5, 9.5);
 
     const earBoost = (t < sim.chaseUntil || sim.bugPhase === 'spot') ? 5.5 : (sim.workflowState === 'terminal' ? 2.5 : 0);
-    let earL = earBoost, earR = -earBoost;
-    if (ia === 'stretch_yawn') { earL -= 11.5 * iaEnv; earR += 11.5 * iaEnv; }
+    let earL = earBoost + slouchF * 4.8, earR = -earBoost - slouchF * 4.8;
+    if (ia === 'stretch_yawn') { earL -= 12.5 * iaEnv; earR += 12.5 * iaEnv; }
+    if (ia === 'play_tail' && tailReleaseShock > 0.02) { earL -= 13.0 * tailReleaseShock; earR += 13.0 * tailReleaseShock; }
+    if (ia === 'desk_doze' && iaP > 0.80) { const snap = Math.sin(((iaP - 0.80) / 0.20) * Math.PI); earL -= 10 * snap; earR += 10 * snap; }
     if (ia === 'ear_radar') {
       const rw = Math.sin(iaEl * 9.5);
-      earL -= Math.max(0, rw) * 13.0 * iaEnv;
-      earR += Math.max(0, -rw) * 13.0 * iaEnv;
+      earL -= Math.max(0, rw) * 14.0 * iaEnv;
+      earR += Math.max(0, -rw) * 14.0 * iaEnv;
     }
     if (ia === 'music_bob') {
-      earL += Math.sin(iaEl * 7.2) * 5.8 * iaEnv;
-      earR += Math.sin(iaEl * 7.2) * 5.8 * iaEnv;
+      earL += Math.sin(iaEl * 7.6) * 7.2 * iaEnv;
+      earR += Math.sin(iaEl * 7.6) * 7.2 * iaEnv;
+    }
+    if (ia === 'look_around') {
+      earL -= Math.max(0, -lookSweepYaw) * 6.5;
+      earR += Math.max(0, lookSweepYaw) * 6.5;
     }
     if (sim.cuteFistMix > 0.05) {
       const cuteWig = Math.sin(t * 8.4) * 3.8 * sim.cuteFistMix;
@@ -3511,21 +5318,23 @@
     }
     const twEl = t - sim.twitchStart;
     const earBounceMul = ornament === 'kitten_bows' ? 1.25 : poise;
-    if (twEl >= 0 && twEl < 0.28) {
+    if (!prefersReducedMotion && twEl >= 0 && twEl < 0.28) {
       const tw = Math.sin((twEl / 0.28) * Math.PI) * 6.2 * earBounceMul;
       if (sim.twitchSide === 'left') earL -= tw; else earR += tw;
     }
-    const earDrift = fbm1D(t * 0.55, 11.4, 2) * 1.8;
+    const earDrift = prefersReducedMotion ? 0 : fbm1D(t * 0.55, 11.4, 2) * 1.8;
     earL += earDrift;
     earR -= earDrift * 0.7;
 
-    const squashY = clamp(1 + sim.squashSpring.pos, 0.86, 1.16);
-    const squashX = 1 / Math.max(0.86, squashY);
+    const slouchSqMod = slouchF * 0.045;
+    const squashY = clamp(1 + sim.squashSpring.pos - slouchSqMod, 0.84, 1.16);
+    const squashX = 1 / Math.max(0.84, squashY);
 
     return {
       t, ov, bs, hs, poise, ornament, sceneMode, catAwayRoaming, walkingIn, entX, entY, entAlpha, neckShiftY,
       iaActive, iaEl, iaP, iaEnv, ia, breath, breathWave, breathPhase, stretchOffsetY, dozeNodY, munchBounce,
       chairY, bodyX, bodyY, headRotDeg, headTx, headTy, earL, earR, squashX, squashY,
+      slouchF, lookSweepYaw, peekTiltEnv, tailReleaseShock,
     };
   }
 
@@ -3546,10 +5355,20 @@
     c.restore();
   }
 
+  const CATCH_STAR_TARGET = [502.5, 148];
   function getCatchStarStagePos(iaP) {
     const p = clamp(iaP, 0, 1);
-    const arc = Math.sin(p * Math.PI);
-    return [344 + Math.cos(p * Math.PI * 1.35) * 64, 232 - arc * 56];
+    const catchP = Number(SHARED_RULES.multiPhaseBeats?.catch_star?.catchP) || 0.54;
+    if (p < catchP) {
+      const u = p / catchP;
+      const bounce = Math.abs(Math.sin(u * Math.PI * 2.0)) * (1 - u) * 32;
+      const x = lerp(246, CATCH_STAR_TARGET[0], easeInOutCubic(u)) + Math.sin(u * Math.PI * 1.6) * 20;
+      const y = Math.max(24, lerp(26, CATCH_STAR_TARGET[1], easeInOutCubic(u)) - bounce);
+      return [x, y];
+    }
+    const u = (p - catchP) / Math.max(0.01, 1 - catchP);
+    const settle = Math.sin(Math.min(1, u * 2.4) * Math.PI) * 10 * (1 - u);
+    return [CATCH_STAR_TARGET[0], CATCH_STAR_TARGET[1] - settle];
   }
 
   function drawStarlightMilkTeaCup(c, cx, cy, sc, t, opts = {}) {
@@ -3630,8 +5449,9 @@
 
   function drawIdleMicroActionProps(c, px, py, sc, uiS, st) {
     const { ia, iaEl, iaP, iaEnv, t, sceneMode, bodyY } = st;
-    const isPerch = st.compactPerch != null ? Boolean(st.compactPerch) : isCompactPerchActive();
-    if (!isPerch && sceneMode === 'comfort' && ia !== 'sip_milk_tea') {
+    const isPerch = Boolean(st.compactPerch);
+    const opaquePoseKey = st.showOpaqueAction ? (sim.activeActionPoseKey || '') : '';
+    if (!isPerch && sceneMode === 'comfort' && ia !== 'sip_milk_tea' && !opaquePoseKey) {
       const basePos = activeGeom.milkTea || [168, 818];
       if (milkTeaProp.isLoaded()) {
         const img = milkTeaProp.img;
@@ -3641,17 +5461,34 @@
         drawStarlightMilkTeaCup(c, px(basePos[0]), py(basePos[1] + bodyY * 0.3), sc * 1.15, t, { held: false });
       }
     }
-    if (isHybridV6Manifest(activeManifest) && ia === 'warm_paws' && iaEnv > 0.02) {
+    if (isHybridV6Manifest(activeManifest) && ia === 'warm_paws' && iaEnv > 0.02 && opaquePoseKey !== 'pose_warm_paws') {
       c.save();
       for (let bi = 0; bi < 3; bi++) {
         const bp = ((iaEl * 0.85 + bi * 0.33 + 0.12) % 1);
-        const bx = px((activeGeom.neckAnchor?.[0] || 496) + Math.sin(t * 3 + bi * 2.1) * 11);
-        const by = py((activeGeom.neckAnchor?.[1] || 408) - 8 - bp * 44);
-        const ba = Math.sin(bp * Math.PI) * 0.86 * iaEnv;
-        c.fillStyle = `rgba(255, 240, 248, ${ba.toFixed(3)})`;
-        c.strokeStyle = `rgba(167, 139, 250, ${(ba * 0.92).toFixed(3)})`;
-        c.lineWidth = Math.max(1.0, 1.35 * sc);
-        c.beginPath(); c.ellipse(bx, by, (10.0 + bp * 6.0) * sc, (6.5 + bp * 4.2) * sc, 0, 0, Math.PI * 2); c.fill(); c.stroke();
+        const bx = px((activeGeom.neckAnchor?.[0] || 496) + 28 + Math.sin(t * 3 + bi * 2.1) * 9);
+        const by = py((activeGeom.neckAnchor?.[1] || 408) - 52 - bp * 38);
+        const ba = Math.sin(bp * Math.PI) * 0.62 * iaEnv;
+        c.fillStyle = `rgba(255, 244, 250, ${ba.toFixed(3)})`;
+        c.strokeStyle = `rgba(167, 139, 250, ${(ba * 0.72).toFixed(3)})`;
+        c.lineWidth = Math.max(0.8, 1.1 * sc);
+        c.beginPath(); c.ellipse(bx, by, (8.0 + bp * 4.5) * sc, (5.2 + bp * 3.0) * sc, 0, 0, Math.PI * 2); c.fill(); c.stroke();
+      }
+      c.restore();
+    } else if (opaquePoseKey === 'pose_warm_paws' && ia === 'warm_paws' && iaEnv > 0.02) {
+      // Soft rising vapor wisps well clear of her mouth and folded paws
+      c.save();
+      c.lineCap = 'round';
+      for (let bi = 0; bi < 2; bi++) {
+        const bp = ((iaEl * 0.75 + bi * 0.5) % 1);
+        const wx = px(572 + bi * 18 + Math.sin(t * 3.2 + bi * 2.0) * 6);
+        const wy = py(296 - bp * 42);
+        const ba = Math.sin(bp * Math.PI) * 0.58 * iaEnv;
+        c.strokeStyle = `rgba(255, 240, 248, ${ba.toFixed(3)})`;
+        c.lineWidth = Math.max(1.2, 2.1 * sc);
+        c.beginPath();
+        c.moveTo(wx, wy + 12 * sc);
+        c.quadraticCurveTo(wx + 7 * sc, wy, wx - 4 * sc, wy - 14 * sc);
+        c.stroke();
       }
       c.restore();
     }
@@ -3659,33 +5496,151 @@
       const sx0 = px(612 + Math.sin(iaEl * 2.8) * 6), sy0 = py(328 + Math.cos(iaEl * 2.2) * 5);
       drawCrystalStar(c, sx0, sy0, 9.5 * sc * (0.7 + 0.3 * iaEnv), iaEl * 2.1, 2, 0.92 * iaEnv);
     }
-    if (ia === 'catch_star') {
-      const [bx0, by0] = getCatchStarStagePos(iaP);
-      const catchPulse = iaP > 0.42 && iaP < 0.72 ? Math.sin(((iaP - 0.42) / 0.30) * Math.PI) : 0;
-      const sx0 = px(bx0), sy0 = py(by0);
-      const rg = c.createRadialGradient(sx0, sy0, 2 * sc, sx0, sy0, (24 + catchPulse * 14) * sc);
-      rg.addColorStop(0, `rgba(253, 224, 71, ${(0.58 * iaEnv).toFixed(3)})`);
-      rg.addColorStop(0.55, `rgba(192, 132, 252, ${(0.28 * iaEnv).toFixed(3)})`);
-      rg.addColorStop(1, 'rgba(56, 189, 248, 0)');
-      c.fillStyle = rg;
-      c.beginPath(); c.arc(sx0, sy0, (24 + catchPulse * 14) * sc, 0, Math.PI * 2); c.fill();
-      for (let ti = 1; ti <= 3; ti++) {
-        const [tx0, ty0] = getCatchStarStagePos(Math.max(0, iaP - ti * 0.045));
-        drawCrystalStar(c, px(tx0), py(ty0), (9 - ti * 1.7) * sc, iaEl * 3.0 + ti, ti % 3, iaEnv * (0.72 - ti * 0.16));
+    if (ia === 'play_tail') {
+      const relP = Number(SHARED_RULES.multiPhaseBeats?.play_tail?.releaseP) || 0.48;
+      if (iaP < relP) {
+        const hx = px(778 + Math.sin(iaEl * 3.0) * 8), hy = py(568 - Math.sin(iaP * Math.PI) * 14);
+        drawHeartSparkle(c, hx, hy, 10.5 * sc * iaEnv, Math.sin(iaEl * 2.5) * 0.14, 0.88 * iaEnv);
+      } else {
+        const rp = clamp((iaP - relP) / Math.max(0.01, 1 - relP), 0, 1);
+        const shock = Math.sin(Math.min(1, rp * 2.8) * Math.PI) * (1 - rp * 0.4);
+        c.save();
+        c.strokeStyle = `rgba(244,114,182,${(0.92 * shock).toFixed(3)})`;
+        c.lineWidth = Math.max(1.8, 3.0 * sc);
+        c.lineCap = 'round';
+        // Cute startled '!' spark near right ear
+        const ex = px(660), ey = py(146 - shock * 12);
+        c.beginPath(); c.moveTo(ex, ey - 22 * sc); c.lineTo(ex, ey + 2 * sc); c.stroke();
+        c.fillStyle = `rgba(251,191,36,${(0.95 * shock).toFixed(3)})`;
+        c.beginPath(); c.arc(ex, ey + 11 * sc, 3.4 * sc, 0, Math.PI * 2); c.fill();
+        // Energetic swoosh arcs around whipping tail
+        c.strokeStyle = `rgba(129,140,248,${(0.72 * iaEnv).toFixed(3)})`;
+        c.lineWidth = Math.max(1.4, 2.2 * sc);
+        for (let ai = 0; ai < 2; ai++) {
+          const angOff = Math.sin(iaEl * 12.0 + ai * 2.1) * 0.35;
+          c.beginPath();
+          c.arc(px(835), py(585), (42 + ai * 18) * sc, -0.7 + angOff, 0.6 + angOff);
+          c.stroke();
+        }
+        c.restore();
+        drawCrystalStar(c, px(866 + Math.sin(iaEl * 14) * 18), py(520 + Math.cos(iaEl * 11) * 16), 9.5 * sc, iaEl * 5.0, 1, 0.94 * iaEnv);
+        drawHeartSparkle(c, px(815 + Math.cos(iaEl * 10) * 20), py(478 - rp * 32), 9.5 * sc, 0.15, 0.85 * (1 - rp * 0.5));
       }
-      drawCrystalStar(c, sx0, sy0, (14 + catchPulse * 5) * sc, iaEl * 3.5, 2, 0.98 * iaEnv);
+    }
+    if (ia === 'catch_star') {
+      const catchP = Number(SHARED_RULES.multiPhaseBeats?.catch_star?.catchP) || 0.54;
+      const [bx0, by0] = getCatchStarStagePos(iaP);
+      const caught = iaP >= catchP;
+      const catchPulse = caught ? Math.sin(clamp((iaP - catchP) / 0.24, 0, 1) * Math.PI) : 0;
+      const sx0 = px(bx0), sy0 = py(by0);
+      if (by0 > -80) {
+        const rg = c.createRadialGradient(sx0, sy0, 2 * sc, sx0, sy0, (28 + catchPulse * 20) * sc);
+        rg.addColorStop(0, `rgba(253, 224, 71, ${(0.64 * Math.max(0.4, iaEnv)).toFixed(3)})`);
+        rg.addColorStop(0.55, `rgba(192, 132, 252, ${(0.32 * Math.max(0.4, iaEnv)).toFixed(3)})`);
+        rg.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        c.fillStyle = rg;
+        c.beginPath(); c.arc(sx0, sy0, (28 + catchPulse * 20) * sc, 0, Math.PI * 2); c.fill();
+        if (!caught) {
+          for (let ti = 1; ti <= 5; ti++) {
+            const [tx0, ty0] = getCatchStarStagePos(Math.max(0, iaP - ti * 0.042));
+            drawCrystalStar(c, px(tx0), py(ty0), (10.5 - ti * 1.45) * sc, iaEl * 3.4 + ti, ti % 3, clamp(1 - ti * 0.16, 0.15, 0.9));
+          }
+        } else {
+          const bp = clamp((iaP - catchP) / 0.34, 0, 1);
+          if (bp < 1) {
+            c.save();
+            c.strokeStyle = `rgba(251,191,36,${((1 - bp) * 0.92).toFixed(3)})`;
+            c.lineWidth = Math.max(1.4, 2.6 * sc * (1 - bp * 0.5));
+            c.beginPath(); c.arc(sx0, sy0, (16 + easeOutCubic(bp) * 58) * sc, 0, Math.PI * 2); c.stroke();
+            c.restore();
+          }
+        }
+        if (strayStarProp.isLoaded()) {
+          const img = strayStarProp.img;
+          const sw0 = (44 + catchPulse * 14) * sc;
+          const sh0 = sw0 * (img.naturalHeight / Math.max(1, img.naturalWidth));
+          c.save();
+          c.translate(sx0, sy0);
+          c.rotate(caught ? Math.sin(iaEl * 5) * 0.12 : iaEl * 2.8);
+          c.drawImage(img, -sw0 * 0.5, -sh0 * 0.5, sw0, sh0);
+          c.restore();
+        } else {
+          drawCrystalStar(c, sx0, sy0, (24 + catchPulse * 7) * sc, caught ? Math.sin(iaEl * 4) * 0.25 : iaEl * 3.8, 2, 1.0);
+        }
+      }
     }
     if (ia === 'count_stars') {
-      const stars = [[646, 194, 0.10, 0], [704, 158, 0.35, 1], [758, 186, 0.58, 2]];
+      const stars = [[646, 194, 0.12, 0], [704, 152, 0.36, 1], [762, 188, 0.60, 2]];
+      const shownPts = [];
       for (const [bx, by, th, pal] of stars) {
         if (iaP < th) continue;
         const pop = smoothStep(clamp((iaP - th) / 0.16, 0, 1)) * iaEnv;
-        drawCrystalStar(c, px(bx), py(by + Math.sin(t * 2.5 + pal) * 4), 19.5 * sc * pop, t * 1.4 + pal, pal, 0.98 * pop);
+        const fx0 = px(bx), fy0 = py(by + Math.sin(t * 2.5 + pal) * 4);
+        shownPts.push([fx0, fy0, pop]);
+        drawCrystalStar(c, fx0, fy0, 19.5 * sc * pop, t * 1.4 + pal, pal, 0.98 * pop);
+      }
+      if (shownPts.length >= 2) {
+        c.save();
+        c.setLineDash([5 * sc, 5 * sc]);
+        c.strokeStyle = `rgba(196,181,253,${(0.75 * iaEnv).toFixed(3)})`;
+        c.lineWidth = Math.max(1.0, 1.8 * sc);
+        c.beginPath();
+        c.moveTo(shownPts[0][0], shownPts[0][1]);
+        for (let i = 1; i < shownPts.length; i++) c.lineTo(shownPts[i][0], shownPts[i][1]);
+        c.stroke();
+        c.restore();
       }
     }
-    if (ia === 'peek_master') {
-      const hx = px(ANCHOR_HEAD[0] + 108), hy = py(ANCHOR_HEAD[1] - 12 - Math.sin(iaP * Math.PI) * 14);
-      drawHeartSparkle(c, hx, hy, 12.5 * sc * iaEnv, Math.sin(iaEl * 4) * 0.18, 0.95 * iaEnv);
+    if (ia === 'ear_radar') {
+      const tips = activeGeom.earTips || [[348, 66], [672, 66]];
+      const activeIdx = Math.sin(iaEl * 9.5) >= 0 ? 0 : 1;
+      const rx0 = px(tips[activeIdx][0]), ry0 = py(tips[activeIdx][1] - 10);
+      c.save();
+      c.lineCap = 'round';
+      for (let ri = 0; ri < 3; ri++) {
+        const rp = ((iaEl * 1.35 + ri * 0.33) % 1);
+        const rad = (14 + rp * 44) * sc;
+        const aAl = (1 - rp) * 0.88 * iaEnv;
+        c.strokeStyle = ri % 2 === 0 ? `rgba(56,189,248,${aAl.toFixed(3)})` : `rgba(251,191,36,${aAl.toFixed(3)})`;
+        c.lineWidth = Math.max(1.4, 2.2 * sc);
+        c.beginPath();
+        c.arc(rx0, ry0, rad, activeIdx === 0 ? Math.PI * 0.85 : -Math.PI * 0.35, activeIdx === 0 ? Math.PI * 1.35 : Math.PI * 0.15);
+        c.stroke();
+      }
+      c.restore();
+    }
+    if (ia === 'peek_master' && iaP >= 0.45 && iaP <= 0.85) {
+      if (isHybridV6Manifest(activeManifest) && !st.showOpaqueAction) {
+        const er = activeGeom.eyeRightCenter || [531.5, 295.5];
+        const rad = activeGeom.eyeRadiiR || [16.5, 13.5];
+        const [wx0, wy0] = st.projHead ? st.projHead(er[0], er[1], 0.24) : er;
+        const ecx = px(wx0), ecy = py(wy0);
+        const rx = rad[0] * 1.18 * sc, ry = rad[1] * 1.24 * sc;
+        c.save();
+        c.translate(ecx, ecy);
+        c.rotate(((st.headRotDeg || 0) * Math.PI) / 180);
+        const lidGrad = c.createRadialGradient(0, -ry * 0.1, 1, 0, 0, rx * 1.1);
+        lidGrad.addColorStop(0, '#fff2ee');
+        lidGrad.addColorStop(0.75, '#fce5dd');
+        lidGrad.addColorStop(1, 'rgba(252,229,221,0)');
+        c.fillStyle = lidGrad;
+        c.beginPath(); c.ellipse(0, 0, rx * 1.12, ry * 1.12, 0, 0, Math.PI * 2); c.fill();
+        c.strokeStyle = '#3b2454';
+        c.lineWidth = Math.max(1.8, 2.7 * sc);
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(-rx * 0.82, ry * 0.22);
+        c.quadraticCurveTo(0, -ry * 0.56, rx * 0.86, ry * 0.12);
+        c.stroke();
+        c.lineWidth = Math.max(1.2, 1.9 * sc);
+        c.beginPath();
+        c.moveTo(rx * 0.72, -ry * 0.04);
+        c.lineTo(rx * 1.02, -ry * 0.28);
+        c.stroke();
+        c.restore();
+      }
+      const hx = px(ANCHOR_HEAD[0] + 108), hy = py(ANCHOR_HEAD[1] - 12 - Math.sin(((iaP - 0.45) / 0.40) * Math.PI) * 14);
+      drawHeartSparkle(c, hx, hy, 12.5 * sc, Math.sin(iaEl * 4) * 0.18, 0.95);
     }
     if (ia === 'music_bob') {
       c.save();
@@ -3767,6 +5722,25 @@
     const dims = resizeCanvas();
     syncDomOverlays(dims);
     if (dims.h > 0) {
+      const quiescent = (isReducedMotionActive() || curFpsCap <= 5) &&
+        !dragging && !sim.throwing && !sim.entranceActive &&
+        sim.roamPhase === 'none' && sim.bugPhase === 'none' && sim.fishPhase === 'none' && sim.goodnightPhase === 'none' &&
+        sim.idleAction === 'none' && (sim.t - (sim.headpatFxStart ?? -10) > 1.85) && (sim.t - (sim.pounceFxStart ?? -10) > 1.1) &&
+        sim.sparkles.length === 0 && sim.keyRipples.length === 0 && sim.keyBubbles.length === 0 &&
+        sim.keyGlows.size === 0 && sim.keyPressAnim.size === 0 && sim.pressedExtended.size === 0 &&
+        (!sim.poseTrans || sim.poseTrans.phase === 'idle') &&
+        (!sim.outfitTrans || sim.outfitTrans.phase === 'idle') &&
+        (!sim.exprTrans || sim.exprTrans.phase === 'idle') &&
+        sim.t >= sim.dizzyUntil && sim.t >= sim.chaseUntil && sim.t >= sim.headpatUntil &&
+        sim.t >= sim.bellyPetUntil && sim.t >= sim.tailPetUntil &&
+        Math.abs(sim.squashSpring.pos) <= 0.005 && Math.abs(sim.squashSpring.vel) <= 0.02;
+      const renderSig = quiescent
+        ? `${dims.w}x${dims.h}|${atlasLoaded ? 1 : 0}|${state.outfit}|${activeThemeMode}|${state.squeezed ? 1 : 0}|${state.framing}|${state.keyHudMode}|${state.showKeyHeatmap ? 1 : 0}|${isReducedMotionActive() ? 1 : 0}|${sim.currentV6BaseExpr || ''}|${Math.round(sim.lookX * 40)}:${Math.round(sim.lookY * 40)}|${sim.happyMix.toFixed(2)}:${sim.blinkSmoothMix.toFixed(2)}:${sim.cozyMix.toFixed(2)}|${sim.goodnightAlpha.toFixed(2)}|${sim.mouseGrabActive ? 1 : 0}|${stSceneSigSafe()}`
+        : '';
+      if (quiescent && !frameDirty && renderSig === lastFrameRenderSig) return;
+      lastFrameRenderSig = renderSig;
+      frameDirty = false;
+
       const dpr = fxCanvas.width / Math.max(1, dims.w);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.imageSmoothingEnabled = true;
@@ -3775,17 +5749,17 @@
       ctx.save();
       ctx.globalAlpha = clamp(sim.goodnightAlpha, 0, 1);
 
-      const compactPerch = isCompactPerchActive();
-      const catAwayRoaming = sim.roamPhase !== 'none';
+      const compactPerch = false;
+      const catAwayRoaming = sim.roamPhase !== 'none' && sim.roamVisibleSwapped;
       const walkingIn = sim.catVisible && !catAwayRoaming && (Math.abs(sim.entranceOffsetX) > 1.5 || sim.entranceAlpha < 0.99);
       const useGlStage = Boolean(glRig && atlasLoaded && !state.squeezed && sim.catVisible && !walkingIn && !catAwayRoaming);
 
       if (state.squeezed) {
-        glCanvas.style.display = 'none';
+        setGlCanvasDisplay('none');
         reachCanvas.style.display = 'none';
         drawSqueezedPeek(ctx, dims);
       } else if (useGlStage) {
-        glCanvas.style.display = 'block';
+        setGlCanvasDisplay('block');
         const st = getStageRigScalars();
         const cam = getCameraProj(dims.w, dims.stageH);
         const sw = dims.w, sh = dims.stageH;
@@ -3812,20 +5786,30 @@
         const gMask = getIdleGestureArmMask(st.ia, activeGestureEnv, compactPerch);
 
         const idleGestureEnv = st.ia !== 'none' ? st.iaEnv : 0;
-        const keyReachParams = getTypingCenterReachParams();
-        const leftTypingBusy = sim.leftDown || (sim.t - sim.leftTypingBusyAt < 0.35);
+        const smallSimp = isSmallScaleSimplified();
+        const floatBobY = (smallSimp && !isReducedMotionActive()) ? Math.sin(st.t * 1.8) * 3.5 : 0;
+        const keyReachParams = smallSimp ? { activeKeyDxL: 0, centerReachL: 0, activeKeyDxR: 0, centerReachR: 0 } : getTypingCenterReachParams();
+        const leftTypingBusy = smallSimp ? false : (sim.leftDown || (sim.t - sim.leftTypingBusyAt < 0.35));
+        const pounceEl = st.t - (sim.pounceFxStart ?? -10);
+        const pounceOn = pounceEl >= 0 && pounceEl < 1.05;
+        const pounceDir = sim.pounceSide === 'right' ? 1 : -1;
+        const pounceEnv = pounceOn ? Math.pow(Math.sin(clamp(pounceEl / 1.05, 0, 1) * Math.PI), 0.55) : 0;
+        const pounceLeanDeg = pounceOn ? pounceDir * 9.5 * pounceEnv : 0;
+        const pounceShiftX = pounceOn ? pounceDir * 68 * pounceEnv : 0;
         glRig.setExternalParams({
           t: st.t,
-          reduceMotion: false,
+          reduceMotion: isReducedMotionActive(),
           compactPerch,
-          simplifyProps: isSmallScaleSimplified(),
-          useArticulatedHands: !isV6 && !state.squeezed && !compactPerch && sim.cuteFistMix < 0.35,
-          mouseGrabMix: isV6 ? clamp(sim.mouseGrabMix || 0, 0, 1) : 0,
-          mouseWaveDx: sim.mouseWaveDx || 0,
-          mouseWaveDy: sim.mouseWaveDy || 0,
-          mouseWaveTilt: sim.mouseWaveTilt || 0,
-          mouseClickPulse: sim.mouseClickPulse || 0,
+          simplifyProps: smallSimp,
+          useArticulatedHands: !isV6 && !state.squeezed && !compactPerch && !smallSimp && !sim.cuteFistsActive,
+          mouseGrabMix: (isV6 && !smallSimp && !pounceOn) ? clamp(sim.mouseGrabMix || 0, 0, 1) : 0,
+          mouseGrabActive: (isV6 && !smallSimp && !pounceOn) ? Boolean(sim.mouseGrabActive) : false,
+          mouseWaveDx: smallSimp ? 0 : (sim.mouseWaveDx || 0),
+          mouseWaveDy: smallSimp ? 0 : (sim.mouseWaveDy || 0),
+          mouseWaveTilt: smallSimp ? 0 : (sim.mouseWaveTilt || 0),
+          mouseClickPulse: smallSimp ? 0 : (sim.mouseClickPulse || 0),
           leftTypingBusy,
+          activeBaseExpr: isV6 ? sim.currentV6BaseExpr : undefined,
           activeKeyDxL: keyReachParams.activeKeyDxL,
           activeKeyDxR: keyReachParams.activeKeyDxR,
           centerReachL: keyReachParams.centerReachL,
@@ -3833,9 +5817,9 @@
           camera: { cx: cam.cx, cy: cam.cy, normZoomX: cam.zoomX, normZoomY: cam.zoomY, scale: cam.zoomY },
           lookX: sim.lookX,
           lookY: sim.lookY,
-          ParamAngleX: clamp(sim.lookX * 14 + (st.ia === 'look_around' ? Math.sin(st.iaP * Math.PI * 2) * 10 * st.iaEnv : 0) + reachLeanDx * 4.5, -18, 18),
+          ParamAngleX: clamp(sim.lookX * 14 + (st.ia === 'look_around' ? (st.lookSweepYaw || 0) * 14 : 0) + reachLeanDx * 4.5 + pounceDir * pounceEnv * 18.0, -18, 18),
           ParamAngleY: clamp(-sim.lookY * 10 - (st.ia === 'count_stars' ? -9 * st.iaEnv : 0) - reachLeanDy * 3.5, -14, 14),
-          ParamAngleZ: clamp(st.headRotDeg + reachAngleZ, -9.5, 9.5),
+          ParamAngleZ: clamp(st.headRotDeg + reachAngleZ + pounceLeanDeg, -14.0, 14.0),
           ParamEyeLOpen: sim.eyeOpenL,
           ParamEyeROpen: sim.eyeOpenR,
           ParamEyeBallX: sim.lookX,
@@ -3851,32 +5835,36 @@
           ParamSmile: sim.happyMix,
           happyMix: sim.happyMix,
           blinkMix: sim.blinkSmoothMix,
-          winkR: st.ia === 'peek_master' ? 0.90 * st.iaEnv : 0,
+          winkR: (st.ia === 'peek_master' && st.iaP >= 0.45 && st.iaP <= 0.85) ? 0.95 : 0,
           cozyMix: sim.cozyMix,
-          typingMix: sim.typingPostureMix,
+          typingMix: (smallSimp || pounceOn) ? 0 : sim.typingPostureMix,
           cuteFistsMix: sim.cuteFistMix,
+          cuteFistsActive: Boolean(sim.cuteFistsActive),
           idleAction: st.ia,
           idleActionProgress: st.iaP,
           idleGestureEnv,
           sceneMode: st.sceneMode,
-          chaseActive: st.t < sim.chaseUntil && st.t >= sim.dizzyUntil,
-          reachMix: sim.reachArmMix,
+          chaseActive: (st.t < sim.chaseUntil && st.t >= sim.dizzyUntil) || pounceOn,
+          reachMix: (smallSimp || pounceOn) ? 0 : sim.reachArmMix,
           reachGrabCurl: sim.reachGrabCurl || 0,
           clawSlashSide: chaseSide,
           cursorTargetBx: sim.cursorTargetBx ?? 512,
           cursorTargetBy: sim.cursorTargetBy ?? 360,
           deskCutY: activeGeom.deskCutY,
+          hairGeometry: activeGeom.hairGeometry || null,
           breathWave: st.breathWave,
           breathPhase: st.breathPhase,
           bodyScale: st.bs,
           headScale: st.hs,
           hipAnchor: HIP_ANCHOR,
           neckAnchor: NECK_ANCHOR,
-          headTx: clamp(st.headTx + reachHeadTx, -7.5, 7.5),
+          bodyTx: pounceShiftX,
+          bodyTy: floatBobY + (pounceOn ? -18 * pounceEnv : 0),
+          headTx: clamp(st.headTx + reachHeadTx + pounceDir * pounceEnv * 7.5, -9.5, 9.5),
           headTy: clamp(st.headTy + reachHeadTy, -5.0, 7.0),
           earLRotDeg: st.earL,
           earRRotDeg: st.earR,
-          chairBouncePos: sim.sitBounceSpring.pos,
+          chairBouncePos: smallSimp ? 0 : sim.sitBounceSpring.pos,
           hairBackSpring: sim.hairBackSpring.pos,
           hairFrontSpring: sim.hairFrontSpring.pos,
           lockLSpring: sim.lockLSpring.pos,
@@ -3888,33 +5876,114 @@
           squashX: st.squashX,
           squashY: st.squashY,
           tailChain: sim.tailChain,
-          arms: {
-            left: { ...sim.arms.left, reachMix: leftReachW, idleGestureEnv, alpha: isV6 ? fistHide : fistHide * (1 - gMask.left), reachDeg: leftReachDeg },
-            right: { ...sim.arms.right, reachMix: rightReachW, idleGestureEnv, alpha: isV6 ? fistHide : fistHide * (1 - gMask.right), reachDeg: rightReachDeg },
+          arms: smallSimp
+            ? {
+                left: { targetX: 342, targetY: 668, wristDeg: 0, tapMix: 0, tapPulse: 0, reachMix: 0, idleGestureEnv: 0, alpha: fistHide },
+                right: { targetX: 682, targetY: 668, wristDeg: 0, tapMix: 0, tapPulse: 0, reachMix: 0, idleGestureEnv: 0, alpha: fistHide },
+              }
+            : {
+                left: { ...sim.arms.left, tapDepth: sim.leftTapSmooth, reachMix: pounceOn ? 0 : leftReachW, idleGestureEnv, alpha: isV6 ? fistHide : fistHide * (1 - gMask.left), reachDeg: leftReachDeg },
+                right: { ...sim.arms.right, tapDepth: sim.rightTapSmooth, reachMix: pounceOn ? 0 : rightReachW, idleGestureEnv, alpha: isV6 ? fistHide : fistHide * (1 - gMask.right), reachDeg: rightReachDeg },
+              },
+          leftDown: smallSimp ? false : sim.leftDown,
+          rightDown: smallSimp ? false : sim.rightDown,
+          leftTapPulse: smallSimp ? 0 : sim.leftTapPulse,
+          rightTapPulse: smallSimp ? 0 : sim.rightTapPulse,
+          fingers: smallSimp ? null : {
+            left: sim.fingers.left.map((f) => ({ x: f.x, y: f.y, press: f.press, impulse: f.impulse, active: Boolean(f.active) })),
+            right: sim.fingers.right.map((f) => ({ x: f.x, y: f.y, press: f.press, impulse: f.impulse, active: Boolean(f.active) })),
           },
-          leftDown: sim.leftDown,
-          rightDown: sim.rightDown,
-          leftTapPulse: sim.leftTapPulse,
-          rightTapPulse: sim.rightTapPulse,
           catAlpha: clamp(sim.goodnightAlpha, 0, 1),
           headpatActive: st.t < sim.headpatUntil,
           showOrbitStars: false,
         });
-        const kbDrop = Math.max(sim.leftTapPulse, sim.rightTapPulse) * 1.65;
+        const kbDrop = Math.max(sim.leftTapPulse, sim.rightTapPulse) * 0.65;
         if (isV6 && glRig.setKeyboardOverlay) {
           syncDeskKeyboardOverlayLayer(compactPerch, kbDrop);
         }
-        glRig.render(st.t, sim.lastDt, false);
+        glRig.render(st.t, sim.lastDt, isReducedMotionActive());
+
+        const actionRec = (sim.activeActionPoseKey && sim.actionPoseMix >= 0.50 && !compactPerch && !smallSimp && !pounceOn)
+          ? getActionFrameImg(state.outfit, sim.activeActionPoseKey)
+          : null;
+        const showOpaqueAction = Boolean(actionRec);
+        const poseClear = !showOpaqueAction;
+        const pt = sim.poseTrans || {};
+        const ot = sim.outfitTrans || {};
+        const roamAnt = (sim.roamPhase === 'stand_walk_out' && !sim.roamVisibleSwapped && sim.roamPlan)
+          ? clamp((sim.roamElapsed / Math.max(0.01, sim.roamPlan.t1)) / 0.25, 0, 1)
+          : 0;
+        // Keep the rigid desk, keyboard, mouse, and chair strictly level (0°).
+        // Head/body tilt, slouch droop, and wiggle animate inside Gemini-chan's ArtMesh rig only.
+        const tDx = ((pt.offsetX || 0) + (pounceOn ? pounceDir * 14 * pounceEnv : 0)) * sx;
+        const tDy = ((pt.offsetY || 0) + roamAnt * 6 + (pounceOn ? -6 * pounceEnv : 0)) * sy;
+        const tRot = 0;
+        const tSqX = (pt.sqX || 1) * (ot.sqX || 1) * (1 + roamAnt * 0.08);
+        const tSqY = (pt.sqY || 1) * (ot.sqY || 1) * (1 - roamAnt * 0.10);
+        if (showOpaqueAction) {
+          if (glCanvas.style.opacity !== '0') glCanvas.style.opacity = '0';
+          if (glCanvas.style.transform) glCanvas.style.transform = '';
+          syncGlFallbackStyle();
+        } else if (smallSimp) {
+          // Soft floating ellipse shadow beneath desk-free small-scale bust cameo
+          const shX = px(500), shY = py(612);
+          const sg = ctx.createRadialGradient(shX, shY, 2, shX, shY, 158 * sc);
+          sg.addColorStop(0, 'rgba(99, 102, 241, 0.14)');
+          sg.addColorStop(0.55, 'rgba(139, 92, 246, 0.06)');
+          sg.addColorStop(1, 'rgba(99, 102, 241, 0)');
+          ctx.fillStyle = sg;
+          ctx.beginPath(); ctx.ellipse(shX, shY, 158 * sc, 24 * sc, 0, 0, Math.PI * 2); ctx.fill();
+        }
+        if (showOpaqueAction) {
+          const breathSq = 1 + Math.sin(st.breathPhase || 0) * 0.0025;
+          const poseDrawScale = sim.activeActionPoseKey === 'pose_stretch_yawn'
+            ? 0.90
+            : (Number(actionRec.meta?.drawScale) || 1.0);
+          const poseAnchorY = sim.activeActionPoseKey === 'pose_stretch_yawn' ? 842 : 770;
+          ctx.save();
+          const activeDeskProp = getActiveDeskTableProp();
+          if (activeDeskProp?.isLoaded()) {
+            ctx.drawImage(activeDeskProp.img, px(42), py(718), 940 * sx, 255 * sy);
+          }
+          if (deskMouseProp.isLoaded()) {
+            const [mx0, my0] = activeGeom.deskMouse || [878, 804];
+            const mImg = deskMouseProp.img;
+            const mw = 60 * sc;
+            const mh = mw * (mImg.naturalHeight / Math.max(1, mImg.naturalWidth)) * 0.92;
+            ctx.save();
+            ctx.translate(px(mx0), py(my0));
+            ctx.rotate(0.04);
+            ctx.fillStyle = 'rgba(49, 46, 129, 0.20)';
+            ctx.beginPath(); ctx.ellipse(2 * sc, 4 * sc, mw * 0.44, mh * 0.42, 0, 0, Math.PI * 2); ctx.fill();
+            ctx.drawImage(mImg, -mw * 0.5, -mh * 0.5, mw, mh);
+            ctx.restore();
+          }
+          const ax = px(504), ay = py(poseAnchorY);
+          ctx.translate(ax + tDx, ay + tDy);
+          ctx.scale(st.squashX * breathSq * tSqX * poseDrawScale, (st.squashY / breathSq) * tSqY * poseDrawScale);
+          ctx.translate(-ax, -ay);
+          ctx.drawImage(actionRec.img, px(0), py(0), 1024 * sx, 1024 * sy);
+          ctx.restore();
+        } else {
+          if (glCanvas.style.opacity !== '1') glCanvas.style.opacity = '1';
+          const needsXf = Math.abs(tDx) > 0.1 || Math.abs(tDy) > 0.1 || Math.abs(tSqX - 1) > 0.002 || Math.abs(tSqY - 1) > 0.002;
+          const nextXf = needsXf
+            ? `translate(${tDx.toFixed(1)}px, ${tDy.toFixed(1)}px) scale(${tSqX.toFixed(3)}, ${tSqY.toFixed(3)})`
+            : '';
+          if (glCanvas.style.transformOrigin !== '50% 75%') glCanvas.style.transformOrigin = '50% 75%';
+          if (glCanvas.style.transform !== nextXf) glCanvas.style.transform = nextXf;
+          syncGlFallbackStyle();
+        }
 
         const armJoints = glRig.getArmJoints ? glRig.getArmJoints() : null;
         if (compactPerch) {
           drawCompactPerchShadow(ctx, px, py, sc, st.squashX, st.t);
-        } else {
-          if (!isV6 && state.keyHudMode === 'desk') drawDeskKeyboardOverlay(ctx, px, py, sc, kbDrop);
-          drawDeskMouseAccessory(ctx, px, py, sc, kbDrop, st.t);
+        } else if (poseClear) {
+          if (!isV6 && !smallSimp && state.keyHudMode === 'desk') drawDeskKeyboardOverlay(ctx, px, py, sc, kbDrop);
+          if (!smallSimp) drawDeskMouseAccessory(ctx, px, py, sc, kbDrop, st.t);
         }
         const wipeHide = st.ia === 'wipe_keyboard' ? clamp(1 - activeGestureEnv, 0, 1) : 1;
-        if (armJoints && !compactPerch && sim.cuteFistMix < 0.35) {
+        if (armJoints && !compactPerch && !showOpaqueAction && sim.cuteFistMix < 0.35) {
           const lDeskA = armJoints.L ? armJoints.L.alpha * (isV6 ? (1 - gMask.left) * (1 - leftReachW) * wipeHide : 1) : 0;
           const rDeskA = armJoints.R ? armJoints.R.alpha * (isV6 ? (1 - gMask.right) * (1 - rightReachW) * wipeHide : 1) : 0;
           if (lDeskA > 0.03) {
@@ -3933,10 +6002,10 @@
           }
         }
         const hasIdleGestureHand = gMask.left > 0.02 || gMask.right > 0.02 || (isV6 && st.ia === 'wipe_keyboard' && activeGestureEnv > 0.02);
-        if (hasIdleGestureHand && !compactPerch && sim.cuteFistMix < 0.35 && sim.reachArmMix < 0.15) {
+        if (hasIdleGestureHand && !compactPerch && !showOpaqueAction && sim.cuteFistMix < 0.35 && sim.reachArmMix < 0.15) {
           drawIdleGestureArms(ctx, px, py, sc, st, armJoints, gMask, activeGestureEnv);
         }
-        if (!compactPerch && sim.reachArmMix > 0.01 && sim.cuteFistMix < 0.35 && (isV6 || armJoints)) {
+        if (!compactPerch && !pounceOn && sim.reachArmMix > 0.01 && sim.cuteFistMix < 0.35 && (isV6 || armJoints)) {
           reachCanvas.style.display = 'block';
           drawExtendedGraspArm(reachCtx, dims, px, py, sc, st, armJoints, chaseSide);
         } else {
@@ -3956,8 +6025,8 @@
           ? (bx, by, z = 0.24) => glRig.projectHeadPoint(bx, by, z)
           : (bx, by) => [bx, by];
 
-        withBodyOverlay(() => drawAgeOrnamentBody(ctx, px, py, sc, state.scale, st.ornament, st.bodyY, st.t));
-        if (st.ia === 'ear_radar') {
+        if (poseClear) withBodyOverlay(() => drawAgeOrnamentBody(ctx, px, py, sc, state.scale, st.ornament, st.bodyY, st.t));
+        if (poseClear && st.ia === 'ear_radar') {
           const tips = activeGeom.earTips || [[348, 66], [672, 66]];
           const activeIdx = Math.sin(st.iaEl * 9.5) >= 0 ? 0 : 1;
           const activeTip = tips[activeIdx];
@@ -3980,7 +6049,7 @@
           }
           ctx.restore();
         }
-        if (st.sceneMode === 'turbo') {
+        if (poseClear && st.sceneMode === 'turbo') {
           const tips = activeGeom.earTips || [[395, 138], [593, 139]];
           for (const [idx, pt, col, pal] of [[0, tips[0], 'rgba(56,189,248,.32)', 0], [1, tips[1], 'rgba(244,114,182,.32)', 1]]) {
             const pulse = 0.78 + 0.22 * Math.sin(st.t * 7.2 + idx * 1.4);
@@ -3992,11 +6061,11 @@
             drawCrystalStar(ctx, px(swx), py(swy), 5.4 * sc * (0.85 + 0.15 * pulse), st.t * 1.4, pal, 0.76 * pulse);
           }
         }
-        if (st.t < sim.chaseUntil && st.t >= sim.dizzyUntil) drawStarryChaseEyes(ctx, px, py, sx, sy, sc, st.t, projHead);
-        if (st.t < sim.dizzyUntil) drawDizzySpirals(ctx, px, py, sx, sy, sc, st.t, projHead);
-        drawAgeOrnamentHead(ctx, px, py, sc, st.ornament, st.t, projHead);
+        if (poseClear && st.t < sim.chaseUntil && st.t >= sim.dizzyUntil) drawStarryChaseEyes(ctx, px, py, sx, sy, sc, st.t, projHead);
+        if (poseClear && st.t < sim.dizzyUntil) drawDizzySpirals(ctx, px, py, sx, sy, sc, st.t, projHead);
+        if (poseClear) drawAgeOrnamentHead(ctx, px, py, sc, st.ornament, st.t, projHead);
 
-        const isNightSleepVisual = st.sceneMode === 'night' && st.t >= sim.dizzyUntil && st.t >= sim.chaseUntil && st.t >= sim.happyUntil && sim.cuteFistMix < 0.1 && sim.bugPhase === 'none' && sim.fishPhase === 'none' && st.t - sim.lastActivityAt >= 8;
+        const isNightSleepVisual = poseClear && st.sceneMode === 'night' && st.t >= sim.dizzyUntil && st.t >= sim.chaseUntil && st.t >= sim.happyUntil && sim.cuteFistMix < 0.1 && sim.bugPhase === 'none' && sim.fishPhase === 'none' && st.t - sim.lastActivityAt >= 8;
         if (isNightSleepVisual) {
           const [sx0, sy0] = activeGeom.sleepCap || [595, 132];
           const [wcx, wcy] = projHead(sx0, sy0, 0.24);
@@ -4018,7 +6087,7 @@
           ctx.restore();
         }
 
-        if (sim.cuteFistMix > 0.02) {
+        if (poseClear && sim.cuteFistMix > 0.02) {
           withBodyOverlay(() => {
             if (!isV6) drawCuteFistHands(ctx, px, py, sc, st.bodyY, sim.cuteFistMix, st.t);
             for (const [hx0, hy0, off] of [[340, 376, 0], [652, 376, 1.8]]) {
@@ -4029,18 +6098,23 @@
           });
         }
 
-        drawIdleMicroActionProps(ctx, px, py, sc, state.scale, st);
-        if (sim.bugPhase === 'spot' || sim.bugPhase === 'slap') drawBugSwatGraphic(ctx, px, py, state.scale, kbDrop, st.t);
-        if (sim.fishPhase !== 'none') drawStarlightFishFeast(ctx, px, py, sx, sy, sc, st.t);
+        drawIdleMicroActionProps(ctx, px, py, sc, state.scale, { ...st, showOpaqueAction, projHead });
+        drawSceneAmbience(ctx, px, py, sc, st.t, st.sceneMode, projHead);
+        if (poseClear && (sim.bugPhase === 'spot' || sim.bugPhase === 'slap')) drawBugSwatGraphic(ctx, px, py, state.scale, kbDrop, st.t);
+        if (sim.fishPhase !== 'none') {
+          drawFishFeastEnhancer(ctx, px, py, sc, st.t);
+        }
+        drawHeadpatFeedback(ctx, px, py, sc, st.t, projHead);
+        drawPounceTrail(ctx, px, py, sc, st.t);
         drawOrbitStarsAndSparkles(ctx, px, py, sw, sh, sc, st.t);
         if (sim.goodnightPhase !== 'none' && sim.goodnightPhase !== 'done') drawGoodnightLantern(ctx, px, py, state.scale, st.t);
       } else if (atlasLoaded) {
         reachCanvas.style.display = 'none';
-        glCanvas.style.display = 'none';
+        setGlCanvasDisplay('none');
         drawCharacterStage(ctx, dims);
       } else {
         reachCanvas.style.display = 'none';
-        glCanvas.style.display = 'none';
+        setGlCanvasDisplay('none');
       }
       ctx.restore();
     } else {
@@ -4051,6 +6125,323 @@
     }
   }
 
+  function stSceneSigSafe() {
+    return (isOwnerMachine === true && sim.debugPreview?.active && sim.debugPreview.forceScene)
+      ? sim.debugPreview.forceScene
+      : (state.sceneOverride !== 'auto' ? state.sceneOverride : sim.activeScene);
+  }
+  function drawSceneAmbience(c, px, py, sc, t, sceneMode, projHead = null) {
+    c.save();
+    if (sceneMode === 'academic') {
+      // Subtle focus geometric ring & floating glass prism glint
+      const ax = px(208), ay = py(212 + Math.sin(t * 1.4) * 5);
+      c.strokeStyle = 'rgba(56, 189, 248, 0.56)';
+      c.lineWidth = Math.max(1.2, 2.0 * sc);
+      c.beginPath(); c.arc(ax, ay, 24 * sc, 0, Math.PI * 2); c.stroke();
+      c.strokeStyle = 'rgba(99, 102, 241, 0.52)';
+      c.setLineDash([4 * sc, 4 * sc]);
+      c.beginPath(); c.arc(ax, ay, 31 * sc, t * 0.4, t * 0.4 + Math.PI * 1.4); c.stroke();
+      c.setLineDash([]);
+      // Crisp tiny diamond lens accent
+      c.fillStyle = 'rgba(224, 242, 254, 0.72)';
+      c.beginPath();
+      c.moveTo(ax, ay - 12 * sc); c.lineTo(ax + 12 * sc, ay); c.lineTo(ax, ay + 12 * sc); c.lineTo(ax - 12 * sc, ay);
+      c.closePath(); c.fill(); c.stroke();
+    } else if (sceneMode === 'turbo') {
+      // Soft drifting crystal-star speed glints framing both shoulders (no crude straight-line dashes)
+      const off = (t * 2.2) % 1;
+      for (const [bx, by, sgn, idx] of [[186, 260, -1, 0], [834, 250, 1, 1], [164, 340, -1, 2], [856, 330, 1, 0]]) {
+        const p = (off + idx * 0.31) % 1;
+        drawCrystalStar(c, px(bx + sgn * p * 26), py(by - p * 12), (9.0 + Math.sin(p * Math.PI) * 5.0) * sc, t * 2.2 + idx, idx, Math.sin(p * Math.PI) * 0.85);
+      }
+    } else if (sceneMode === 'night') {
+      // Cozy crescent moon glow in upper-left sky corner
+      const mx = px(208), my = py(174 + Math.sin(t * 1.1) * 4);
+      const rg = c.createRadialGradient(mx, my, 2, mx, my, 42 * sc);
+      rg.addColorStop(0, 'rgba(253, 224, 71, 0.42)');
+      rg.addColorStop(0.6, 'rgba(129, 140, 248, 0.16)');
+      rg.addColorStop(1, 'rgba(129, 140, 248, 0)');
+      c.fillStyle = rg; c.beginPath(); c.arc(mx, my, 42 * sc, 0, Math.PI * 2); c.fill();
+      c.fillStyle = '#fde68a'; c.strokeStyle = '#a78bfa'; c.lineWidth = Math.max(1.0, 1.5 * sc);
+      c.beginPath(); c.arc(mx, my, 17 * sc, 0.25 * Math.PI, 1.75 * Math.PI, false);
+      c.arc(mx + 8 * sc, my - 2 * sc, 13 * sc, 1.65 * Math.PI, 0.35 * Math.PI, true);
+      c.closePath(); c.fill(); c.stroke();
+      drawCrystalStar(c, px(244), py(146), 8 * sc, t * 0.8, 2, 0.9);
+      drawCrystalStar(c, px(176), py(212), 6 * sc, -t * 0.6, 0, 0.82);
+    } else if (sceneMode === 'comfort') {
+      // Warm peach-amber comfort aura + rising steam wisps
+      const cx0 = px(512), cy0 = py(450);
+      const cg = c.createRadialGradient(cx0, cy0, 10 * sc, cx0, cy0, 280 * sc);
+      cg.addColorStop(0, 'rgba(253, 230, 138, 0.14)');
+      cg.addColorStop(0.6, 'rgba(251, 146, 60, 0.08)');
+      cg.addColorStop(1, 'rgba(251, 146, 60, 0)');
+      c.fillStyle = cg; c.beginPath(); c.arc(cx0, cy0, 280 * sc, 0, Math.PI * 2); c.fill();
+      const basePos = activeGeom.milkTea || [168, 818];
+      c.strokeStyle = 'rgba(255, 245, 235, 0.72)';
+      c.lineWidth = Math.max(1.1, 1.8 * sc);
+      c.lineCap = 'round';
+      for (let i = 0; i < 2; i++) {
+        const p = (t * 0.55 + i * 0.5) % 1;
+        const sx0 = px(basePos[0] - 6 + i * 12 + Math.sin(t * 2.5 + i) * 5);
+        const sy0 = py(basePos[1] - 42 - p * 36);
+        c.globalAlpha = Math.sin(p * Math.PI) * 0.72;
+        c.beginPath(); c.moveTo(sx0, sy0 + 8 * sc); c.quadraticCurveTo(sx0 + 6 * sc, sy0, sx0 - 4 * sc, sy0 - 10 * sc); c.stroke();
+      }
+    } else {
+      // Casual: gentle pastel drifting starlight bubbles
+      for (const [bx, by, br, ph] of [[218, 250, 9, 0.2], [798, 232, 7.5, 1.7], [826, 368, 5.5, 3.1]]) {
+        const fx = px(bx + Math.sin(t * 1.1 + ph) * 6);
+        const fy = py(by + Math.cos(t * 0.9 + ph) * 8);
+        c.fillStyle = 'rgba(224, 231, 255, 0.34)';
+        c.strokeStyle = 'rgba(167, 139, 250, 0.42)';
+        c.lineWidth = Math.max(0.8, 1.2 * sc);
+        c.beginPath(); c.arc(fx, fy, br * sc, 0, Math.PI * 2); c.fill(); c.stroke();
+      }
+    }
+    c.restore();
+  }
+  function drawHeadpatFeedback(c, px, py, sc, t, projHead = null) {
+    const el = t - (sim.headpatFxStart ?? -10);
+    if (el < 0 || el >= 1.8) return;
+    const u = clamp(el / 1.8, 0, 1);
+    const al = Math.pow(Math.sin(u * Math.PI), 0.55) * 0.98;
+    const hs = Math.max(0.75, state.scale || 1);
+    const crown = activeGeom.starRingCenter || activeGeom.starCrown || [500, 126];
+    const [wx, wy] = projHead ? projHead(crown[0] + 10, crown[1] + 18, 0.24) : [crown[0] + 10, crown[1] + 18];
+    const hx = px(wx + Math.sin(el * 5.2) * 8);
+    const hy = Math.max(22 * hs, py(wy));
+    c.save();
+    c.globalAlpha *= al;
+    // Headpat feedback uses Q-elastic squash bounce + bangs/ahoge spring sway with generated fx-heart & fx-sparkle sprites (zero drawn hand silhouette).
+    const heartSlots = [[-54 * hs, 14 * hs, 19], [0, -14 * hs, 24], [52 * hs, 12 * hs, 19]];
+    for (let i = 0; i < heartSlots.length; i++) {
+      const pu = clamp((el - i * 0.08) / 1.45, 0, 1);
+      if (pu <= 0) continue;
+      const hxH = hx + heartSlots[i][0] + Math.sin(el * 4.6 + i * 2.1) * 5.0 * hs;
+      const hyH = Math.max(14 * hs, hy + heartSlots[i][1] - pu * 24 * hs);
+      const pop = smoothStep(clamp(pu / 0.18, 0, 1));
+      drawHeartSparkle(c, hxH, hyH, heartSlots[i][2] * sc * (0.78 + pop * 0.34), Math.sin(el * 4.2 + i) * 0.18, (1 - pu * 0.65) * 0.98);
+    }
+    const starSlots = [[-82 * hs, 4 * hs, 13, 0], [-28 * hs, -28 * hs, 11, 2], [32 * hs, -24 * hs, 12, 1], [80 * hs, 6 * hs, 13, 2]];
+    for (let i = 0; i < starSlots.length; i++) {
+      const pu = clamp((el - i * 0.06) / 1.3, 0, 1);
+      if (pu <= 0) continue;
+      const tw = 0.72 + 0.28 * Math.sin(t * 7.5 + i * 1.9);
+      const sxH = hx + starSlots[i][0] + Math.cos(el * 3.4 + i) * 4 * hs;
+      const syH = Math.max(12 * hs, hy + starSlots[i][1] - pu * 18 * hs);
+      drawCrystalStar(c, sxH, syH, starSlots[i][2] * sc * tw, t * 2.2 + i, starSlots[i][3], (1 - pu * 0.7) * 0.96);
+    }
+    c.restore();
+  }
+  function drawPounceTrail(c, px, py, sc, t) {
+    const el = t - (sim.pounceFxStart ?? -10);
+    if (el < 0 || el >= 1.05) return;
+    const u = clamp(el / 1.05, 0, 1);
+    const al = Math.pow(1 - u, 0.65) * 0.96;
+    const isRight = sim.pounceSide === 'right';
+    const x0 = px(isRight ? 700 : 326), y0 = py(454);
+    const x1 = px(isRight ? 906 : 112), y1 = py(298);
+    const sampleArc = (p) => {
+      const k = easeOutCubic(clamp(p, 0, 1));
+      const cxM = (x0 + x1) * 0.5, cyM = (y0 + y1) * 0.5 - 46 * sc;
+      const inv = 1 - k;
+      return [
+        inv * inv * x0 + 2 * inv * k * cxM + k * k * x1,
+        inv * inv * y0 + 2 * inv * k * cyM + k * k * y1,
+      ];
+    };
+    c.save();
+    c.globalAlpha *= al;
+    const leadP = clamp(u * 1.35, 0, 1);
+    if (fxPouncePawProp.isLoaded()) {
+      const pImg = fxPouncePawProp.img;
+      const aspect = pImg.naturalHeight / Math.max(1, pImg.naturalWidth);
+      // One subtle fading motion afterimage + crisp full-size fx-pounce-paw.webp slash wave (paw points top-right unflipped)
+      for (const [lag, fade, mul] of [[0.16, 0.24, 0.90], [0, 1.0, 1.0]]) {
+        const tp = clamp(leadP - lag, 0, 1);
+        const [ax, ay] = sampleArc(tp);
+        const pw = 196 * sc * mul * (1.08 - u * 0.14);
+        const ph = pw * aspect;
+        c.save();
+        c.globalAlpha *= fade;
+        c.translate(ax, ay);
+        c.rotate(isRight ? 0.14 : -0.14);
+        if (!isRight) c.scale(-1, 1);
+        c.drawImage(pImg, -pw * 0.5, -ph * 0.5, pw, ph);
+        c.restore();
+      }
+    } else {
+      const [ax, ay] = sampleArc(leadP);
+      const rg = c.createRadialGradient(ax, ay, 4 * sc, ax, ay, 54 * sc);
+      rg.addColorStop(0, 'rgba(244, 114, 182, 0.65)');
+      rg.addColorStop(0.55, 'rgba(129, 140, 248, 0.32)');
+      rg.addColorStop(1, 'rgba(129, 140, 248, 0)');
+      c.fillStyle = rg;
+      c.beginPath(); c.arc(ax, ay, 54 * sc, 0, Math.PI * 2); c.fill();
+    }
+    const [ix, iy] = sampleArc(leadP);
+    drawCrystalStar(c, ix + (isRight ? -28 : 28) * sc, iy - 34 * sc, 20 * sc * (1 - u * 0.22), t * 4.5, 1, al);
+    drawCrystalStar(c, (x0 + x1) * 0.5, (y0 + y1) * 0.5 - 48 * sc, 14 * sc * (1 - u * 0.2), -t * 3.8, 2, al);
+    c.restore();
+  }
+  function drawCrispStarFish(c, fx, fy, fScale, fRot, biteCount, t) {
+    c.save();
+    c.translate(fx, fy);
+    c.rotate(fRot);
+    c.scale(fScale, fScale);
+    // Warm amber-rose halo so pale pastel fish pops clearly on both light & dark themes
+    const hg = c.createRadialGradient(0, 0, 6, 0, 0, 92);
+    hg.addColorStop(0, 'rgba(251, 191, 36, 0.72)');
+    hg.addColorStop(0.5, 'rgba(244, 114, 182, 0.34)');
+    hg.addColorStop(1, 'rgba(244, 114, 182, 0)');
+    c.fillStyle = hg;
+    c.beginPath(); c.arc(0, 0, 92, 0, Math.PI * 2); c.fill();
+    // Small neat crescent bites on nose only so fish remains clearly recognizable
+    if (biteCount > 0) {
+      c.beginPath();
+      c.rect(-140, -100, 280, 200);
+      const bites = [[-52, -3, 14], [-40, 9, 13], [-36, -10, 12]];
+      for (let b = 0; b < Math.min(3, biteCount); b++) {
+        const [bx0, by0, br0] = bites[b];
+        c.moveTo(bx0 + br0, by0);
+        c.arc(bx0, by0, br0, 0, Math.PI * 2);
+      }
+      c.clip('evenodd');
+    }
+    c.save();
+    c.shadowColor = 'rgba(30, 27, 75, 0.56)';
+    c.shadowBlur = 10;
+    if (starFishProp.isLoaded()) {
+      const img = starFishProp.img;
+      const w = 172, h = w * (img.naturalHeight / Math.max(1, img.naturalWidth));
+      c.drawImage(img, -w * 0.5, -h * 0.5, w, h);
+    } else {
+      const bg = c.createLinearGradient(-56, -26, 46, 26);
+      bg.addColorStop(0, '#fef08a');
+      bg.addColorStop(0.45, '#f59e0b');
+      bg.addColorStop(0.8, '#f472b6');
+      bg.addColorStop(1, '#818cf8');
+      c.fillStyle = bg;
+      c.strokeStyle = '#1e1b4b';
+      c.lineWidth = 3.0;
+      c.beginPath();
+      c.moveTo(-56, 0); c.bezierCurveTo(-36, -32, 20, -32, 46, 0); c.bezierCurveTo(20, 32, -36, 32, -56, 0);
+      c.closePath(); c.fill(); c.stroke();
+      c.beginPath();
+      c.moveTo(38, 0); c.quadraticCurveTo(56, -24, 74, -28); c.quadraticCurveTo(60, 0, 74, 28); c.quadraticCurveTo(56, 24, 38, 0);
+      c.closePath(); c.fill(); c.stroke();
+      c.fillStyle = '#1e1b4b';
+      c.beginPath(); c.arc(-34, -5, 5.0, 0, Math.PI * 2); c.fill();
+      c.fillStyle = '#fff';
+      c.beginPath(); c.arc(-35.4, -6.6, 1.8, 0, Math.PI * 2); c.fill();
+    }
+    c.restore();
+    // Delicate rising steam curl
+    c.strokeStyle = 'rgba(255, 251, 235, 0.90)';
+    c.lineWidth = 2.4;
+    c.lineCap = 'round';
+    const wv = Math.sin(t * 5) * 4;
+    c.beginPath(); c.moveTo(-8, -32); c.quadraticCurveTo(-8 + wv, -46, -6 - wv, -58); c.stroke();
+    c.restore();
+  }
+  function drawFishFeastEnhancer(c, px, py, sc, t) {
+    const ph = sim.fishPhase;
+    const el = sim.fishElapsed || 0;
+    const portalPt = [NECK_ANCHOR[0] + 225, NECK_ANCHOR[1] - 125];
+    const eatPt = [NECK_ANCHOR[0] + 150, NECK_ANCHOR[1] - 14];
+    if (el < 2.2) {
+      const portalIn = el < 0.45 ? easeOutCubic(el / 0.45) : el < 1.35 ? 1 : 1 - smoothStep((el - 1.35) / 0.85);
+      if (portalIn > 0.02) {
+        const px0 = px(portalPt[0]), py0 = py(portalPt[1]), rad = 68 * sc * portalIn;
+        c.save(); c.translate(px0, py0);
+        const rg = c.createRadialGradient(0, 0, 2, 0, 0, rad * 1.3);
+        rg.addColorStop(0, `rgba(255,253,240,${(0.95 * portalIn).toFixed(3)})`);
+        rg.addColorStop(0.5, `rgba(196,181,253,${(0.62 * portalIn).toFixed(3)})`);
+        rg.addColorStop(1, 'rgba(99,102,241,0)');
+        c.fillStyle = rg; c.beginPath(); c.arc(0, 0, rad * 1.3, 0, Math.PI * 2); c.fill();
+        c.rotate(t * 1.5);
+        c.strokeStyle = `rgba(245,158,11,${(0.95 * portalIn).toFixed(3)})`;
+        c.lineWidth = Math.max(2.0, 3.0 * sc);
+        c.beginPath(); c.arc(0, 0, rad * 0.8, 0, Math.PI * 2); c.stroke();
+        c.rotate(-t * 3.8);
+        c.strokeStyle = `rgba(99,102,241,${(0.92 * portalIn).toFixed(3)})`;
+        c.setLineDash([7 * sc, 5 * sc]);
+        c.beginPath(); c.arc(0, 0, rad * 0.56, 0, Math.PI * 2); c.stroke();
+        c.setLineDash([]);
+        c.restore();
+      }
+    }
+    if (el >= 0.35 && el < 4.0) {
+      let fx = portalPt[0], fy = portalPt[1], fScale = 1.0, fRot = -0.2, biteCount = 0;
+      if (el < 1.2) {
+        const u = smoothStep((el - 0.35) / 0.85);
+        fScale = lerp(0.28, 1.05, u);
+        fy += Math.sin(t * 4) * 5;
+      } else if (el < 2.2) {
+        const u = easeInOutCubic((el - 1.2) / 1.0);
+        fx = lerp(portalPt[0], eatPt[0], u);
+        fy = lerp(portalPt[1], eatPt[1], u) - Math.sin(u * Math.PI) * 56;
+        fScale = lerp(1.05, 1.12, u);
+        fRot = lerp(-0.24, -0.1, u);
+        for (let ti = 1; ti <= 3; ti++) {
+          const tu = Math.max(0, u - ti * 0.09);
+          drawCrystalStar(c, px(lerp(portalPt[0], eatPt[0], tu)), py(lerp(portalPt[1], eatPt[1], tu) - Math.sin(tu * Math.PI) * 56), (14 - ti * 2.5) * sc, t * 4 + ti, ti % 3, 0.92 - ti * 0.16);
+        }
+      } else {
+        const mEl = el - 2.2;
+        fx = eatPt[0] + Math.sin(mEl * 9) * 5;
+        fy = eatPt[1] - Math.abs(Math.sin(mEl * 10)) * 8;
+        fScale = 1.15;
+        fRot = -0.1 + Math.sin(mEl * 11) * 0.1;
+        biteCount = el < 2.75 ? 0 : el < 3.45 ? 1 : 2;
+      }
+      drawCrispStarFish(c, px(fx), py(fy), sc * fScale, fRot, biteCount, t);
+    }
+    if (ph === 'munch') {
+      const mx = px(eatPt[0]), my = py(eatPt[1]);
+      drawHeartSparkle(c, mx + 50 * sc, my - 34 * sc, 15 * sc, Math.sin(t * 7) * 0.2, 0.96);
+      drawHeartSparkle(c, mx - 46 * sc, my - 46 * sc, 12.5 * sc, -Math.sin(t * 7) * 0.2, 0.92);
+      drawCrystalStar(c, mx + 64 * sc, my + 12 * sc, 12 * sc, t * 3, 2, 0.94);
+    }
+    for (const cr of sim.fishCrumbs) {
+      const p = clamp(cr.age / Math.max(0.01, cr.dur), 0, 1);
+      const al = (1 - p) * (1 - p) * 0.95;
+      if (al <= 0.02) continue;
+      const cxp = px(eatPt[0] + (cr.x - NECK_ANCHOR[0]) + cr.vx * cr.age);
+      const cyp = py(eatPt[1] + (cr.y - (NECK_ANCHOR[1] - 42)) + cr.vy * cr.age + 45 * cr.age * cr.age);
+      if (cr.kind === 'star') drawCrystalStar(c, cxp, cyp, cr.size * 1.7 * sc, cr.rot + cr.age * 4, cr.pal, al);
+      else {
+        c.save(); c.globalAlpha *= al;
+        c.fillStyle = cr.pal === 0 ? '#fde047' : cr.pal === 1 ? '#f472b6' : '#f59e0b';
+        c.beginPath(); c.arc(cxp, cyp, cr.size * 1.25 * sc, 0, Math.PI * 2); c.fill();
+        c.restore();
+      }
+    }
+    if (ph === 'bloom') {
+      const bp = clamp((el - 4.0) / 1.4, 0, 1);
+      const bx = px(ANCHOR_HEAD[0]), by = py(ANCHOR_HEAD[1] + 220);
+      const alB = Math.pow(1 - bp, 0.65);
+      c.save();
+      c.strokeStyle = `rgba(255, 255, 255, ${(alB * 0.72).toFixed(3)})`;
+      c.lineWidth = Math.max(3.5, 6.5 * sc * (1 - bp * 0.35));
+      c.beginPath(); c.arc(bx, by, (36 + easeOutCubic(bp) * 195) * sc, 0, Math.PI * 2); c.stroke();
+      c.strokeStyle = `rgba(244, 114, 182, ${(alB * 0.96).toFixed(3)})`;
+      c.lineWidth = Math.max(2.2, 4.0 * sc * (1 - bp * 0.35));
+      c.beginPath(); c.arc(bx, by, (36 + easeOutCubic(bp) * 195) * sc, 0, Math.PI * 2); c.stroke();
+      c.strokeStyle = `rgba(251, 191, 36, ${(alB * 0.96).toFixed(3)})`;
+      c.lineWidth = Math.max(1.8, 3.2 * sc * (1 - bp * 0.4));
+      c.beginPath(); c.arc(bx, by, (24 + easeOutCubic(bp) * 145) * sc, 0, Math.PI * 2); c.stroke();
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2 + bp * 0.9;
+        drawCrystalStar(c, bx + Math.cos(a) * (36 + bp * 175) * sc, by + Math.sin(a) * (30 + bp * 135) * sc, 15.5 * sc * (1 - bp * 0.25), a, i % 3, alB * 0.96);
+      }
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2 - bp * 1.1;
+        drawHeartSparkle(c, bx + Math.cos(a) * (42 + bp * 150) * sc, by + Math.sin(a) * (34 + bp * 118) * sc, 13.5 * sc * (1 - bp * 0.25), a, alB * 0.96);
+      }
+      c.restore();
+    }
+  }
   function drawOrbitStarsAndSparkles(c, px, py, sw, sh, sc, t) {
     for (const st of ORBIT_STARS) {
       const sxp = px(st.x), syp = py(st.y + Math.sin(t * st.speed + st.phase) * 7);
@@ -4113,33 +6504,39 @@
     const uSc = sc * ringScale;
     c.save();
     c.translate(cx, cy);
-    const aura = c.createRadialGradient(0, 0, 2 * uSc, 0, 0, 62 * uSc);
-    aura.addColorStop(0, 'rgba(253,230,138,0.28)');
-    aura.addColorStop(0.42, 'rgba(167,139,250,0.20)');
-    aura.addColorStop(0.75, 'rgba(56,189,248,0.12)');
+    const aura = c.createRadialGradient(0, 0, 2 * uSc, 0, 0, 68 * uSc);
+    aura.addColorStop(0, 'rgba(254,240,138,0.40)');
+    aura.addColorStop(0.42, 'rgba(167,139,250,0.30)');
+    aura.addColorStop(0.76, 'rgba(56,189,248,0.18)');
     aura.addColorStop(1, 'rgba(244,114,182,0)');
     c.fillStyle = aura;
     c.beginPath();
-    c.arc(0, 0, 62 * uSc, 0, Math.PI * 2);
+    c.arc(0, 0, 68 * uSc, 0, Math.PI * 2);
     c.fill();
 
     c.rotate(rot - 0.08 + Math.sin(t * 1.1) * 0.04);
-    const ringGrad = c.createLinearGradient(-rx, -ry, rx, ry);
-    ringGrad.addColorStop(0, '#38bdf8');
-    ringGrad.addColorStop(0.34, '#a78bfa');
-    ringGrad.addColorStop(0.68, '#f472b6');
-    ringGrad.addColorStop(1, '#fde68a');
-    c.globalAlpha *= 0.86;
-    c.strokeStyle = ringGrad;
-    c.lineWidth = Math.max(1.5, 2.8 * uSc);
+    c.strokeStyle = 'rgba(30,27,75,0.28)';
+    c.lineWidth = Math.max(2.6, 5.2 * uSc);
     c.beginPath();
     c.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
     c.stroke();
 
-    c.strokeStyle = 'rgba(255,255,255,0.55)';
-    c.lineWidth = Math.max(0.8, 1.1 * uSc);
+    const ringGrad = c.createLinearGradient(-rx, -ry, rx, ry);
+    ringGrad.addColorStop(0, '#38bdf8');
+    ringGrad.addColorStop(0.32, '#c084fc');
+    ringGrad.addColorStop(0.66, '#f472b6');
+    ringGrad.addColorStop(1, '#fef08a');
+    c.globalAlpha *= 0.96;
+    c.strokeStyle = ringGrad;
+    c.lineWidth = Math.max(2.0, 3.4 * uSc);
     c.beginPath();
-    c.ellipse(0, 0, rx * 0.94, ry * 0.88, 0, 0, Math.PI * 2);
+    c.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+    c.stroke();
+
+    c.strokeStyle = 'rgba(255,255,255,0.82)';
+    c.lineWidth = Math.max(0.9, 1.4 * uSc);
+    c.beginPath();
+    c.ellipse(0, 0, rx * 0.95, ry * 0.89, 0, 0, Math.PI * 2);
     c.stroke();
 
     const starCols = ['#38bdf8', '#a78bfa', '#f472b6', '#fde68a'];
@@ -4243,7 +6640,7 @@
       c.restore();
     }
     const glStageActive = Boolean(glRig && atlasLoaded && !state.squeezed && sim.catVisible && Math.abs(sim.entranceOffsetX) <= 1.5 && sim.entranceAlpha >= 0.99 && sim.roamPhase === 'none');
-    if (glStageActive && !isCompactPerchActive() && !sim.roamPhase?.startsWith?.('stand')) {
+    if (glStageActive && !sim.roamPhase?.startsWith?.('stand')) {
       for (const hName of ['hand_L', 'hand_R']) {
         const hb = glRig.getLayerWorldBox(hName);
         if (!hb) continue;
@@ -4270,7 +6667,9 @@
     const hs = Number(sim.milestone.headScale || 1) * ov;
     const poise = Number(sim.milestone.poiseFactor || 1);
     const ornament = sim.milestone.ornament || 'kitten_bows';
-    const sceneMode = state.sceneOverride !== 'auto' ? state.sceneOverride : sim.activeScene;
+    const sceneMode = (isOwnerMachine === true && sim.debugPreview?.active && sim.debugPreview.forceScene)
+      ? sim.debugPreview.forceScene
+      : (state.sceneOverride !== 'auto' ? state.sceneOverride : sim.activeScene);
     const catAwayRoaming = sim.roamPhase !== 'none';
     const entX = sim.entranceOffsetX, entY = sim.entranceHopY, entAlpha = clamp(sim.entranceAlpha, 0, 1);
     const walkingIn = sim.catVisible && !catAwayRoaming && (Math.abs(entX) > 1.5 || entAlpha < 0.99);
@@ -4345,7 +6744,7 @@
     }
 
     const isV6 = isHybridV6Manifest(activeManifest);
-    const compactPerch = isCompactPerchActive();
+    const compactPerch = false;
     const tailDrawOpts = {
       tx: sim.lookX * 1.3 + Math.sin(t * 2.2) * 3.5 * poise,
       ty: bodyY * 0.5 + Math.cos(t * 1.9) * 2.2 * poise,
@@ -4369,8 +6768,9 @@
         c.fillStyle = '#e5dafc'; c.strokeStyle = '#30234e';
         polyPath(c, EMPTY_CHAIR.armrestPoly || [[638, 608], [768, 618], [770, 640], [636, 630]], px, py); c.fill(); c.stroke();
         c.restore();
-        if (deskTableProp.isLoaded()) {
-          c.drawImage(deskTableProp.img, px(42), py(718), 940 * sx, 255 * sy);
+        const activeDeskProp = getActiveDeskTableProp();
+        if (activeDeskProp?.isLoaded()) {
+          c.drawImage(activeDeskProp.img, px(42), py(718), 940 * sx, 255 * sy);
         }
         drawSprite('keyboard_fg', { clipPts: activeGeom.deskEmptyClip || [[44, 566], [204, 566], [448, 706], [448, 992], [44, 992]] });
       }
@@ -4386,6 +6786,34 @@
     }
     if (!sim.catVisible) return;
 
+    if (walkingIn && hasFullRoamSprites()) {
+      const wf = resolveWalkFrame(state.outfit, sim.walkStridePhase);
+      const useB = (Math.floor(sim.walkStridePhase / Math.PI) % 2) === 1;
+      const rec = wf.rec;
+      const fallbackProp = useB ? (roamWalkBProp.isLoaded() ? roamWalkBProp : roamWalkAProp) : (roamWalkAProp.isLoaded() ? roamWalkAProp : roamWalkBProp);
+      const walkImg = rec ? rec.img : (state.outfit !== 'starry-jk' && fallbackProp.isLoaded() ? fallbackProp.img : null);
+      if (walkImg) {
+        const shoeYNorm = Number(rec?.meta?.shoeY) || (486 / 512);
+        const boxS = Math.min(sw, sh) * 0.56;
+        // Ground walking sprite on the floor to the RIGHT of the empty chair (never on seat cushion/keyboard)
+        const fx = px(665 + clamp(entX, 0, 260) * 0.72);
+        const fy = py(948 + entY);
+        c.save();
+        if (entAlpha < 0.999) c.globalAlpha *= entAlpha;
+        const sRad = Math.max(10, boxS * 0.22);
+        const sg = c.createRadialGradient(fx, fy, 1, fx, fy, sRad);
+        sg.addColorStop(0, 'rgba(49, 46, 129, 0.24)');
+        sg.addColorStop(1, 'rgba(79, 70, 229, 0)');
+        c.fillStyle = sg;
+        c.beginPath(); c.ellipse(fx, fy, sRad, Math.max(4, sRad * 0.22), 0, 0, Math.PI * 2); c.fill();
+        c.translate(fx, fy);
+        c.rotate(((sim.entranceTiltDeg || 0) * Math.PI) / 180);
+        c.drawImage(walkImg, -boxS * 0.5, -boxS * shoeYNorm, boxS, boxS);
+        c.restore();
+        return;
+      }
+    }
+
     c.save();
     if (entAlpha < 0.999) c.globalAlpha *= entAlpha;
 
@@ -4398,22 +6826,22 @@
     }
     drawSprite('hair_back', { tx: -sim.lookX * 2.5 + sim.hairBackSpring.pos, ty: -sim.lookY * 1.1 + breath * 1.1 + stretchOffsetY * 0.4, scaleMode: 'hair_back' });
     let v6Pose = null;
+    const cuteFistsBin2d = Boolean(sim.cuteFistsActive || sim.cuteFistMix >= 0.50);
     if (isV6) {
       const deskCutY = Number(activeGeom.deskCutY ?? 725);
       if (compactPerch) {
-        if (sim.cuteFistMix > 0.02 && layers.pose_cute_fists) {
-          v6Pose = ['pose_cute_fists', sim.cuteFistMix, [[0, 0], [1024, 0], [1024, deskCutY], [0, deskCutY]]];
+        if (cuteFistsBin2d && layers.pose_cute_fists) {
+          v6Pose = ['pose_cute_fists', 1.0, [[0, 0], [1024, 0], [1024, deskCutY], [0, deskCutY]]];
         }
       } else if (!walkingIn) {
-        if (sim.cuteFistMix > 0.02 && layers.pose_cute_fists) {
-          v6Pose = ['pose_cute_fists', sim.cuteFistMix, null];
+        if (cuteFistsBin2d && layers.pose_cute_fists) {
+          v6Pose = ['pose_cute_fists', 1.0, null];
         }
       }
     }
-    const maxPoseA = v6Pose ? v6Pose[1] : 0;
-    const torsoAlpha = maxPoseA < 0.35 ? 1 : Math.max(0, (0.85 - maxPoseA) / 0.50);
-    const poseAlpha = Math.min(1, maxPoseA * 1.18);
-    if (torsoAlpha > 0.01) {
+    const torsoAlpha = v6Pose ? 0 : 1;
+    const poseAlpha = v6Pose ? 1 : 0;
+    if (torsoAlpha > 0) {
       drawSprite('torso_body', {
         alpha: torsoAlpha,
         tx: sim.lookX * 2.1 + sim.hipSway, ty: bodyY * 0.7, scaleMode: 'body', bellySquish: true,
@@ -4469,20 +6897,13 @@
     const dizzyActive = t < sim.dizzyUntil;
     drawSprite('head_base', { headWarp: true, scaleMode: 'head' });
     if (isV6) {
-      const winkR = (iaActive && sim.idleAction === 'peek_master') ? 0.90 * iaEnv : 0;
-      const v6Exprs = selectActiveV6Expr(layers, {
-        blinkMix: sim.blinkSmoothMix,
-        winkR,
-        happyMix: sim.happyMix,
-        cozyMix: sim.cozyMix,
-        typingMix: sim.typingPostureMix,
-        idleAction: iaActive ? sim.idleAction : 'none',
-        sceneMode,
-        chaseActive,
-      });
+      const winkR = (iaActive && sim.idleAction === 'peek_master' && iaP >= 0.45 && iaP <= 0.85) ? 0.95 : 0;
+      const blinkAmt2d = clamp(Math.max(sim.blinkSmoothMix, winkR), 0, 1);
       if (!dizzyActive) {
-        for (const [eName, eAlpha] of v6Exprs) {
-          drawSprite(eName, { alpha: eAlpha, headWarp: true, scaleMode: 'head' });
+        if (layers.expr_blink && blinkAmt2d >= 0.5) {
+          drawSprite('expr_blink', { alpha: 1, headWarp: true, scaleMode: 'head' });
+        } else if (sim.currentV6BaseExpr && layers[sim.currentV6BaseExpr]) {
+          drawSprite(sim.currentV6BaseExpr, { alpha: 1, headWarp: true, scaleMode: 'head' });
         }
       }
       if (chaseActive) withRig({ scaleMode: 'head', headWarp: true }, () => drawStarryChaseEyes(c, px, py, sx, sy, sc, t));
@@ -4572,7 +6993,7 @@
     }
     c.restore();
 
-    const kbDrop = walkingIn ? 0 : Math.max(sim.leftTapPulse, sim.rightTapPulse) * 1.65;
+    const kbDrop = walkingIn ? 0 : Math.max(sim.leftTapPulse, sim.rightTapPulse) * 0.65;
     if (!walkingIn && !compactPerch) {
       drawSprite('keyboard_fg', { ty: kbDrop });
       if (state.keyHudMode === 'desk') drawDeskKeyboardOverlay(c, px, py, sc, kbDrop);
@@ -4687,7 +7108,7 @@
       const armL2d = solveV6Arm2d('L', 1, sim.arms.left, leftReachW);
       const armR2d = solveV6Arm2d('R', -1, sim.arms.right, rightReachW);
       const armJoints2d = { L: armL2d.joint, R: armR2d.joint };
-      const idleSleeveAlpha = maxPoseA < 0.25 ? 1.0 : Math.max(0.0, (0.75 - maxPoseA) / 0.50);
+      const idleSleeveAlpha = v6Pose ? 0.0 : 1.0;
       const drawV6Sleeve2dPiece = (layerName, sleeveInfo, alphaVal) => {
         const meta = layers[layerName];
         if (!meta || alphaVal <= 0.01 || !sleeveInfo) return;
@@ -4760,36 +7181,30 @@
         reachCanvas.style.display = 'none';
       }
     } else {
-      // Left arm smooth cross-fade: idle <-> tap, and idle -> reach (fades cleanly for idle gesture arm)
-      if (layers.arm_left_reach) {
-        const leftIdleA = clamp((1 - sim.leftArmMix) * (1 - leftReachW) * fistHide * (1 - gMask2d.left), 0, 1);
-        const leftTapA = clamp(sim.leftArmMix * (1 - leftReachW) * fistHide * (1 - gMask2d.left), 0, 1);
-        if (leftIdleA > 0.01) drawSprite('arm_left_idle', { alpha: leftIdleA, ty: lerp(-breath * 1.1, -6, sim.leftArmMix) + bodyY * 0.5, scaleMode: 'body' });
-        if (leftTapA > 0.01) drawSprite('arm_left_tap', { alpha: leftTapA, tx: -sim.leftTapPulse * 1.5 * sim.leftArmMix, ty: lerp(-7, sim.leftTapPulse * 3.5, sim.leftArmMix) + bodyY * 0.5, scaleMode: 'body' });
-        if (leftReachW > 0.01) drawSprite('arm_left_reach', { alpha: leftReachW * fistHide, ty: bodyY * 0.5, rotDeg: leftReachDeg, piv: leftPv, scaleMode: 'body' });
-      } else {
-        const leftTapA = clamp(sim.leftArmMix * (1 - leftReachW) * fistHide * (1 - gMask2d.left), 0, 1);
-        const leftIdleA = clamp(((1 - sim.leftArmMix) * (1 - leftReachW) + leftReachW) * fistHide * (1 - gMask2d.left), 0, 1);
-        const tiltL = leftReachW > 0.01 ? clamp(leftReachDeg + 4.5 * leftReachW, -9, 9) : 0;
-        if (leftIdleA > 0.01) drawSprite('arm_left_idle', { alpha: leftIdleA, ty: lerp(-breath * 1.1, -6, sim.leftArmMix) + bodyY * 0.5, rotDeg: tiltL, piv: leftPv, scaleMode: 'body' });
-        if (leftTapA > 0.01) drawSprite('arm_left_tap', { alpha: leftTapA, tx: -sim.leftTapPulse * 1.5 * sim.leftArmMix, ty: lerp(-7, sim.leftTapPulse * 3.5, sim.leftArmMix) + bodyY * 0.5, scaleMode: 'body' });
+      // Single-winner binary arm state swaps (zero double-forearm alpha overlap!)
+      const leftShow = fistHide > 0.5 && gMask2d.left < 0.5;
+      const rightShow = fistHide > 0.5 && gMask2d.right < 0.5;
+      if (leftShow) {
+        if (leftReachW >= 0.5 && layers.arm_left_reach) {
+          drawSprite('arm_left_reach', { alpha: 1, ty: bodyY * 0.5, rotDeg: leftReachDeg, piv: leftPv, scaleMode: 'body' });
+        } else if (sim.leftArmMix >= 0.5) {
+          drawSprite('arm_left_tap', { alpha: 1, tx: -sim.leftTapPulse * 1.5, ty: lerp(-7, sim.leftTapPulse * 3.5, sim.leftArmMix) + bodyY * 0.5, scaleMode: 'body' });
+        } else {
+          const tiltL = leftReachW >= 0.5 ? clamp(leftReachDeg + 4.5, -9, 9) : 0;
+          drawSprite('arm_left_idle', { alpha: 1, ty: -breath * 1.1 + bodyY * 0.5, rotDeg: tiltL, piv: leftPv, scaleMode: 'body' });
+        }
       }
-
-      // Right arm smooth cross-fade + mouse accessory tracking
-      if (layers.arm_right_reach) {
-        const rightIdleA = clamp((1 - sim.rightArmMix) * (1 - rightReachW) * fistHide * (1 - gMask2d.right), 0, 1);
-        const rightTapA = clamp(sim.rightArmMix * (1 - rightReachW) * fistHide * (1 - gMask2d.right), 0, 1);
-        if (rightIdleA > 0.01) drawSprite('arm_right_idle', { alpha: rightIdleA, tx: rightMouseTx, ty: lerp(-breath * 1.1, -6, sim.rightArmMix) + bodyY * 0.5 + rightMouseTy, rotDeg: rightMouseRot, piv: rightPv, scaleMode: 'body' });
-        if (rightTapA > 0.01) drawSprite('arm_right_tap', { alpha: rightTapA, tx: sim.rightTapPulse * 1.5 * sim.rightArmMix, ty: lerp(-7, sim.rightTapPulse * 3.5, sim.rightArmMix) + bodyY * 0.5, scaleMode: 'body' });
-        if (rightReachW > 0.01) drawSprite('arm_right_reach', { alpha: rightReachW * fistHide, ty: bodyY * 0.5, rotDeg: rightReachDeg, piv: rightPv, scaleMode: 'body' });
-      } else {
-        const rightTapA = clamp(sim.rightArmMix * (1 - rightReachW) * fistHide * (1 - gMask2d.right), 0, 1);
-        const rightIdleA = clamp(((1 - sim.rightArmMix) * (1 - rightReachW) + rightReachW) * fistHide * (1 - gMask2d.right), 0, 1);
-        const tiltR = rightReachW > 0.01 ? clamp(rightReachDeg - 4.5 * rightReachW, -9, 9) : rightMouseRot;
-        if (rightIdleA > 0.01) drawSprite('arm_right_idle', { alpha: rightIdleA, tx: rightMouseTx, ty: lerp(-breath * 1.1, -6, sim.rightArmMix) + bodyY * 0.5 + rightMouseTy, rotDeg: tiltR, piv: rightPv, scaleMode: 'body' });
-        if (rightTapA > 0.01) drawSprite('arm_right_tap', { alpha: rightTapA, tx: sim.rightTapPulse * 1.5 * sim.rightArmMix, ty: lerp(-7, sim.rightTapPulse * 3.5, sim.rightArmMix) + bodyY * 0.5, scaleMode: 'body' });
+      if (rightShow) {
+        if (rightReachW >= 0.5 && layers.arm_right_reach) {
+          drawSprite('arm_right_reach', { alpha: 1, ty: bodyY * 0.5, rotDeg: rightReachDeg, piv: rightPv, scaleMode: 'body' });
+        } else if (sim.rightArmMix >= 0.5) {
+          drawSprite('arm_right_tap', { alpha: 1, tx: sim.rightTapPulse * 1.5, ty: lerp(-7, sim.rightTapPulse * 3.5, sim.rightArmMix) + bodyY * 0.5, scaleMode: 'body' });
+        } else {
+          const tiltR = rightReachW >= 0.5 ? clamp(rightReachDeg - 4.5, -9, 9) : rightMouseRot;
+          drawSprite('arm_right_idle', { alpha: 1, tx: rightMouseTx, ty: -breath * 1.1 + bodyY * 0.5 + rightMouseTy, rotDeg: tiltR, piv: rightPv, scaleMode: 'body' });
+        }
       }
-      if (gMask2d.left > 0.02 || gMask2d.right > 0.02) {
+      if (gMask2d.left >= 0.5 || gMask2d.right >= 0.5) {
         drawIdleGestureArms(c, px, py, sc, st2d, null, gMask2d);
       }
     }
@@ -4817,7 +7232,7 @@
         drawCrystalStar(c, dx, dy, (5.5 + i * 1.2) * sc, t + i, i % 3, da);
       }
     }
-    if (sim.fishPhase !== 'none') drawStarlightFishFeast(c, px, py, sx, sy, sc, t);
+    if (sim.fishPhase !== 'none') drawFishFeastEnhancer(c, px, py, sc, t);
 
     drawOrbitStarsAndSparkles(c, px, py, sw, sh, sc, t);
     if (sim.goodnightPhase !== 'none' && sim.goodnightPhase !== 'done') drawGoodnightLantern(c, px, py, uiS, t);
@@ -4896,113 +7311,6 @@
     }
   }
 
-  function drawRoamSolidHands(c, px, py, sc, pose, walkPhase, t) {
-    if (isHybridV6Manifest(activeManifest)) return;
-    const layers = activeLayers;
-    const sleeveCol = '#2e2a5e';
-    const cuffCol = '#ddd6fe';
-    const isHoldingOrReaching = pose.phase === 'reach_pickup' || pose.phase === 'inspect_hold' || (pose.phase === 'return_chair' && pose.reachMix > 0.05);
-    const drawRigArm = (name, piv, rotDeg, tx = 0, ty = 0) => {
-      const meta = layers[name];
-      if (!meta) return false;
-      c.save();
-      const rx = px(piv[0]), ry = py(piv[1]);
-      c.translate(rx, ry);
-      c.rotate((rotDeg * Math.PI) / 180);
-      c.translate(-rx, -ry);
-      c.drawImage(atlasImg, ...meta.atlas, px(meta.orig[0] + tx), py(meta.orig[1] + ty), meta.orig[2] * sc, meta.orig[3] * sc);
-      c.restore();
-      return true;
-    };
-
-    if (!isHoldingOrReaching) {
-      const swing = Math.sin(walkPhase) * 16;
-      drawRigArm('arm_left_idle', PIVOTS.arm_left_idle || [400, 526], -swing, 0, -18);
-      drawRigArm('arm_right_idle', PIVOTS.arm_right_idle || [624, 526], swing, 0, -18);
-      return;
-    }
-
-    const rMix = clamp(pose.reachMix, 0, 1);
-    const reachDown = pose.phase === 'reach_pickup' ? rMix : (pose.phase === 'return_chair' ? rMix * 0.45 : 0);
-    const leftPv = PIVOTS.arm_left_reach || PIVOTS.arm_left_idle || [400, 526];
-    const rightPv = PIVOTS.arm_right_reach || PIVOTS.arm_right_idle || [624, 526];
-
-    // Use real painted reach arms (or rotated real idle arms on Academy) + articulated skin-toned hands/fingers
-    if (layers.arm_left_reach && layers.arm_right_reach) {
-      const rotBase = pose.phase === 'inspect_hold' ? 32 : lerp(8, 52, reachDown);
-      drawRigArm('arm_left_reach', leftPv, -rotBase, 42 * rMix, 78 * rMix);
-      drawRigArm('arm_right_reach', rightPv, rotBase, -42 * rMix, 78 * rMix);
-    } else {
-      const rotBase = pose.phase === 'inspect_hold' ? -26 : lerp(-8, -42, reachDown);
-      drawRigArm('arm_left_idle', leftPv, rotBase, 26 * rMix, -12 + 28 * reachDown);
-      drawRigArm('arm_right_idle', rightPv, -rotBase, -26 * rMix, -12 + 28 * reachDown);
-    }
-
-    // Articulated solid human hands & fingers gripping/holding the word card directly between palms
-    const palmSpan = pose.phase === 'inspect_hold' ? 185 : lerp(225, 190, reachDown);
-    const palmYRig = pose.phase === 'inspect_hold' ? (612 + Math.sin(t * 3.4) * 10) : lerp(632, 702, reachDown);
-    for (const sgn of [-1, 1]) {
-      const hx = px(512 + sgn * palmSpan), hy = py(palmYRig);
-      c.save();
-      c.translate(hx, hy);
-      c.rotate(sgn * (pose.phase === 'inspect_hold' ? -0.16 : -0.34));
-      // Sleeve cuff bridge
-      drawBox(c, sgn * 10 * sc - 14 * sc, -13 * sc, 28 * sc, 22 * sc, 6 * sc, sleeveCol, '#1c1836', Math.max(0.9, 1.3 * sc));
-      drawBox(c, sgn * 4 * sc - 12 * sc, -11 * sc, 24 * sc, 9 * sc, 3 * sc, cuffCol, '#312e81', Math.max(0.8, 1.1 * sc));
-      // Solid peach-ivory palm
-      c.fillStyle = '#fde8dc';
-      c.strokeStyle = '#4c1d95';
-      c.lineWidth = Math.max(1.0, 1.4 * sc);
-      c.beginPath(); c.ellipse(-sgn * 14 * sc, 2 * sc, 15 * sc, 12 * sc, 0, 0, Math.PI * 2); c.fill(); c.stroke();
-      // 4 articulated fingers cradling the word edge
-      for (let fi = 0; fi < 4; fi++) {
-        const fy = (-7 + fi * 5.2) * sc;
-        const fx = (-sgn * (24 + (fi === 1 || fi === 2 ? 3 : 0))) * sc;
-        c.fillStyle = '#fde2d4';
-        c.beginPath(); c.ellipse(fx, fy, 7.2 * sc, 3.3 * sc, sgn * 0.1, 0, Math.PI * 2); c.fill(); c.stroke();
-      }
-      // Thumb on top edge
-      c.fillStyle = '#fde8dc';
-      c.beginPath(); c.ellipse(-sgn * 19 * sc, -10 * sc, 6.8 * sc, 3.8 * sc, -sgn * 0.35, 0, Math.PI * 2); c.fill(); c.stroke();
-      c.restore();
-    }
-  }
-
-  function drawRoamCloudCushion(c, cxPx, cyPx, sc, t, backOnly = false) {
-    const rx = 250 * sc;
-    const ry = 88 * sc;
-    c.save();
-    c.translate(cxPx, cyPx);
-    if (!backOnly) {
-      const aura = c.createRadialGradient(0, 6 * sc, rx * 0.2, 0, 6 * sc, rx * 1.25);
-      aura.addColorStop(0, 'rgba(233, 213, 255, 0.38)');
-      aura.addColorStop(0.65, 'rgba(196, 181, 253, 0.14)');
-      aura.addColorStop(1, 'rgba(196, 181, 253, 0)');
-      c.fillStyle = aura;
-      c.beginPath(); c.ellipse(0, 8 * sc, rx * 1.25, ry * 1.45, 0, 0, Math.PI * 2); c.fill();
-    }
-    const grad = c.createLinearGradient(0, -ry * 0.9, 0, ry * 0.95);
-    grad.addColorStop(0, '#ffffff');
-    grad.addColorStop(0.55, '#f5f3ff');
-    grad.addColorStop(1, '#e9d5ff');
-    c.fillStyle = grad;
-    c.strokeStyle = '#c4b5fd';
-    c.lineWidth = Math.max(1.2, 7.5 * sc);
-    c.lineJoin = 'round';
-    const puffs = backOnly
-      ? [[0, -ry * 0.18, rx * 0.92, ry * 0.68], [-rx * 0.56, 0, rx * 0.48, ry * 0.58], [rx * 0.56, 0, rx * 0.48, ry * 0.58]]
-      : [[-rx * 0.52, ry * 0.16, rx * 0.42, ry * 0.46], [rx * 0.52, ry * 0.16, rx * 0.42, ry * 0.46], [0, ry * 0.22, rx * 0.68, ry * 0.50]];
-    for (const [ox, oy, prx, pry] of puffs) {
-      c.beginPath(); c.ellipse(ox, oy, prx, pry, 0, 0, Math.PI * 2); c.fill(); c.stroke();
-    }
-    if (!backOnly) {
-      drawCrystalStar(c, -rx * 0.84, ry * 0.05 + Math.sin(t * 4.1) * 14 * sc, 26 * sc, t * 1.8, 0, 0.90);
-      drawCrystalStar(c, rx * 0.84, ry * 0.05 - Math.sin(t * 4.1) * 14 * sc, 24 * sc, -t * 1.8, 1, 0.90);
-      drawCrystalStar(c, -rx * 0.22, ry * 0.54, 18 * sc, t * 2.2, 2, 0.84);
-    }
-    c.restore();
-  }
-
   function drawRoamCat() {
     const dpr = Math.min(3, root.devicePixelRatio || 1);
     const pw = Math.round(ROAM_BOX_SIZE * dpr), ph = Math.round(ROAM_BOX_SIZE * dpr);
@@ -5016,190 +7324,168 @@
     c.clearRect(0, 0, ROAM_BOX_SIZE, ROAM_BOX_SIZE);
 
     const t = sim.t;
-    const layers = activeLayers;
     const pose = getRoamStateAtElapsed(sim.roamElapsed, sim.roamPlan);
-    const isWalking = pose.phase === 'stand_walk_out' || pose.phase === 'walk_top' || pose.phase === 'step_on_words' || (pose.phase === 'return_chair' && pose.walkPhase > 0.01);
-    const isJumping = pose.phase === 'jump_to_edge' || (pose.phase === 'return_chair' && pose.u >= 0.26 && pose.u < 0.62);
-    const landingSquash = pose.phase === 'jump_to_edge' && pose.u > 0.84 ? Math.sin(((pose.u - 0.84) / 0.16) * Math.PI) * 0.09 : 0;
+    const isWalking = pose.phase === 'stand_walk_out' || pose.phase === 'walk_top' || pose.phase === 'step_on_words' || pose.phase === 'return_walk' || (pose.phase === 'return_chair' && pose.walkPhase > 0.01);
+    const isCrawlingDown = pose.phase === 'return_crawl_down';
+    const isJumping = pose.phase === 'jump_to_edge';
+    let landingSquash = 0;
+    if (pose.phase === 'jump_to_edge' && pose.u > 0.84) landingSquash = Math.sin(((pose.u - 0.84) / 0.16) * Math.PI) * 0.09;
+    else if (pose.phase === 'return_turn_hold' && pose.u < 0.22) landingSquash = Math.sin((pose.u / 0.22) * Math.PI) * 0.06;
+    else if (isWalking) landingSquash = Math.max(0, Math.cos(pose.walkPhase * 2)) * 0.025;
 
-    // Use finalized 4-frame full-body roam sprites (512x512, shoe baseline y=486, facing left natively) when loaded
-    let activeRoamProp = null;
-    if (pose.phase === 'reach_pickup' && roamPickupProp.isLoaded()) activeRoamProp = roamPickupProp;
-    else if (pose.phase === 'inspect_hold' && roamInspectProp.isLoaded()) activeRoamProp = roamInspectProp;
-    else if (isJumping && roamWalkBProp.isLoaded()) activeRoamProp = roamWalkBProp;
-    else if (isWalking) {
-      const useB = (Math.floor(pose.walkPhase / Math.PI) % 2) === 1;
-      activeRoamProp = useB
-        ? (roamWalkBProp.isLoaded() ? roamWalkBProp : (roamWalkAProp.isLoaded() ? roamWalkAProp : null))
-        : (roamWalkAProp.isLoaded() ? roamWalkAProp : (roamWalkBProp.isLoaded() ? roamWalkBProp : null));
-    } else if (roamWalkAProp.isLoaded()) {
-      activeRoamProp = roamWalkAProp;
+    // Render full-body roam sprites only (never fall back to a cropped half-body bust)
+    let activeRoamImg = null;
+    let activeRoamMeta = null;
+    let activeRoamKey = null;
+    if (pose.frameKey) {
+      const rec = getActionFrameImg(state.outfit, pose.frameKey);
+      if (rec) { activeRoamImg = rec.img; activeRoamMeta = rec.meta; activeRoamKey = pose.frameKey; }
     }
-    if (activeRoamProp) {
-      const half = ROAM_BOX_SIZE * 0.5;
-      const shoeY = ROAM_BOX_SIZE * (486 / 512);
-      const jumpFrac = pose.phase === 'jump_to_edge'
-        ? Math.sin(pose.u * Math.PI)
-        : (pose.phase === 'return_chair' && isJumping ? Math.sin(((pose.u - 0.26) / 0.36) * Math.PI) : 0);
-      const shadowScale = 1 - jumpFrac * 0.42;
-      const shadowAlpha = 0.28 * (1 - jumpFrac * 0.58);
-      c.save();
-      const sRad = Math.max(12, ROAM_BOX_SIZE * 0.22 * shadowScale);
-      const sg = c.createRadialGradient(half, shoeY, 1, half, shoeY, sRad);
-      sg.addColorStop(0, `rgba(49, 46, 129, ${shadowAlpha.toFixed(3)})`);
-      sg.addColorStop(0.6, `rgba(79, 70, 229, ${(shadowAlpha * 0.42).toFixed(3)})`);
-      sg.addColorStop(1, 'rgba(79, 70, 229, 0)');
-      c.fillStyle = sg;
-      c.beginPath();
-      c.ellipse(half, shoeY, sRad, Math.max(4, sRad * 0.22), 0, 0, Math.PI * 2);
-      c.fill();
-      c.restore();
-
-      const walkBounce = isWalking ? Math.abs(Math.sin(pose.walkPhase)) * -5 : 0;
-      const tiltDeg = pose.phase === 'inspect_hold' ? Math.sin(t * 2.2) * 1.8 : pose.leanDeg;
-      c.save();
-      c.translate(half, shoeY + walkBounce);
-      c.scale((pose.facingRight ? -1 : 1) * (1 + landingSquash), 1 - landingSquash * 0.85);
-      c.rotate((tiltDeg * Math.PI) / 180);
-      c.drawImage(activeRoamProp.img, -half, -shoeY, ROAM_BOX_SIZE, ROAM_BOX_SIZE);
-      c.restore();
-
-      if (pose.phase === 'inspect_hold' && pose.holdWord && sim.roamWord) {
-        drawCrystalStar(c, ROAM_BOX_SIZE * 0.28, ROAM_BOX_SIZE * 0.37 + Math.sin(t * 4.5) * 2.2, 6.2, t * 2.2, 2, 0.92);
-        drawCrystalStar(c, ROAM_BOX_SIZE * 0.72, ROAM_BOX_SIZE * 0.37 - Math.sin(t * 4.5) * 2.2, 6.2, -t * 2.2, 1, 0.92);
-      }
-      return;
-    }
-
-    const bobY = isWalking ? Math.abs(Math.sin(pose.walkPhase)) * -18 : isJumping ? -12 : Math.sin(t * 3.4) * 7;
-
-    const ov = Number(sim.milestone.overallScale || 1);
-    const bs = Number(sim.milestone.torsoScale || sim.milestone.bodyScale || 1) * ov;
-    const hs = Number(sim.milestone.headScale || 1) * ov;
-    const ornament = sim.milestone.ornament || 'kitten_bows';
-    const span = 960;
-    const sc = ROAM_BOX_SIZE / span;
-    const half = ROAM_BOX_SIZE * 0.5;
-    const cx = 512, cy = 468 + bobY;
-    const px = (bx) => half + (bx - cx) * sc;
-    const py = (by) => half + (by - cy) * sc;
-
-    // Sparkling paw-star footprints during step_on_words
-    if (pose.phase === 'step_on_words' || (pose.phase === 'reach_pickup' && pose.u < 0.5)) {
-      const fpCount = pose.phase === 'step_on_words' ? (pose.stepIdx || 1) : 2;
-      for (let i = 0; i < fpCount; i++) {
-        const fx = px(445 + i * 72), fy = py(838 - i * 16);
-        const fa = 0.55 + 0.35 * Math.sin(t * 8 - i);
-        drawCrystalStar(c, fx, fy, 7.2 * sc * 3.8, t * 2 + i, i % 3, fa);
-      }
-    }
-
-    const neckShiftY = (NECK_ANCHOR[1] - HIP_ANCHOR[1]) * (bs - 1);
-    const drawPart = (name, o = {}) => {
-      const meta = layers[name];
-      if (!meta) return;
-      c.save();
-      const sm = o.scaleMode || 'none';
-      if (sm === 'body' && Math.abs(bs - 1) > 0.001) {
-        const ax = px(HIP_ANCHOR[0]), ay = py(HIP_ANCHOR[1]); c.translate(ax, ay); c.scale(bs, bs); c.translate(-ax, -ay);
-      } else if (sm === 'head' && Math.abs(hs - 1) > 0.001) {
-        c.translate(0, neckShiftY * sc);
-        const ax = px(NECK_ANCHOR[0]), ay = py(NECK_ANCHOR[1]); c.translate(ax, ay); c.scale(hs, hs); c.translate(-ax, -ay);
-      }
-      if (o.rotDeg && o.piv) {
-        const rx = px(o.piv[0]), ry = py(o.piv[1]);
-        c.translate(rx, ry); c.rotate((o.rotDeg * Math.PI) / 180); c.translate(-rx, -ry);
-      }
-      if (o.clipPts) { polyPath(c, o.clipPts, px, py); c.clip(); }
-      c.drawImage(atlasImg, ...meta.atlas, px(meta.orig[0] + (o.tx || 0)), py(meta.orig[1] + (o.ty || 0)), meta.orig[2] * sc, meta.orig[3] * sc);
-      c.restore();
-    };
-
-    c.save();
-    c.translate(half, 148);
-    c.scale(1 + landingSquash, 1 - landingSquash * 0.85);
-    c.rotate((pose.leanDeg * Math.PI) / 180);
-    c.translate(-half, -148);
-
-    const isV6 = isHybridV6Manifest(activeManifest);
-    const deskCutY = Number(activeGeom.deskCutY ?? 724);
-    const midXRoam = Number(PIVOTS.torso_body?.[0] ?? HIP_ANCHOR[0] ?? 500);
-    // Subtle soft ground contact shadow replacing the flat procedural ring cloud cushion
-    if (isV6) {
-      c.save();
-      const sg = c.createRadialGradient(px(midXRoam), py(deskCutY + 14), 2, px(midXRoam), py(deskCutY + 14), 190 * sc);
-      sg.addColorStop(0, 'rgba(49, 46, 129, 0.24)');
-      sg.addColorStop(0.55, 'rgba(99, 102, 241, 0.11)');
-      sg.addColorStop(1, 'rgba(99, 102, 241, 0)');
-      c.fillStyle = sg;
-      c.beginPath(); c.ellipse(px(midXRoam), py(deskCutY + 14), 190 * sc, 42 * sc, 0, 0, Math.PI * 2); c.fill();
-      c.restore();
-    }
-    drawPart('tail', { rotDeg: Math.sin(t * 9.5) * 7.5, piv: PIVOTS.tail || [798, 695], scaleMode: 'body' });
-    if (!isV6) {
-      drawRoamLegs(c, px, py, sc, pose.walkPhase, isWalking);
-    }
-    drawPart('hair_back', { tx: Math.sin(t * 2.5) * 3, scaleMode: 'body' });
-    const roamTorsoClip = isV6
-      ? [[260, 360], [760, 360], [760, deskCutY], [260, deskCutY]]
-      : (activeGeom.torsoWalkClip || [[350, 380], [674, 380], [668, 565], [648, 700], [630, 745], [394, 745], [376, 700], [356, 565]]);
-    drawPart('torso_body', { clipPts: roamTorsoClip, scaleMode: 'body' });
-    drawAgeOrnamentBody(c, px, py, sc, sc, ornament, 0, t);
-
-    const earLift = isJumping ? 7.5 : 0;
-    const earW = Math.sin(t * 5.2) * 3.5;
-    drawPart('ear_left', { rotDeg: -earW - earLift, piv: PIVOTS.ear_left || [418, 165], scaleMode: 'head' });
-    drawPart('ear_right', { rotDeg: earW + earLift, piv: PIVOTS.ear_right || [606, 165], scaleMode: 'head' });
-    drawPart('head_base', { scaleMode: 'head' });
-    if (isV6) {
-      const roamExprs = selectActiveV6Expr(layers, {
-        happyMix: pose.phase === 'inspect_hold' ? 0.95 : 0,
-        idleAction: pose.phase === 'reach_pickup' ? 'look_around' : 'none',
-      });
-      for (const [eName, eAlpha] of roamExprs) {
-        drawPart(eName, { alpha: eAlpha, scaleMode: 'head' });
-      }
-    } else if (layers.sclera_L) {
-      drawPart('blush', { scaleMode: 'head' });
-      drawPart('face_happy', { scaleMode: 'head' });
-      drawPart('brow_L', { scaleMode: 'head' });
-      drawPart('brow_R', { scaleMode: 'head' });
-      drawPart('hair_bangs_front', { scaleMode: 'head' });
-    } else {
-      drawPart('eye_iris_L', { tx: pose.phase === 'inspect_hold' ? 0 : 2.0, ty: pose.phase === 'reach_pickup' ? 3.2 : 1.5, scaleMode: 'head' });
-      drawPart('eye_iris_R', { tx: pose.phase === 'inspect_hold' ? 0 : 2.0, ty: pose.phase === 'reach_pickup' ? 3.2 : 1.5, scaleMode: 'head' });
-      drawPart('eye_lids_mask', { scaleMode: 'head' });
-      drawPart('face_happy', { scaleMode: 'head' });
-    }
-    drawPart('ahoge', { rotDeg: Math.sin(t * 4.5) * 4.5, piv: PIVOTS.ahoge || [506, 106], scaleMode: 'head' });
-    drawPart('hair_lock_left', { rotDeg: Math.sin(t * 2.2) * 2.0, piv: PIVOTS.hair_lock_left || [398, 345], scaleMode: 'head' });
-    drawPart('hair_lock_right', { rotDeg: -Math.sin(t * 2.2) * 2.0, piv: PIVOTS.hair_lock_right || [624, 345], scaleMode: 'head' });
-    c.save();
-    if (Math.abs(hs - 1) > 0.001) {
-      c.translate(0, neckShiftY * sc);
-      const ax = px(NECK_ANCHOR[0]), ay = py(NECK_ANCHOR[1]); c.translate(ax, ay); c.scale(hs, hs); c.translate(-ax, -ay);
-    }
-    drawAgeOrnamentHead(c, px, py, sc, ornament, t);
-    c.restore();
-
-    if (isV6) {
-      if ((pose.phase === 'inspect_hold' || pose.phase === 'reach_pickup') && layers.pose_cute_fists) {
-        drawPart('pose_cute_fists', { clipPts: roamTorsoClip, scaleMode: 'body' });
+    const isDressOutfit = state.outfit !== 'starry-jk';
+    // Real proportional bend-down -> low-crouch pickup (0.74x matching walk-a head) -> stand-up transition
+    let bendScaleX = 1, bendScaleY = 1, bendTiltDeg = 0, bendDropY = 0;
+    if (!activeRoamImg && pose.phase === 'reach_pickup') {
+      const dirSign = pose.facingRight ? -1 : 1;
+      if (pose.u < 0.34) {
+        const bu = smoothStep(clamp(pose.u / 0.34, 0, 1));
+        bendScaleX = 1 + bu * 0.05;
+        bendScaleY = 1 - bu * 0.14;
+        bendTiltDeg = dirSign * bu * 14.0;
+        bendDropY = bu * 6.0;
+        const rec = getActionFrameImg(state.outfit, 'roam_walk-a');
+        if (rec) { activeRoamImg = rec.img; activeRoamMeta = rec.meta; activeRoamKey = 'roam_walk-a'; }
+        else if (isDressOutfit && roamWalkAProp.isLoaded()) { activeRoamImg = roamWalkAProp.img; activeRoamKey = 'roam_walk-a'; }
+      } else if (pose.u < 0.72) {
+        const su = Math.sin(clamp((pose.u - 0.34) / 0.38, 0, 1) * Math.PI);
+        bendScaleX = 1 + su * 0.025;
+        bendScaleY = 1 - su * 0.03;
+        bendTiltDeg = dirSign * su * 2.5;
+        const rec = getActionFrameImg(state.outfit, 'roam_pickup');
+        if (rec) { activeRoamImg = rec.img; activeRoamMeta = rec.meta; activeRoamKey = 'roam_pickup'; }
+        else if (isDressOutfit && roamPickupProp.isLoaded()) { activeRoamImg = roamPickupProp.img; activeRoamKey = 'roam_pickup'; }
       } else {
-        const swing = isWalking ? Math.sin(pose.walkPhase) * 14 : (isJumping ? -18 : 0);
-        const shL = ARM_KINEMATICS.L?.shoulder || [396, 468];
-        const shR = ARM_KINEMATICS.R?.shoulder || [604, 468];
-        drawPart('idle_hand_L', { rotDeg: -swing, piv: shL, clipPts: roamTorsoClip, scaleMode: 'body' });
-        drawPart('idle_hand_R', { rotDeg: swing, piv: shR, clipPts: roamTorsoClip, scaleMode: 'body' });
+        const ru = smoothStep(clamp((pose.u - 0.72) / 0.28, 0, 1));
+        bendScaleX = lerp(1.05, 1.0, ru);
+        bendScaleY = lerp(0.86, 1.0, ru);
+        bendTiltDeg = dirSign * lerp(10.0, 0.0, ru);
+        const rec = getActionFrameImg(state.outfit, 'roam_inspect');
+        if (rec) { activeRoamImg = rec.img; activeRoamMeta = rec.meta; activeRoamKey = 'roam_inspect'; }
+        else if (isDressOutfit && roamInspectProp.isLoaded()) { activeRoamImg = roamInspectProp.img; activeRoamKey = 'roam_inspect'; }
       }
-    } else {
-      drawRoamSolidHands(c, px, py, sc, pose, pose.walkPhase, t);
     }
+    if (!activeRoamImg && pose.phase === 'return_turn_hold') {
+      const thRec = getActionFrameImg(state.outfit, 'roam_turn_hold');
+      if (thRec) { activeRoamImg = thRec.img; activeRoamMeta = thRec.meta; activeRoamKey = 'roam_turn_hold'; }
+      else if (isDressOutfit && roamTurnHoldProp.isLoaded()) { activeRoamImg = roamTurnHoldProp.img; activeRoamKey = 'roam_turn_hold'; }
+    }
+    if (!activeRoamImg && (pose.phase === 'inspect_hold' || pose.phase === 'return_turn_hold' || pose.phase === 'idle_dest_action')) {
+      const rec = getActionFrameImg(state.outfit, 'roam_inspect');
+      if (rec) { activeRoamImg = rec.img; activeRoamMeta = rec.meta; activeRoamKey = 'roam_inspect'; }
+      else if (isDressOutfit && roamInspectProp.isLoaded()) { activeRoamImg = roamInspectProp.img; activeRoamKey = 'roam_inspect'; }
+    }
+    if (!activeRoamImg && isCrawlingDown) {
+      const wantKey = pose.frameKey === 'roam_crawl_back-b' ? 'roam_crawl_back-b' : 'roam_crawl_back-a';
+      const altKey = wantKey === 'roam_crawl_back-b' ? 'roam_crawl_back-a' : 'roam_crawl_back-b';
+      const wantProp = wantKey === 'roam_crawl_back-b' ? roamCrawlBackBProp : roamCrawlBackAProp;
+      const altProp = altKey === 'roam_crawl_back-b' ? roamCrawlBackBProp : roamCrawlBackAProp;
+      const wantRec = getActionFrameImg(state.outfit, wantKey);
+      const altRec = wantRec ? null : getActionFrameImg(state.outfit, altKey);
+      const crawlRec = wantRec || altRec;
+      if (crawlRec) { activeRoamImg = crawlRec.img; activeRoamMeta = crawlRec.meta; activeRoamKey = wantRec ? wantKey : altKey; }
+      else if (isDressOutfit && wantProp.isLoaded()) { activeRoamImg = wantProp.img; activeRoamKey = wantKey; }
+      else if (isDressOutfit && altProp.isLoaded()) { activeRoamImg = altProp.img; activeRoamKey = altKey; }
+      else {
+        const rec = getActionFrameImg(state.outfit, 'roam_pickup');
+        if (rec) { activeRoamImg = rec.img; activeRoamMeta = rec.meta; activeRoamKey = 'roam_pickup'; }
+        else if (isDressOutfit && roamPickupProp.isLoaded()) { activeRoamImg = roamPickupProp.img; activeRoamKey = 'roam_pickup'; }
+      }
+    }
+    if (!activeRoamImg && isJumping) {
+      const rec = getActionFrameImg(state.outfit, 'roam_walk-b');
+      if (rec) { activeRoamImg = rec.img; activeRoamMeta = rec.meta; activeRoamKey = 'roam_walk-b'; }
+      else if (isDressOutfit && roamWalkBProp.isLoaded()) { activeRoamImg = roamWalkBProp.img; activeRoamKey = 'roam_walk-b'; }
+    }
+    if (!activeRoamImg && isWalking) {
+      const wf = resolveWalkFrame(state.outfit, pose.walkPhase);
+      if (wf.rec) { activeRoamImg = wf.rec.img; activeRoamMeta = wf.rec.meta; activeRoamKey = wf.key; }
+      else if (isDressOutfit) {
+        const useB = (Math.floor(pose.walkPhase / Math.PI) % 2) === 1;
+        const fallbackProp = useB ? (roamWalkBProp.isLoaded() ? roamWalkBProp : roamWalkAProp) : (roamWalkAProp.isLoaded() ? roamWalkAProp : roamWalkBProp);
+        if (fallbackProp.isLoaded()) { activeRoamImg = fallbackProp.img; activeRoamKey = wf.key; }
+      }
+    }
+    if (!activeRoamImg) {
+      const rec = getActionFrameImg(state.outfit, 'roam_walk-a');
+      if (rec) { activeRoamImg = rec.img; activeRoamMeta = rec.meta; activeRoamKey = 'roam_walk-a'; }
+      else if (isDressOutfit && roamWalkAProp.isLoaded()) { activeRoamImg = roamWalkAProp.img; activeRoamKey = 'roam_walk-a'; }
+    }
+    if (!activeRoamImg) return;
+
+    const half = ROAM_BOX_SIZE * 0.5;
+    if (!activeRoamMeta && activeRoamKey) {
+      const ent = getOutfitEntry(state.outfit === 'starry-jk' ? 'starry-jk' : 'starry-dress');
+      activeRoamMeta = (ent?.roamFrames && ent.roamFrames[activeRoamKey]) || null;
+    }
+    const shoeYNorm = Number(activeRoamMeta?.shoeY) || (activeRoamKey === 'roam_pickup' ? 0.916 : (486 / 512));
+    const anchorXNorm = Number(activeRoamMeta?.anchorX) || 0.5;
+    const frameDrawScale = Number(activeRoamMeta?.drawScale) || (activeRoamKey === 'roam_pickup' ? 0.74 : 1.0);
+    const groundLineY = ROAM_BOX_SIZE * 0.962;
+    const shoeY = ROAM_BOX_SIZE * shoeYNorm;
+    // Normalize horizontal anchor to center spine (fixes JK roam_sit_edge anchorX 0.4146 vs Dress 0.4788 drift!)
+    const drawOffsetX = (0.5 - anchorXNorm) * ROAM_BOX_SIZE;
+    const shadowCx = half;
+    const jumpFrac = pose.phase === 'jump_to_edge'
+      ? Math.sin(pose.u * Math.PI)
+      : (isCrawlingDown ? clamp(1 - pose.u, 0, 1) * 0.35 : 0);
+    const shadowScale = 1 - jumpFrac * 0.42;
+    const shadowAlpha = 0.28 * (1 - jumpFrac * 0.58);
+    c.save();
+    const sRad = Math.max(12, ROAM_BOX_SIZE * 0.22 * shadowScale);
+    const sg = c.createRadialGradient(shadowCx, groundLineY, 1, shadowCx, groundLineY, sRad);
+    sg.addColorStop(0, `rgba(49, 46, 129, ${shadowAlpha.toFixed(3)})`);
+    sg.addColorStop(0.6, `rgba(79, 70, 229, ${(shadowAlpha * 0.42).toFixed(3)})`);
+    sg.addColorStop(1, 'rgba(79, 70, 229, 0)');
+    c.fillStyle = sg;
+    c.beginPath();
+    c.ellipse(shadowCx, groundLineY, sRad, Math.max(4, sRad * 0.22), 0, 0, Math.PI * 2);
+    c.fill();
     c.restore();
 
-    if (pose.holdWord && sim.roamWord) {
-      drawCrystalStar(c, 34, 110 + Math.sin(t * 4.5) * 3, 6.2, t * 2.2, 2, 0.92);
-      drawCrystalStar(c, 146, 110 - Math.sin(t * 4.5) * 3, 6.2, -t * 2.2, 1, 0.92);
+    let beatSqX = 1, beatSqY = 1, beatDropY = 0;
+    const bu = clamp(Number(pose.transitionU) || 0, 0, 1);
+    if (pose.transitionBeat === 'crouch_enter' || pose.transitionBeat === 'crouch_exit') {
+      beatSqX = lerp(1, 1.06, bu);
+      beatSqY = lerp(1, 0.92, bu);
+      beatDropY = bu * 4.5;
+    } else if (pose.transitionBeat === 'overshoot') {
+      const decay = 1 - easeOutCubic(bu);
+      beatSqX = lerp(1, 0.96, decay);
+      beatSqY = lerp(1, 1.05, decay);
+    } else if (pose.transitionBeat === 'hop_out') {
+      beatSqX = 1.10; beatSqY = 0.90;
+    } else if (pose.phase === 'stand_walk_out' && sim.roamVisibleSwapped && pose.u < 0.55) {
+      const lu = clamp((pose.u - 0.25) / 0.30, 0, 1);
+      const decay = 1 - easeOutCubic(lu);
+      beatSqX = lerp(1, 1.10, decay);
+      beatSqY = lerp(1, 0.90, decay);
+    }
+    const bakedWalk = isWalking && isBakedWalkKey(activeRoamKey);
+    if (bakedWalk) landingSquash = 0;
+    const sWalk = Math.sin(pose.walkPhase);
+    const walkBounce = (isWalking && !bakedWalk) ? -(sWalk * sWalk) * 6 : (isCrawlingDown ? Math.sin(pose.walkPhase * 2) * 3.0 : 0);
+    const tiltDeg = (pose.phase === 'inspect_hold' || pose.phase === 'return_turn_hold') ? Math.sin(t * 2.2) * 1.8 : ((bakedWalk ? pose.leanDeg * 0.25 : pose.leanDeg) + bendTiltDeg);
+    c.save();
+    c.translate(half, groundLineY + walkBounce + bendDropY + beatDropY);
+    c.scale(((pose.facingRight && !pose.backFacing) ? -1 : 1) * (1 + landingSquash) * bendScaleX * beatSqX * frameDrawScale, (1 - landingSquash * 0.85) * bendScaleY * beatSqY * frameDrawScale);
+    c.rotate((tiltDeg * Math.PI) / 180);
+    c.drawImage(activeRoamImg, drawOffsetX - half, -shoeY, ROAM_BOX_SIZE, ROAM_BOX_SIZE);
+    c.restore();
+
+    if ((pose.phase === 'inspect_hold' || pose.phase === 'return_turn_hold') && pose.holdWord && sim.roamWord) {
+      const sx1 = pose.phase === 'return_turn_hold' ? 0.72 : (pose.facingRight ? 0.78 : 0.22);
+      const sx2 = pose.phase === 'return_turn_hold' ? 0.28 : (pose.facingRight ? 0.65 : 0.35);
+      drawCrystalStar(c, ROAM_BOX_SIZE * sx1, ROAM_BOX_SIZE * 0.365 + Math.sin(t * 4.5) * 2.2, 5.4, t * 2.2, 2, 0.92);
+      drawCrystalStar(c, ROAM_BOX_SIZE * sx2, ROAM_BOX_SIZE * 0.295 - Math.sin(t * 4.5) * 2.2, 4.4, -t * 2.2, 1, 0.88);
     }
   }
 
@@ -5207,70 +7493,358 @@
     for (const [ec, rad] of [[EYE_L, EYE_RAD_L], [EYE_R, EYE_RAD_R]]) {
       let cx, cy, rx, ry, rot = 0;
       if (projHead) {
-        const [wcx, wcy] = projHead(ec[0], ec[1], 0.26);
-        const [wrx, wry] = projHead(ec[0] + rad[0] * 0.90, ec[1], 0.26);
-        const [wdx, wdy] = projHead(ec[0], ec[1] + rad[1] * 0.90, 0.26);
+        const [wcx, wcy] = projHead(ec[0], ec[1] + 1.5, 0.26);
+        const [wrx, wry] = projHead(ec[0] + rad[0] * 0.78, ec[1] + 1.5, 0.26);
+        const [wdx, wdy] = projHead(ec[0], ec[1] + 1.5 + rad[1] * 0.74, 0.26);
         cx = px(wcx); cy = py(wcy);
-        rx = Math.max(2.5, Math.hypot(px(wrx) - cx, py(wry) - cy));
-        ry = Math.max(2.2, Math.hypot(px(wdx) - cx, py(wdy) - cy));
+        rx = Math.max(2.2, Math.hypot(px(wrx) - cx, py(wry) - cy));
+        ry = Math.max(2.0, Math.hypot(px(wdx) - cx, py(wdy) - cy));
         rot = Math.atan2(py(wry) - cy, px(wrx) - cx);
       } else {
-        cx = px(ec[0]); cy = py(ec[1]);
-        rx = Math.max(2.5, rad[0] * 0.90 * sx); ry = Math.max(2.2, rad[1] * 0.90 * sy);
+        cx = px(ec[0]); cy = py(ec[1] + 1.5);
+        rx = Math.max(2.2, rad[0] * 0.78 * sx); ry = Math.max(2.0, rad[1] * 0.74 * sy);
       }
       c.save();
       c.translate(cx, cy);
       if (rot) c.rotate(rot);
-      c.fillStyle = 'rgba(255,250,255,.96)'; c.strokeStyle = 'rgba(30,27,75,.92)'; c.lineWidth = Math.max(0.85, 2.2 * sc);
-      c.beginPath(); c.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2); c.fill(); c.stroke();
+      c.beginPath(); c.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2); c.clip();
+      const rg = c.createRadialGradient(0, 0, 0.5, 0, 0, Math.max(rx, ry));
+      rg.addColorStop(0, 'rgba(245,243,255,.74)');
+      rg.addColorStop(0.72, 'rgba(224,231,255,.58)');
+      rg.addColorStop(1, 'rgba(199,210,254,.26)');
+      c.fillStyle = rg;
+      c.beginPath(); c.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2); c.fill();
+
       c.beginPath();
-      for (let i = 0; i <= 30; i++) {
-        const u = i / 30, ang = t * 11.5 + u * 3.3 * Math.PI;
-        const x = Math.cos(ang) * rx * 0.78 * u, y = Math.sin(ang) * ry * 0.78 * u;
+      for (let i = 0; i <= 34; i++) {
+        const u = i / 34, ang = t * 10.5 + u * 3.7 * Math.PI;
+        const x = Math.cos(ang) * rx * 0.86 * u, y = Math.sin(ang) * ry * 0.86 * u;
         if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
       }
-      c.strokeStyle = '#4338ca'; c.lineWidth = Math.max(1.0, 3.6 * sc); c.lineCap = 'round'; c.stroke();
+      c.lineCap = 'round';
+      c.strokeStyle = 'rgba(167,139,250,.78)'; c.lineWidth = Math.max(1.5, 2.45 * sc); c.stroke();
+      c.strokeStyle = 'rgba(79,70,229,.92)'; c.lineWidth = Math.max(0.95, 1.55 * sc); c.stroke();
+      c.fillStyle = 'rgba(255,255,255,.88)';
+      c.beginPath(); c.ellipse(-rx * 0.24, -ry * 0.26, Math.max(1.0, rx * 0.14), Math.max(0.9, ry * 0.14), 0, 0, Math.PI * 2); c.fill();
       c.restore();
     }
-    const headTopY = Math.max(24, (activeManifest.headBounds?.[1] || 38) - 8);
-    let hx, hy, starR = 13 * sc, orbitRx = 62 * sc, orbitRy = 16 * sc;
+    const chairTopY = activeLayers?.chair_back?.orig?.[1] ?? 92;
+    const headBoundY = activeManifest.headBounds?.[1] ?? 112;
+    const haloY = Math.max(28, Math.min(headBoundY, chairTopY) - 24);
+    let hx, hy, starR = 11.5 * sc, orbitRx = 72 * sc, orbitRy = 18 * sc;
     if (projHead) {
-      const [whx, why] = projHead(ANCHOR_HEAD[0], headTopY, 0.24);
-      const [wrx, wry] = projHead(ANCHOR_HEAD[0] + 62, headTopY, 0.24);
-      const [wdx, wdy] = projHead(ANCHOR_HEAD[0], headTopY + 16, 0.24);
+      const [whx, why] = projHead(ANCHOR_HEAD[0], haloY, 0.24);
+      const [wrx, wry] = projHead(ANCHOR_HEAD[0] + 72, haloY, 0.24);
+      const [wdx, wdy] = projHead(ANCHOR_HEAD[0], haloY + 18, 0.24);
       hx = px(whx); hy = py(why);
       orbitRx = Math.hypot(px(wrx) - hx, py(wry) - hy);
       orbitRy = Math.hypot(px(wdx) - hx, py(wdy) - hy);
-      starR = Math.max(2.6, orbitRx * (13 / 62));
+      starR = Math.max(3.2, orbitRx * (11.5 / 72));
     } else {
-      hx = px(ANCHOR_HEAD[0]); hy = py(headTopY);
+      hx = px(ANCHOR_HEAD[0]); hy = py(haloY);
     }
+    c.save();
+    c.strokeStyle = 'rgba(165,180,252,.36)';
+    c.lineWidth = Math.max(0.9, 1.3 * sc);
+    c.setLineDash([4 * sc, 5 * sc]);
+    c.beginPath(); c.ellipse(hx, hy, orbitRx, orbitRy, 0, 0, Math.PI * 2); c.stroke();
+    c.restore();
+    const orbitStars = [];
     for (let i = 0; i < 3; i++) {
-      const ang = t * 4.5 + i * ((Math.PI * 2) / 3);
-      drawCrystalStar(c, hx + Math.cos(ang) * orbitRx, hy + Math.sin(ang) * orbitRy, starR, ang, i, 0.95);
+      const ang = t * 4.2 + i * ((Math.PI * 2) / 3);
+      orbitStars.push({ depth: Math.sin(ang), ang, idx: i });
+    }
+    orbitStars.sort((a, b) => a.depth - b.depth);
+    for (const s of orbitStars) {
+      const d01 = (s.depth + 1) * 0.5;
+      drawCrystalStar(
+        c,
+        hx + Math.cos(s.ang) * orbitRx,
+        hy + Math.sin(s.ang) * orbitRy,
+        starR * (0.78 + 0.30 * d01),
+        s.ang * 0.85,
+        s.idx,
+        0.62 + 0.36 * d01
+      );
     }
   }
 
   const _part_props = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createPropsRenderer)(overlayStageCtx);
   const { drawBugSwatGraphic, drawDeskKeyboardOverlay, drawGoodnightLantern, drawSqueezedPeek, drawStarlightFishFeast, syncDeskKeyboardOverlayLayer } = _part_props;
 
-  const _part_menu = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createMenuUi)(overlayUiCtx);
-  const { buildContextMenu, closeContextMenu, openMenuFolder } = _part_menu;
+  // Q5: Smart Yield for Bottom Popovers (Anti-Clipping / Image 4)
+  const POPOVER_BASE_HOST_Z = 2147483000;
+  let popoverYieldObserver = null;
+  let popoverYieldTimer = 0;
+  let lastPopoverScanAt = 0;
+  let curRoamNudgeX = 0;
+  const POPOVER_SELECTORS = '[role="menu"],[role="listbox"],[role="dialog"],[data-radix-popper-content-wrapper],[data-state="open"],[data-popover],[data-floating-ui-portal]';
 
+  function getEffectiveStackZ(el) {
+    let best = 0;
+    let cur = el;
+    for (let d = 0; cur && cur !== document.documentElement && d < 8; d++) {
+      try {
+        const cs = root.getComputedStyle(cur);
+        const pos = cs.position;
+        const zi = Number.parseInt(cs.zIndex, 10);
+        if (Number.isFinite(zi) && zi > 0 && (pos === 'fixed' || pos === 'absolute' || pos === 'sticky' || pos === 'relative')) {
+          best = zi;
+          break;
+        }
+      } catch (err) {
+        logSwallowed('stackZ', err);
+      }
+      cur = cur.parentElement;
+    }
+    return best;
+  }
+
+  function rectsOverlap(a, b, pad = 4) {
+    return a.left < b.right + pad && a.right > b.left - pad && a.top < b.bottom + pad && a.bottom > b.top - pad;
+  }
+
+  function scanOpenPopovers() {
+    if (document.hidden || state.framing === 'capsule') return [];
+    const vw = root.innerWidth || 1280;
+    const vh = root.innerHeight || 800;
+    const seen = new Set();
+    const out = [];
+    let nodes = [];
+    try { nodes = document.querySelectorAll(POPOVER_SELECTORS); } catch (err) { logSwallowed('popoverQuery', err); return out; }
+    const consider = (el) => {
+      if (!el || seen.has(el) || el.id === HOST_ID || (hostEl && hostEl.contains(el))) return;
+      seen.add(el);
+      if (el.getAttribute?.('aria-hidden') === 'true') return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 96 || r.height < 48) return;
+      if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) return;
+      // Ignore full-viewport backdrops / app shells
+      if (r.width >= vw * 0.85 && r.height >= vh * 0.85) return;
+      try {
+        const cs = root.getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return;
+      } catch (err) { logSwallowed('popoverStyle', err); return; }
+      out.push({ rect: r, z: getEffectiveStackZ(el) });
+    };
+    let nodeCount = 0;
+    for (const el of nodes) {
+      if (++nodeCount > 40) break;
+      consider(el);
+    }
+    // Also catch bottom-anchored high-z floating overlays without ARIA role (capped to avoid layout thrashing)
+    try {
+      const candidates = document.querySelectorAll('body > div, body > section, body > aside');
+      let candCount = 0;
+      for (const el of candidates) {
+        if (++candCount > 40) break;
+        if (!el || seen.has(el) || el.id === HOST_ID || (hostEl && hostEl.contains(el))) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 120 || r.height < 60 || r.bottom < vh * 0.55) continue;
+        if (r.width >= vw * 0.85 && r.height >= vh * 0.85) continue;
+        const cs = root.getComputedStyle(el);
+        if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+        const zi = Number.parseInt(cs.zIndex, 10);
+        if (Number.isFinite(zi) && zi >= 40) consider(el);
+      }
+    } catch (err) {
+      logSwallowed('popoverScanFallback', err);
+    }
+    return out;
+  }
+
+  let popoverYieldDirty = true;
+  function applyPopoverSmartYield(force = false) {
+    if (!hostEl || document.hidden || state.framing === 'capsule') return;
+    const now = Date.now();
+    if (!force && !popoverYieldDirty && now - lastPopoverScanAt < 1500) return;
+    if (!force && now - lastPopoverScanAt < 250) return;
+    lastPopoverScanAt = now;
+    popoverYieldDirty = false;
+    const popovers = scanOpenPopovers();
+    const usagePopOn = Boolean(usagePopoverEl && usagePopoverEl.classList.contains('is-on'));
+    if (!popovers.length) {
+      if (hostEl.style.zIndex !== String(POPOVER_BASE_HOST_Z)) hostEl.style.zIndex = String(POPOVER_BASE_HOST_Z);
+      if (curRoamNudgeX !== 0) {
+        curRoamNudgeX = 0;
+        roamWrap.style.transform = '';
+      }
+      whisperEl.classList.toggle('is-popover-yield', usagePopOn);
+      return;
+    }
+    const vw = root.innerWidth || 1280;
+    const hostRect = hostEl.getBoundingClientRect();
+    const whRect = whisperEl.classList.contains('is-on') ? whisperEl.getBoundingClientRect() : null;
+    const roamOn = roamWrap.style.display === 'block';
+    const roamRect = roamOn ? roamWrap.getBoundingClientRect() : null;
+    // Un-nudged base rect of roamWrap so horizontal nudge doesn't oscillate
+    const roamBaseRect = roamRect
+      ? { left: roamRect.left - curRoamNudgeX, right: roamRect.right - curRoamNudgeX, top: roamRect.top, bottom: roamRect.bottom, width: roamRect.width, height: roamRect.height }
+      : null;
+
+    let minOverlapZ = Infinity;
+    let whisperBlocked = false;
+    let roamBlocker = null;
+    for (const p of popovers) {
+      const ovHost = hostRect.width > 0 && rectsOverlap(hostRect, p.rect, 6);
+      const ovWh = whRect && whRect.width > 0 && rectsOverlap(whRect, p.rect, 6);
+      const ovRoam = roamBaseRect && roamBaseRect.width > 0 && rectsOverlap(roamBaseRect, p.rect, 6);
+      if (ovHost || ovWh || ovRoam) {
+        if (p.z > 0 && p.z < minOverlapZ) minOverlapZ = p.z;
+        else if (minOverlapZ === Infinity) minOverlapZ = 1;
+      }
+      if (ovWh) whisperBlocked = true;
+      if (ovRoam && !roamBlocker) roamBlocker = p.rect;
+    }
+
+    if (minOverlapZ < Infinity) {
+      const yieldZ = minOverlapZ >= 2 ? Math.min(POPOVER_BASE_HOST_Z - 1, minOverlapZ - 1) : 0;
+      const zStr = String(yieldZ);
+      if (hostEl.style.zIndex !== zStr) hostEl.style.zIndex = zStr;
+    } else if (hostEl.style.zIndex !== String(POPOVER_BASE_HOST_Z)) {
+      hostEl.style.zIndex = String(POPOVER_BASE_HOST_Z);
+    }
+
+    if (usagePopoverEl && usagePopoverEl.classList.contains('is-on')) {
+      whisperBlocked = true;
+    }
+    whisperEl.classList.toggle('is-popover-yield', whisperBlocked);
+
+    let nextNudgeX = 0;
+    if (roamBlocker && roamBaseRect) {
+      const margin = 12;
+      const shiftLeft = (roamBlocker.left - margin) - roamBaseRect.right;
+      const shiftRight = (roamBlocker.right + margin) - roamBaseRect.left;
+      const canLeft = roamBaseRect.left + shiftLeft >= 4;
+      const canRight = roamBaseRect.right + shiftRight <= vw - 4;
+      if (canLeft && (!canRight || Math.abs(shiftLeft) <= Math.abs(shiftRight))) {
+        nextNudgeX = Math.round(shiftLeft);
+      } else if (canRight) {
+        nextNudgeX = Math.round(shiftRight);
+      }
+    }
+    if (nextNudgeX !== curRoamNudgeX) {
+      curRoamNudgeX = nextNudgeX;
+      roamWrap.style.transform = nextNudgeX !== 0 ? `translateX(${nextNudgeX}px)` : '';
+    }
+  }
+
+  let popoverYieldRafId = 0;
+  function schedulePopoverYieldScan() {
+    popoverYieldDirty = true;
+    if (popoverYieldTimer || document.hidden) return;
+    popoverYieldTimer = setTimeout(() => {
+      popoverYieldTimer = 0;
+      if (document.hidden || popoverYieldRafId) return;
+      popoverYieldRafId = root.requestAnimationFrame(() => {
+        popoverYieldRafId = 0;
+        applyPopoverSmartYield(true);
+      });
+    }, 250);
+  }
+  if (typeof MutationObserver === 'function' && document.body) {
+    try {
+      popoverYieldObserver = new MutationObserver((muts) => {
+        if (document.hidden) return;
+        for (const m of muts) {
+          if (m.target && (m.target.id === HOST_ID || (hostEl && hostEl.contains(m.target)))) continue;
+          // P3: only rescan popovers on structural childList changes or explicit open/visibility ARIA mutations.
+          if (m.type === 'childList') {
+            let hasEl = false;
+            if (m.addedNodes) {
+              for (let ni = 0; ni < m.addedNodes.length; ni++) {
+                if (m.addedNodes[ni] && m.addedNodes[ni].nodeType === 1) { hasEl = true; break; }
+              }
+            }
+            if (!hasEl && m.removedNodes) {
+              for (let ni = 0; ni < m.removedNodes.length; ni++) {
+                if (m.removedNodes[ni] && m.removedNodes[ni].nodeType === 1) { hasEl = true; break; }
+              }
+            }
+            if (!hasEl) continue;
+          }
+          schedulePopoverYieldScan();
+          break;
+        }
+      });
+      popoverYieldObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-state', 'aria-hidden', 'open'],
+      });
+    } catch (err) { logSwallowed('popoverYieldObserver', err); }
+  }
+
+  const _part_menu = (globalThis.__GeminiCatOverlayParts && globalThis.__GeminiCatOverlayParts.createMenuUi)(overlayUiCtx);
+  const { buildContextMenu, closeContextMenu, openMenuFolder, openPrismMenu, togglePrismMenu } = _part_menu;
+
+  function isPointInPoly(px, py, poly) {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const xi = poly[i][0], yi = poly[i][1];
+      const xj = poly[j][0], yj = poly[j][1];
+      const dy = yj - yi;
+      const denom = Math.abs(dy) < 1e-9 ? (dy < 0 ? -1e-9 : 1e-9) : dy;
+      const intersect = ((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / denom + xi);
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+  function hitTestDeskKey(lx, ly, dims) {
+    if (state.keyHudMode !== 'desk' || state.squeezed || !Array.isArray(DESK_KB_QUAD) || DESK_KB_QUAD.length !== 4) return null;
+    if (sim.activeActionPoseKey && sim.actionPoseMix >= 0.50) return null;
+    const cam = getCameraProj(dims.w, Math.max(1, dims.stageH));
+    const bx = cam.cx + (((lx / Math.max(1, dims.w)) * 2 - 1) * 512) / Math.max(0.01, cam.zoomX);
+    const by = cam.cy + (((ly / Math.max(1, dims.stageH)) * 2 - 1) * 512) / Math.max(0.01, cam.zoomY);
+    if (!isPointInPoly(bx, by, DESK_KB_QUAD)) return null;
+    for (const k of DESK_KEYS) {
+      const poly = [
+        bilerpQuad(DESK_KB_QUAD, k.u, k.v),
+        bilerpQuad(DESK_KB_QUAD, k.u + k.uw, k.v),
+        bilerpQuad(DESK_KB_QUAD, k.u + k.uw, k.v + k.vh),
+        bilerpQuad(DESK_KB_QUAD, k.u, k.v + k.vh),
+      ];
+      if (isPointInPoly(bx, by, poly)) return k;
+    }
+    return null;
+  }
+
+  let mouseHeldDeskKey = null;
   let dragging = false, dragMoved = false, pressGlobal = [0, 0], pressOffset = [0, 0], pressLocal = [0, 0];
   const onCanvasDown = (e) => {
+    markFrameDirty();
+    wakeLoop();
     if (e.button === 2) {
-      e.preventDefault(); buildContextMenu(); menuEl.classList.add('is-open');
-      const vw = root.innerWidth || 1200, vh = root.innerHeight || 800;
-      menuEl.style.left = `${clamp(e.clientX, 8, Math.max(8, vw - (menuEl.offsetWidth || 236) - 8))}px`;
-      menuEl.style.top = `${clamp(e.clientY, 8, Math.max(8, vh - (menuEl.offsetHeight || 240) - 8))}px`;
+      e.preventDefault();
+      e.stopPropagation();
+      openPrismMenu({ x: e.clientX, y: e.clientY });
       return;
     }
     if (e.button !== 0 || state.locked) return;
     closeContextMenu();
+    if (typeof hideUsagePopover === 'function') hideUsagePopover(true);
     const r = hostEl.getBoundingClientRect();
+    const lx = e.clientX - r.left;
+    const ly = e.clientY - r.top;
+    // Q2: Direct mouse click on the 104-key desk keyboard (incl. punctuation & Numpad) depresses key without dragging catgirl!
+    const hitKey = hitTestDeskKey(lx, ly, getCanvasDims());
+    if (hitKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      mouseHeldDeskKey = hitKey.code;
+      sim.pressedLocal.add(hitKey.code);
+      sim.keyPressAnim.set(hitKey.code, 1);
+      localKeyDownAt.set(hitKey.code, sim.t);
+      recordTypedKey(hitKey.code);
+      if (/^Key[A-Z]$/.test(hitKey.code)) recordTypedChar(hitKey.code.slice(3).toLowerCase());
+      playSoftSfx('tap');
+      syncPressedKeys(false, true);
+      return;
+    }
     dragging = true; dragMoved = false; pressGlobal = [e.clientX, e.clientY];
-    pressOffset = [e.clientX - r.left, e.clientY - r.top]; pressLocal = [e.clientX - r.left, e.clientY - r.top];
+    pressOffset = [lx, ly]; pressLocal = [lx, ly];
     sim.dragPrevX = e.clientX; sim.dragPrevY = e.clientY; sim.dragPrevT = performance.now();
     canvas.classList.add('is-drag');
   };
@@ -5280,16 +7854,21 @@
     else if (e.button === 2) sim.mouseRightFlash = 1;
     sim.mouseClickPulse = 1;
     sim.lastMouseWaveT = sim.t;
-    const [mx0, my0] = activeGeom.deskMouse || [796, 814];
+    const [mx0, my0] = activeGeom.deskMouse || [878, 804];
     if (sim.catVisible && !state.squeezed && !sim.asleepInCorner) {
       spawnSparkles(mx0 + sim.mouseSmoothX * 22, my0 - 10 + sim.mouseSmoothY * 10, 3, 28);
     }
   };
+  let lastMeaningfulMouseX = -9999;
+  let lastMeaningfulMouseY = -9999;
   const onDocMouseMove = (e) => {
     const vw = Math.max(320, root.innerWidth || 1200), vh = Math.max(240, root.innerHeight || 800);
     sim.mouseNormX = clamp((e.clientX / vw) * 2 - 1, -1, 1);
     sim.mouseNormY = clamp((e.clientY / vh) * 2 - 1, -1, 1);
-    if (state.mouseTracking !== false) sim.lastMouseWaveT = sim.t;
+    const moveDist = Math.hypot(e.clientX - lastMeaningfulMouseX, e.clientY - lastMeaningfulMouseY);
+    if (state.mouseTracking !== false && (dragging || moveDist >= 24)) {
+      sim.lastMouseWaveT = sim.t;
+    }
 
     const r = canvas.getBoundingClientRect();
     const rx = e.clientX - (r.left + r.width * 0.5), ry = e.clientY - (r.top + r.height * 0.28);
@@ -5300,7 +7879,16 @@
       sim.cursorTargetBy = cam.cy + ((((e.clientY - r.top) / r.height) * 2 - 1) * 512) / Math.max(0.01, cam.zoomY);
       sim.lastCursorMoveT = sim.t;
     }
-    if (Math.abs(sim.targetLookX - sim.lookX) > 0.08 || Math.abs(sim.targetLookY - sim.lookY) > 0.08) sim.lastActivityAt = sim.t;
+    const haloDistNow = Math.hypot(e.clientX - (r.left + r.width * 0.5), e.clientY - (r.top + r.height * 0.36));
+    const lookDelta = Math.max(Math.abs(sim.targetLookX - sim.lookX), Math.abs(sim.targetLookY - sim.lookY));
+    // P2: do not spike idle 4-5fps sleep back to 60fps on tiny unrelated mouse moves far from the cat.
+    if (dragging || (state.mouseTracking !== false && !state.focusMode && !sim.asleepInCorner && (haloDistNow <= 280 || (moveDist >= 42 && lookDelta > 0.14)))) {
+      lastMeaningfulMouseX = e.clientX;
+      lastMeaningfulMouseY = e.clientY;
+      sim.lastActivityAt = sim.t;
+      markFrameDirty();
+      wakeLoop();
+    }
     if (!state.squeezed && !sim.asleepInCorner && sim.goodnightPhase === 'none' && sim.roamPhase === 'none') {
       const dist = Math.hypot(rx, ry), nowMs = performance.now();
       const haloDist = Math.hypot(e.clientX - (r.left + r.width * 0.5), e.clientY - (r.top + r.height * 0.36));
@@ -5356,12 +7944,30 @@
     }
   };
   const onDocMouseUp = () => {
+    if (mouseHeldDeskKey) {
+      const code = mouseHeldDeskKey;
+      mouseHeldDeskKey = null;
+      sim.pressedLocal.delete(code);
+      localKeyDownAt.delete(code);
+      syncPressedKeys(false, false);
+      return;
+    }
     if (!dragging) return;
     dragging = false; canvas.classList.remove('is-drag');
     if (dragMoved) {
       triggerSquashImpulse(-1.85);
       spawnSparkles(ANCHOR_HEAD[0], ANCHOR_HEAD[1] + 60, 5, 38);
-      saveState({ x: state.x, y: state.y });
+      const speed = Math.hypot(sim.dragVx || 0, sim.dragVy || 0);
+      if (speed > 180 && state.x != null && state.y != null) {
+        sim.throwVx = clamp(sim.dragVx, -1600, 1600);
+        sim.throwVy = clamp(sim.dragVy, -1600, 1600);
+        sim.throwing = true;
+      } else {
+        sim.throwing = false;
+        sim.throwVx = 0;
+        sim.throwVy = 0;
+        saveState({ x: state.x, y: state.y });
+      }
       return;
     }
     if (state.squeezed) { setSqueezed(false, true); return; }
@@ -5374,12 +7980,73 @@
   };
   const onDocClick = (e) => {
     const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
-    if (!path.includes(menuEl) && !path.includes(submenuEl) && !path.includes(subsubmenuEl)) closeContextMenu();
+    const inMenu = path.includes(menuEl) || path.includes(submenuEl) || path.includes(subsubmenuEl);
+    const inPrism = Boolean(_part_prism && _part_prism.containsEventPath(e));
+    if (!inMenu && !inPrism) closeContextMenu();
+    if (!path.includes(quotaWrapEl) && (!usagePopoverEl || !path.includes(usagePopoverEl))) {
+      if (typeof hideUsagePopover === 'function') hideUsagePopover(true);
+    }
   };
   const onWindowResize = () => {
+    lastDrawerCheckAt = 0;
+    lastThemeCheckAt = 0;
+    detectHostTheme(true);
     if (sim.roamPhase !== 'none') retreatComposerRoam();
     applyHostPosition(getCanvasDims(), true);
   };
+  let lastWheelZoomSaveAt = 0;
+  let lastWheelWhisperAt = 0;
+  const onCanvasWheel = (e) => {
+    if (state.locked || state.squeezed || state.framing === 'capsule') return;
+    if (!e || Math.abs(e.deltaY || 0) < 1) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const step = e.deltaY < 0 ? 0.05 : -0.05;
+    const next = clamp(Math.round((state.scale + step) * 20) / 20, MIN_SCALE, MAX_SCALE);
+    if (Math.abs(next - state.scale) < 0.001) return;
+    state.scale = next;
+    resizeCanvas();
+    renderFrame();
+    if (_part_prism && _part_prism.isOpen()) _part_prism.refresh();
+    const now = Date.now();
+    if (now - lastWheelZoomSaveAt >= 180) {
+      lastWheelZoomSaveAt = now;
+      saveState({ scale: state.scale, scaleCompactMigrated: true, scaleHalfMigrated: true, scale125Migrated: true, scale09Migrated: true, scale110Migrated: true });
+    }
+    if (now - lastWheelWhisperAt >= 650) {
+      lastWheelWhisperAt = now;
+      setWhisper(t('scaleWhisper', { pct: Math.round(state.scale * 100) }), 1.6, 'happy');
+    }
+  };
+  function isSensitiveInputTarget(e) {
+    const candidates = [];
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    if (path.length > 0) candidates.push(path[0]);
+    if (e.target) candidates.push(e.target);
+    let ae = document.activeElement;
+    while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
+    if (ae) candidates.push(ae);
+    const sensitiveRe = /(password|passwd|secret|api[-_]?key|token|credit|cvv|ssn|otp|one-time-code|current-password|new-password|cc-)/i;
+    for (const el of candidates) {
+      if (!el || typeof el !== 'object') continue;
+      const tag = String(el.tagName || '').toUpperCase();
+      const getMeta = (node) => `${node.name || ''} ${node.id || ''} ${node.getAttribute?.('autocomplete') || ''} ${node.getAttribute?.('aria-label') || ''} ${node.getAttribute?.('placeholder') || ''} ${node.getAttribute?.('data-sensitive') || ''}`;
+      const isFlaggedSensitive = (node) => {
+        const ds = String(node.getAttribute?.('data-sensitive') || '').toLowerCase();
+        return ds === 'true' || ds === '1' || node.getAttribute?.('data-type') === 'password' || sensitiveRe.test(getMeta(node));
+      };
+      if (tag === 'INPUT') {
+        const typ = String(el.type || '').toLowerCase();
+        if (typ === 'password' || isFlaggedSensitive(el)) return true;
+      } else if (tag === 'TEXTAREA') {
+        if (isFlaggedSensitive(el)) return true;
+      } else if (el.isContentEditable || el.getAttribute?.('contenteditable') === 'true' || el.getAttribute?.('contenteditable') === '') {
+        // Allow benign chat composers (e.g. Lexical/ProseMirror contenteditable); only block flagged sensitive editors.
+        if (isFlaggedSensitive(el)) return true;
+      }
+    }
+    return false;
+  }
   pillModeBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     if (sim.asleepInCorner) wakeFromGoodnight();
@@ -5391,7 +8058,30 @@
     sim.lastActivityAt = sim.t;
   };
   const onKeyDown = (e) => {
-    if (e.ctrlKey && e.shiftKey) {
+    if (e.key === 'Escape') {
+      let closedAny = false;
+      if (menuEl.classList.contains('is-open') || (_part_prism && _part_prism.isOpen())) { closeContextMenu(true); closedAny = true; }
+      if (usagePopoverEl && usagePopoverEl.classList.contains('is-on')) { if (typeof hideUsagePopover === 'function') hideUsagePopover(true); closedAny = true; }
+      if (aiConfirmEl.classList.contains('is-open')) { closeAiDistillConfirmModal(); closedAny = true; }
+      if (privacyModalEl.classList.contains('is-open')) {
+        privacyModalEl.classList.remove('is-open');
+        syncDialogFocus(privacyModalEl, false);
+        saveState({ privacyNoticeShown: true, privacyNoticeVersion: Number(SHARED_RULES.privacyNoticeVersion || 1) });
+        closedAny = true;
+      }
+      if (ownerNoticeEl.classList.contains('is-open')) {
+        ownerNoticeEl.classList.remove('is-open', 'is-below-privacy');
+        syncDialogFocus(ownerNoticeEl, false);
+        closedAny = true;
+      }
+      syncModalScrim();
+      if (roadmapOpen && _part_roadmap?.setRoadmapOpen) { _part_roadmap.setRoadmapOpen(false); closedAny = true; }
+      if (statsOpen) { toggleStatsPopover(false); closedAny = true; }
+      if (_part_ownerQuota?.ownerMemOpen) { toggleOwnerMemCard(false); closedAny = true; }
+      if (isOwnerMachine === true && _part_debug?.isOpen?.()) { _part_debug.close(); closedAny = true; }
+      if (closedAny) return;
+    }
+    if (e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey) {
       const k = String(e.key || '').toUpperCase();
       if (k === 'T') {
         e.preventDefault();
@@ -5411,7 +8101,7 @@
         e.preventDefault();
         if (state.incompleteTasks.length > 0) { todoBubbleOpen = true; renderTodoBubble(); }
         else if (lastTaskEvent) announceTaskComplete(lastTaskEvent);
-        else setWhisper(t('noTaskRecordWhisper'), 3.0);
+        else { triggerEventPose('no_task_record', 2.6); setWhisper(t('noTaskRecordWhisper'), 3.0); }
         return;
       }
       if (k === 'K') { e.preventDefault(); const o = ['desk', 'compact', 'full', 'bubble', 'hidden']; saveState({ keyHudMode: o[(o.indexOf(state.keyHudMode) + 1) % o.length] }); resizeCanvas(); return; }
@@ -5419,6 +8109,19 @@
       if (k === 'S') { e.preventDefault(); setSqueezed(!state.squeezed, true); return; }
       if (k === 'G') { e.preventDefault(); startGoodnightRitual(sim.goodnightSummary); return; }
     }
+    if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
+      const expMap = { Digit1: 'auto', Digit2: 'happy', Digit3: 'blink', Digit4: 'cozy', '1': 'auto', '2': 'happy', '3': 'blink', '4': 'cozy' };
+      const expMode = expMap[e.code] || expMap[String(e.key || '')];
+      if (expMode) {
+        e.preventDefault();
+        if (sim) sim.expressionOverride = expMode;
+        saveState({ expressionOverride: expMode });
+        const wMap = { auto: 'expAutoWhisper', happy: 'expHappyWhisper', blink: 'expBlinkWhisper', cozy: 'expCozyWhisper' };
+        setWhisper(t(wMap[expMode]), 2.4, expMode === 'cozy' ? 'cozy' : 'happy', { force: true });
+        return;
+      }
+    }
+    if (isSensitiveInputTarget(e)) return;
     const code = normalizeEventCode(e.code, e.key);
     const isRepeat = Boolean(e.repeat);
     if (!isRepeat && code) {
@@ -5435,6 +8138,8 @@
       sim.pressedLocal.add(code);
       localKeyDownAt.set(code, sim.t);
       syncPressedKeys(false, !isRepeat);
+      markFrameDirty();
+      wakeLoop();
     }
   };
   const onKeyUp = (e) => {
@@ -5446,15 +8151,60 @@
     }
   };
   const onCtxMenu = (e) => e.preventDefault();
-  const statsFlushTimer = setInterval(flushStatsDelta, 1500);
+  let statsFlushTimer = null;
+  function startStatsFlushTimer() {
+    if (statsFlushTimer || document.hidden) return;
+    statsFlushTimer = setInterval(flushStatsDelta, 1500);
+  }
+  function stopStatsFlushTimer() {
+    if (statsFlushTimer) { clearInterval(statsFlushTimer); statsFlushTimer = null; }
+  }
+  startStatsFlushTimer();
   const onPageHide = () => flushStatsDelta();
 
-  let rafId = 0, lastNow = performance.now(), lastRenderAt = 0, lastDomPoll = 0, lastIncompletePoll = 0;
+  let rafId = 0, rafTimerId = 0, lastNow = performance.now(), lastRenderAt = 0, lastDomPoll = 0, lastIncompletePoll = 0;
+  function scheduleNextTick(fpsCap) {
+    if (rafId) { root.cancelAnimationFrame(rafId); rafId = 0; }
+    if (rafTimerId) { clearTimeout(rafTimerId); rafTimerId = 0; }
+    if (document.hidden) { hiddenPaused = true; return; }
+    hiddenPaused = false;
+    if (fpsCap >= 55) {
+      rafId = root.requestAnimationFrame(tick);
+      return;
+    }
+    // P2: use setTimeout backoff aligned to target FPS instead of burning 60Hz rAF callbacks while idle.
+    const delayMs = Math.max(16, Math.round(1000 / Math.max(1, fpsCap)));
+    rafTimerId = setTimeout(() => {
+      rafTimerId = 0;
+      if (document.hidden) { hiddenPaused = true; return; }
+      rafId = root.requestAnimationFrame(tick);
+    }, delayMs);
+  }
+  function wakeLoop() {
+    if (document.hidden) return;
+    if (rafTimerId) {
+      clearTimeout(rafTimerId);
+      rafTimerId = 0;
+      if (!rafId) {
+        lastNow = performance.now();
+        rafId = root.requestAnimationFrame(tick);
+      }
+    } else if (!rafId) {
+      hiddenPaused = false;
+      lastNow = performance.now();
+      rafId = root.requestAnimationFrame(tick);
+    }
+  }
   function getTargetFpsCap() {
-    if (sim.asleepInCorner || state.framing === 'capsule') return 4;
+    const fpsCfg = (SHARED_RULES.idleFps && typeof SHARED_RULES.idleFps === 'object') ? SHARED_RULES.idleFps : {};
+    const fpsAsleep = Math.max(1, Number(fpsCfg.asleep) || 4);
+    const fpsCalm = Math.max(2, Number(fpsCfg.calm) || 5);
+    const fpsPulse = Math.max(6, Number(fpsCfg.pulse) || 16);
+    const fpsActive = Math.max(30, Number(fpsCfg.active) || 60);
+    if (sim.asleepInCorner || state.framing === 'capsule') return fpsAsleep;
     if (state.focusMode) {
       const focusActive = dragging || sim.pressedExtended.size > 0 || sim.t - sim.lastTypingAt < 1.0;
-      return focusActive ? 60 : 12;
+      return focusActive ? fpsPulse : fpsAsleep;
     }
     const isBlending = (sim.leftArmMix > 0.02 && sim.leftArmMix < 0.98) ||
       (sim.rightArmMix > 0.02 && sim.rightArmMix < 0.98) ||
@@ -5465,21 +8215,28 @@
       (sim.happyMix > 0.02 && sim.happyMix < 0.98) ||
       (sim.cozyMix > 0.02 && sim.cozyMix < 0.98) ||
       (sim.typingFocusMix > 0.02 && sim.typingFocusMix < 0.98);
-    const isActive = dragging || isBlending || sim.entranceActive || sim.roamPhase !== 'none' || sim.pressedExtended.size > 0 ||
+    const isTransActive = (sim.poseTrans && sim.poseTrans.phase !== 'idle') ||
+      (sim.cuteFistsTrans && sim.cuteFistsTrans.phase !== 'idle') ||
+      (sim.mouseGrabTrans && sim.mouseGrabTrans.phase !== 'idle') ||
+      (sim.exprTrans && sim.exprTrans.phase !== 'idle') ||
+      (sim.outfitTrans && sim.outfitTrans.phase !== 'idle') ||
+      Boolean(isOwnerMachine === true && sim.debugPreview?.active && sim.debugPreview?.abState);
+    const isActive = dragging || sim.throwing || isBlending || isTransActive || sim.entranceActive || sim.roamPhase !== 'none' || sim.pressedExtended.size > 0 ||
       sim.sparkles.length > 0 || sim.keyGlows.size > 0 || sim.keyRipples.length > 0 ||
       sim.keyBubbles.length > 0 || sim.bugPhase !== 'none' || sim.goodnightPhase !== 'none' ||
       sim.idleAction !== 'none' || sim.fishPhase !== 'none' ||
+      (sim.t - (sim.headpatFxStart ?? -10) < 1.85) || (sim.t - (sim.pounceFxStart ?? -10) < 1.1) ||
       sim.t < sim.leftTapHoldUntil || sim.t < sim.rightTapHoldUntil || sim.t < sim.cuteFistsUntil ||
       sim.t < sim.tailPetUntil || sim.t < sim.bellyPetUntil ||
       (sim.speechDur > 0 && sim.t < sim.speechStartT + sim.speechDur) ||
       Math.abs(sim.squashSpring.pos) > 0.005 || Math.abs(sim.squashSpring.vel) > 0.02 ||
       sim.mouseLeftFlash > 0.02 || sim.mouseRightFlash > 0.02 ||
-      Math.abs(sim.mouseSmoothX - sim.mouseNormX) > 0.02 || Math.abs(sim.mouseSmoothY - sim.mouseNormY) > 0.02 ||
+      (state.mouseTracking !== false && !state.focusMode && !sim.asleepInCorner && (Math.abs(sim.mouseSmoothX - sim.mouseNormX) > 0.06 || Math.abs(sim.mouseSmoothY - sim.mouseNormY) > 0.06)) ||
       Math.abs(sim.tailSpring.pos) > 0.25 || Math.abs(sim.tailSpring.vel) > 1 ||
       Math.abs(sim.bellySpring.pos) > 0.25 || Math.abs(sim.bellySpring.vel) > 1 ||
       sim.t < sim.dizzyUntil || sim.t < sim.chaseUntil ||
       Math.abs(sim.targetCam.scale - sim.curScale) > 0.01 || sim.t - sim.lastActivityAt < 2.5;
-    return isActive ? 60 : 24;
+    return isActive ? fpsActive : fpsCalm;
   }
 
   function reportOverlayStatus() {
@@ -5488,50 +8245,131 @@
       type: 'overlay.status', version: OVERLAY_VERSION, theme: OVERLAY_THEME,
       mounted: Boolean(document.getElementById(HOST_ID)), atlasLoaded,
       rendererType: glRig ? glRig.getRendererType() : '2d',
-      compactPerch: isCompactPerchActive(),
+      compactPerch: false,
       activeIdleAction: sim.idleAction,
       mouthViseme: sim.mouthViseme,
       happyMix: Number(sim.happyMix.toFixed(3)),
       blinkMix: Number(sim.blinkSmoothMix.toFixed(3)),
       skin: state.skin, scale: state.scale, language: state.language, locale: getLocale(),
-      squeezed: state.squeezed, framing: state.framing, keyHudMode: state.keyHudMode, style: activeManifest.style || 'chibi-soft',
+      squeezed: state.squeezed, framing: state.framing, keyHudMode: state.keyHudMode, style: activeManifest.style || 'grown-adult',
       rect: { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
       viewport: { width: root.innerWidth || 0, height: root.innerHeight || 0 },
     });
   }
 
   function computeV6TypingTarget(side, pts, kin, bs) {
-    const idle = kin.idleTarget || (side === 'L' ? [366, 755] : [634, 755]);
-    const handLen = Math.max(12, Number(kin.handLength) || 48);
+    const rest = kin.tipRest || kin.idleTarget || (side === 'L' ? [366, 789] : [620, 788]);
     if (!pts.length) {
-      return [idle[0] + (side === 'L' ? 6 : -6), idle[1]];
+      const home = kin.idleTarget || rest;
+      return [home[0] + (side === 'L' ? 8 : -8), home[1]];
     }
     const avgX = pts.reduce((s, p) => s + p[0], 0) / pts.length;
     const avgY = pts.reduce((s, p) => s + p[1], 0) / pts.length;
-    const restWorldX = HIP_ANCHOR[0] + (idle[0] - HIP_ANCHOR[0]) * bs;
-    const restWorldY = HIP_ANCHOR[1] + (idle[1] + handLen * 0.38 - HIP_ANCHOR[1]) * bs;
-    const worldDx = side === 'L'
-      ? clamp((avgX - restWorldX) * 0.56, -20, 52)
-      : clamp((avgX - restWorldX) * 0.56, -52, 20);
-    const worldDy = clamp((avgY - restWorldY) * 0.62, -16, 16);
-    return [idle[0] + worldDx / bs, idle[1] + worldDy / bs];
+    const restWorldX = HIP_ANCHOR[0] + (rest[0] - HIP_ANCHOR[0]) * bs;
+    const restWorldY = HIP_ANCHOR[1] + (rest[1] - HIP_ANCHOR[1]) * bs;
+    const [worldDx, worldDy] = comfortZoneOffset(side, avgX - restWorldX, avgY - restWorldY);
+    return [rest[0] + worldDx / bs, rest[1] + worldDy / bs];
   }
 
   function tick(now) {
-    if (document.hidden) { hiddenPaused = true; rafId = 0; return; }
+    rafId = 0;
+    if (document.hidden) { hiddenPaused = true; return; }
     hiddenPaused = false;
     curFpsCap = getTargetFpsCap();
     const minIntervalMs = curFpsCap < 60 ? 1000 / curFpsCap : 0;
     if (minIntervalMs > 0 && now - lastRenderAt < minIntervalMs - 2) {
-      rafId = root.requestAnimationFrame(tick); return;
+      scheduleNextTick(curFpsCap); return;
     }
 
-    const dt = Math.min(0.12, Math.max(0.004, (now - lastNow) / 1000));
+    const rawDt = Math.min(0.12, Math.max(0.004, (now - lastNow) / 1000));
+    const timeScale = (isOwnerMachine === true && sim.debugPreview && sim.debugPreview.active)
+      ? clamp(Number(sim.debugPreview.timeScale) || 1, 0.1, 2)
+      : 1;
+    const dt = rawDt * timeScale;
     lastNow = lastRenderAt = now; sim.t += dt; sim.lastDt = dt;
+    if (sim.throwing && !dragging && state.x != null && state.y != null) {
+      const vwT = Math.max(320, root.innerWidth || 1200);
+      const vhT = Math.max(240, root.innerHeight || 800);
+      const dimsT = getCanvasDims();
+      const maxXT = Math.max(4, vwT - dimsT.w - 4);
+      const maxYT = Math.max(4, vhT - Math.max(48, dimsT.h) - 4);
+      state.x += sim.throwVx * dt;
+      state.y += sim.throwVy * dt;
+      let bounced = false;
+      if (state.x < 4) { state.x = 4; sim.throwVx = Math.abs(sim.throwVx) * 0.48; bounced = true; }
+      else if (state.x > maxXT) { state.x = maxXT; sim.throwVx = -Math.abs(sim.throwVx) * 0.48; bounced = true; }
+      if (state.y < 4) { state.y = 4; sim.throwVy = Math.abs(sim.throwVy) * 0.48; bounced = true; }
+      else if (state.y > maxYT) { state.y = maxYT; sim.throwVy = -Math.abs(sim.throwVy) * 0.48; bounced = true; }
+      if (bounced) triggerSquashImpulse(-0.9);
+      const dampT = Math.exp(-dt * 4.2);
+      sim.throwVx *= dampT;
+      sim.throwVy *= dampT;
+      hostEl.style.right = hostEl.style.bottom = '';
+      hostEl.style.left = `${Math.round(state.x)}px`;
+      hostEl.style.top = `${Math.round(state.y)}px`;
+      positionFloatingOverlays();
+      if (Math.hypot(sim.throwVx, sim.throwVy) < 22) {
+        sim.throwing = false;
+        sim.throwVx = 0;
+        sim.throwVy = 0;
+        state.x = Math.round(state.x);
+        state.y = Math.round(state.y);
+        saveState({ x: state.x, y: state.y });
+      }
+    }
+    if (state.focusMode) {
+      if (!sim.focusStartAt) sim.focusStartAt = sim.t;
+      const fDur = sim.t - sim.focusStartAt;
+      if (fDur > (sim.longestFocusSec || 0)) sim.longestFocusSec = fDur;
+    } else if (sim.focusStartAt) {
+      sim.focusStartAt = 0;
+    }
+    if (isOwnerMachine === true && sim.debugPreview && sim.debugPreview.active && sim.debugPreview.abState) {
+      const ab = sim.debugPreview.abState;
+      if (ab.stage === 'dwell_a') {
+        ab.elapsed += dt;
+        if (ab.elapsed >= ab.dwellSec) {
+          ab.stage = 'to_b';
+          ab.elapsed = 0;
+          applyDebugSingleAction(ab.toId, { fromAb: true });
+        }
+      }
+    }
+    if (sim.outfitTrans && sim.outfitTrans.phase !== 'idle') {
+      const ot = sim.outfitTrans;
+      ot.elapsed += dt;
+      if (ot.phase === 'anticipation') {
+        const u = clamp(ot.elapsed / Math.max(0.02, ot.antSec), 0, 1);
+        ot.sqX = lerp(1, 1.045, smoothStep(u));
+        ot.sqY = lerp(1, 0.935, smoothStep(u));
+        ot.blinkReq = true;
+        if (u >= 1 && !ot.swapped) {
+          ot.swapped = true;
+          ot.phase = 'peak_swap';
+          const fn = ot.pendingSwap;
+          ot.pendingSwap = null;
+          if (typeof fn === 'function') fn();
+          ot.phase = 'overshoot';
+          ot.elapsed = 0;
+        }
+      } else if (ot.phase === 'overshoot') {
+        const u = clamp(ot.elapsed / Math.max(0.02, ot.overSec), 0, 1);
+        const decay = 1 - easeOutCubic(u);
+        ot.sqX = lerp(1, 0.98, decay);
+        ot.sqY = lerp(1, 1.03, decay);
+        ot.blinkReq = u < 0.25;
+        if (u >= 1) {
+          ot.phase = 'idle';
+          ot.sqX = 1; ot.sqY = 1; ot.blinkReq = false;
+        }
+      }
+    } else if (sim.outfitTrans) {
+      sim.outfitTrans.sqX = 1; sim.outfitTrans.sqY = 1; sim.outfitTrans.blinkReq = false;
+    }
     if (sim.pressedLocal.size > 0) {
       let expired = false;
       for (const code of Array.from(sim.pressedLocal)) {
-        if (!sim.pressedRemote.has(code) && (sim.t - (localKeyDownAt.get(code) ?? sim.t)) > 0.55) {
+        if (!sim.pressedRemote.has(code) && (sim.t - (localKeyDownAt.get(code) ?? sim.t)) > 1.2) {
           sim.pressedLocal.delete(code);
           localKeyDownAt.delete(code);
           expired = true;
@@ -5563,7 +8401,7 @@
       sim.bugElapsed += dt; const el = sim.bugElapsed, [bx, by] = activeGeom.bugHome || [232, 646];
       if (el < 1.05) { sim.bugPhase = 'spot'; sim.bugProgress = el / 1.05; sim.bugX = bx + Math.sin(el * 9.5) * 42; sim.bugY = by + Math.cos(el * 6.8) * 9; }
       else if (el < 1.55) { if (!sim.bugSlapTrig) { sim.bugSlapTrig = true; sim.rightTapPulse = 1; sim.sitBounceSpring.vel -= 120; spawnSparkles(sim.bugX, sim.bugY, 7, 46); } sim.bugPhase = 'slap'; sim.bugProgress = (el - 1.05) / 0.5; }
-      else if (el < 3.4) { if (!sim.bugWinTrig) { sim.bugWinTrig = true; sim.happyUntil = Math.max(sim.happyUntil, sim.t + 2); setWhisper(t('bugWinWhisper'), 3.2, 'happy'); } sim.bugPhase = 'victory'; sim.bugProgress = (el - 1.55) / 1.85; }
+      else if (el < 3.4) { if (!sim.bugWinTrig) { sim.bugWinTrig = true; sim.errorsFixedCount = (sim.errorsFixedCount || 0) + 1; sim.happyUntil = Math.max(sim.happyUntil, sim.t + 2); playSoftSfx('chime'); setWhisper(t('bugWinWhisper'), 3.2, 'happy'); } sim.bugPhase = 'victory'; sim.bugProgress = (el - 1.55) / 1.85; }
       else sim.bugPhase = 'none';
     }
     if (sim.fishPhase !== 'none') {
@@ -5574,9 +8412,93 @@
         if (sim.fishCrumbs[i].age >= sim.fishCrumbs[i].dur) sim.fishCrumbs.splice(i, 1);
       }
     }
+    const slouchCfg = (SHARED_RULES.slouch && typeof SHARED_RULES.slouch === 'object') ? SHARED_RULES.slouch : {};
+    const slouchStartSec = Number(slouchCfg.startSec) || 25.0;
+    const slouchFullSec = Number(slouchCfg.fullSec) || 55.0;
+    const slouchPoseThr = Number(slouchCfg.poseBlendThreshold) || 0.55;
+    if (sim.idleAction === 'none' && sim.roamPhase === 'none' && !state.squeezed && !sim.asleepInCorner && sim.pressedExtended.size === 0 && (sim.t - sim.lastTypingAt) > 2.5 && sim.t >= sim.headpatUntil && sim.t >= sim.bellyPetUntil && sim.t >= sim.tailPetUntil && !sim.cuteFistsActive && sim.bugPhase === 'none' && sim.fishPhase === 'none') {
+      sim.idleSlouchSec = (sim.idleSlouchSec || 0) + dt;
+      sim.slouchFactor = sim.idleSlouchSec <= slouchStartSec
+        ? 0
+        : smoothStep(clamp((sim.idleSlouchSec - slouchStartSec) / Math.max(1, slouchFullSec - slouchStartSec), 0, 1));
+    } else if (sim.idleAction === 'shift_posture') {
+      const sp = clamp((sim.t - sim.idleActionStart) / Math.max(0.01, sim.idleActionDur), 0, 1);
+      const startSl = Number(sim.shiftStartSlouch) || 0.65;
+      sim.slouchFactor = sp < 0.22
+        ? startSl
+        : sp < 0.72
+          ? lerp(startSl, 0, smoothStep((sp - 0.22) / 0.50))
+          : 0;
+      if (sp >= 0.72) sim.idleSlouchSec = 0;
+    } else {
+      sim.idleSlouchSec = 0;
+      sim.slouchFactor = Math.max(0, (sim.slouchFactor || 0) - dt * 2.5);
+    }
+    if (sim.idleAction !== 'none') {
+      const actP = clamp((sim.t - sim.idleActionStart) / Math.max(0.01, sim.idleActionDur), 0, 1);
+      if (sim.idleAction === 'play_tail' && actP >= (Number(SHARED_RULES.multiPhaseBeats?.play_tail?.releaseP) || 0.48) && sim.tailReleasedAt < sim.idleActionStart) {
+        sim.tailReleasedAt = sim.t;
+        sim.tailSpring.vel += 260;
+        sim.sitBounceSpring.vel -= 78;
+        sim.ahogeSpring.vel -= 95;
+        spawnSparkles(ANCHOR_TAIL[0], ANCHOR_TAIL[1] - 20, 7, 52);
+      } else if (sim.idleAction === 'peek_master' && actP >= (Number(SHARED_RULES.multiPhaseBeats?.peek_master?.winkStartP) || 0.45) && sim.winkSpawnedForRun !== sim.idleActionStart) {
+        sim.winkSpawnedForRun = sim.idleActionStart;
+        const wDur = Number(SHARED_RULES.multiPhaseBeats?.peek_master?.winkParticleDurSec) || 1.85;
+        const [wx0, wy0] = getOutfitEntry(state.outfit)?.seatedActions?.pose_peek_wink ? [556, 286] : [(EYE_R[0] || 570) + 18, (EYE_R[1] || 355) - 24];
+        sim.winkParticles.push({ x: wx0, y: wy0, vx: 98, vy: -32, age: 0, dur: wDur });
+        if (sim.winkParticles.length > 4) sim.winkParticles.shift();
+        sim.ahogeSpring.vel -= 65;
+      } else if (sim.idleAction === 'catch_star' && actP >= (Number(SHARED_RULES.multiPhaseBeats?.catch_star?.catchP) || 0.54) && sim.starCatchBurstAt < sim.idleActionStart) {
+        sim.starCatchBurstAt = sim.t;
+        sim.sitBounceSpring.vel -= 95;
+        sim.ahogeSpring.vel -= 85;
+        spawnSparkles(CATCH_STAR_TARGET[0], CATCH_STAR_TARGET[1], 10, 58);
+      } else if (sim.idleAction === 'look_around' && actP >= 0.50 && !sim.lookSwapTrig) {
+        sim.lookSwapTrig = true;
+        sim.ahogeSpring.vel += 65;
+      } else if (sim.idleAction === 'double_blink_daze' && actP >= 0.82 && !sim.dazeSnapTrig) {
+        sim.dazeSnapTrig = true;
+        sim.blinkStart = sim.t;
+        sim.ahogeSpring.vel -= 95;
+      }
+    }
+    for (let i = sim.winkParticles.length - 1; i >= 0; i--) {
+      sim.winkParticles[i].age += dt;
+      if (sim.winkParticles[i].age >= sim.winkParticles[i].dur) sim.winkParticles.splice(i, 1);
+    }
     if (sim.idleAction !== 'none' && (sim.t - sim.idleActionStart) >= sim.idleActionDur) {
+      if (sim.idleAction === 'shift_posture') {
+        sim.slouchFactor = 0;
+        sim.idleSlouchSec = 0;
+      }
       sim.idleAction = 'none';
     }
+    let wantActionPose = null;
+    const dbgForcePose = (isOwnerMachine === true && sim.debugPreview && sim.debugPreview.active) ? sim.debugPreview.forcePoseKey : null;
+    const poseBlocked = !isHybridV6Manifest(activeManifest) || !sim.catVisible || sim.roamPhase !== 'none' ||
+      state.squeezed || Math.abs(sim.entranceOffsetX) > 1.5 ||
+      (!dbgForcePose && (
+        sim.t < sim.dizzyUntil || sim.t < sim.chaseUntil ||
+        sim.cuteFistsActive || sim.bugPhase !== 'none' || sim.fishPhase !== 'none' ||
+        sim.pressedExtended.size > 0 || (sim.t - sim.lastTypingAt) < 0.75 || sim.mouseGrabActive
+      ));
+    if (!poseBlocked) {
+      const oidNow = state.outfit === 'starry-jk' ? 'starry-jk' : 'starry-dress';
+      const entryNow = getOutfitEntry(oidNow);
+      const pickAvail = (pk) => (pk && (!outfitManifest || entryNow?.seatedActions?.[pk]) ? pk : null);
+      if (dbgForcePose) wantActionPose = dbgForcePose;
+      else if (sim.goodnightPhase === 'recap') wantActionPose = pickAvail(ACTION_FRAME_FOR_EVENT.goodnight_wave);
+      else if (sim.goodnightPhase === 'lantern_wave') wantActionPose = pickAvail(ACTION_FRAME_FOR_EVENT.goodnight_sleep);
+      else if (sim.idleAction !== 'none') {
+        const curIaP = clamp((sim.t - sim.idleActionStart) / Math.max(0.01, sim.idleActionDur), 0, 1);
+        wantActionPose = pickAvail(getMultiPhaseActionPose(sim.idleAction, curIaP));
+      } else if (sim.t < sim.eventPoseUntil && sim.eventPoseKey) wantActionPose = pickAvail(sim.eventPoseKey);
+      else if ((sim.slouchFactor || 0) >= slouchPoseThr) wantActionPose = pickAvail('pose_slouch');
+      else if (sim.t - sim.lastActivityAt >= 28) wantActionPose = pickAvail(ACTION_FRAME_FOR_EVENT.idle_lounge);
+    }
+    stepPoseTransition(wantActionPose, dt);
+    const expMix = (cur, tgt, rate) => cur + (tgt - cur) * (1 - Math.exp(-dt * rate));
     if (sim.goodnightPhase !== 'none' && sim.goodnightPhase !== 'done') {
       sim.goodnightElapsed += dt; const el = sim.goodnightElapsed;
       if (el < 1.8) { sim.goodnightPhase = 'recap'; sim.goodnightAlpha = 1; }
@@ -5593,26 +8515,28 @@
     // Continuous smooth Live2D state machine + 150-300ms crossfade blending
     const walkingNow = sim.catVisible && sim.roamPhase === 'none' && (Math.abs(sim.entranceOffsetX) > 1.5 || sim.entranceAlpha < 0.99);
     if (walkingNow) {
-      const wp = clamp((sim.entranceElapsed - 0.42) / 1.40, 0, 1);
-      sim.walkStridePhase = wp * Math.PI * 6;
       sim.hipSway = Math.sin(sim.walkStridePhase) * 4.2;
       sim.armSwing = Math.sin(sim.walkStridePhase) * 16;
     } else {
       sim.hipSway = lerp(sim.hipSway, 0, Math.min(1, dt * 12));
       sim.armSwing = lerp(sim.armSwing, 0, Math.min(1, dt * 12));
     }
-    const cuteFistTarget = (!walkingNow && sim.t < sim.cuteFistsUntil && sim.t >= sim.dizzyUntil) ? 1 : 0;
-    const leftTarget = (!walkingNow && cuteFistTarget < 0.5 && (sim.leftDown || sim.t < sim.leftTapHoldUntil)) ? 1 : 0;
-    const rightTarget = (!walkingNow && cuteFistTarget < 0.5 && (sim.rightDown || sim.t < sim.rightTapHoldUntil || sim.bugPhase === 'slap')) ? 1 : 0;
+    const dbgForceRig = (isOwnerMachine === true && sim.debugPreview && sim.debugPreview.active) ? sim.debugPreview.forceRigPose : null;
+    const cuteFistTarget = (dbgForceRig === 'pose_cute_fists') || (!walkingNow && sim.t < sim.cuteFistsUntil && sim.t >= sim.dizzyUntil) ? 1 : 0;
+    const leftTarget = (dbgForceRig === 'pose_right_tap') || (!walkingNow && cuteFistTarget < 0.5 && (sim.leftDown || sim.t < sim.leftTapHoldUntil)) ? 1 : 0;
+    const rightTarget = (dbgForceRig === 'pose_left_tap') || (!walkingNow && cuteFistTarget < 0.5 && (sim.rightDown || sim.t < sim.rightTapHoldUntil || sim.bugPhase === 'slap')) ? 1 : 0;
     const dizzyNow = sim.t < sim.dizzyUntil;
     const menuOpenNow = menuEl.classList.contains('is-open');
     const proxReachOn = !dizzyNow && sim.t < sim.proximityChaseUntil && sim.t - sim.lastTypingAt >= 1.4 && state.mouseTracking !== false && !menuOpenNow && !statsOpen;
     const reachTarget = (!walkingNow && cuteFistTarget < 0.5 && !dizzyNow && (sim.t < sim.chaseUntil || proxReachOn)) ? 1 : 0;
     const iaP = sim.idleAction !== 'none' ? clamp((sim.t - sim.idleActionStart) / Math.max(0.01, sim.idleActionDur), 0, 1) : 0;
     const iaEnv = sim.idleAction !== 'none' ? Math.sin(iaP * Math.PI) : 0;
-    const happyAction = ['catch_star', 'play_tail', 'music_bob', 'sip_milk_tea', 'groom_paw'].includes(sim.idleAction) && iaEnv > 0.15;
+    const catchStarCaught = sim.idleAction === 'catch_star' && iaP >= (Number(SHARED_RULES.multiPhaseBeats?.catch_star?.catchP) || 0.54);
+    const happyAction = (['play_tail', 'music_bob', 'sip_milk_tea', 'groom_paw'].includes(sim.idleAction) && iaEnv > 0.15) || catchStarCaught;
     const happyTarget = (reachTarget < 0.5 && !dizzyNow && (cuteFistTarget > 0.5 || happyAction || sim.t < sim.headpatUntil || sim.t < sim.bellyPetUntil || sim.t < sim.happyUntil || sim.expressionOverride === 'happy' || sim.bugPhase === 'victory' || sim.goodnightPhase === 'recap' || sim.goodnightPhase === 'lantern_wave' || sim.fishPhase === 'munch' || sim.fishPhase === 'bloom')) ? 1 : 0;
-    const sceneNow = state.sceneOverride !== 'auto' ? state.sceneOverride : sim.activeScene;
+    const sceneNow = (isOwnerMachine === true && sim.debugPreview?.active && sim.debugPreview.forceScene)
+      ? sim.debugPreview.forceScene
+      : (state.sceneOverride !== 'auto' ? state.sceneOverride : sim.activeScene);
     const cozyTarget = (sim.expressionOverride === 'cozy' || sceneNow === 'night' || sceneNow === 'comfort' || ['desk_doze', 'warm_paws', 'double_blink_daze', 'sip_milk_tea'].includes(sim.idleAction)) ? 1 : 0;
     const blushTarget = clamp((sim.t < sim.headpatUntil || sim.t < sim.bellyPetUntil || cuteFistTarget > 0.5 || sim.fishPhase === 'munch' || sim.idleAction === 'stretch_yawn' || sim.idleAction === 'warm_paws' ? 0.88 : 0.30) + happyTarget * 0.18, 0, 1);
     const typingTarget = (sim.t - sim.lastTypingAt < 1.35 && reachTarget < 0.5 && cuteFistTarget < 0.5 && !dizzyNow) ? 1 : 0;
@@ -5643,17 +8567,66 @@
       else if (blinkEl < bClose + bHold) blinkTarget = 1;
       else blinkTarget = 1 - smoothStep((blinkEl - bClose - bHold) / bOpen);
     }
+    if (sim.idleAction === 'peek_master' && iaP >= 0.45 && iaP <= 0.85) blinkTarget = 0;
+    if (sim.idleAction === 'catch_star' && iaP < (Number(SHARED_RULES.multiPhaseBeats?.catch_star?.catchP) || 0.54)) blinkTarget = 0;
     if (sim.expressionOverride === 'blink') blinkTarget = 1;
     if (sim.idleAction === 'stretch_yawn' && iaP > 0.16 && iaP < 0.84) blinkTarget = Math.max(blinkTarget, 0.94);
     if (sim.idleAction === 'desk_doze' && iaP < 0.84) blinkTarget = Math.max(blinkTarget, 0.95);
-    const perchCheck = isCompactPerchActive();
+    if (sim.poseTrans?.blinkReq || sim.outfitTrans?.blinkReq) blinkTarget = 1;
+    // Blink-masked base expression swap (50ms close -> binary swap base expr at closed eye -> 90ms open)
+    if (isHybridV6Manifest(activeManifest)) {
+      const wantBaseExpr = (activeLayers.expr_happy_purr && happyTarget > 0.5)
+        ? 'expr_happy_purr'
+        : (activeLayers.expr_sleepy && (sim.idleAction === 'desk_doze' || sceneNow === 'night' || cozyTarget > 0.5))
+          ? 'expr_sleepy'
+          : (activeLayers.expr_comfort && (sceneNow === 'comfort' || sim.idleAction === 'sip_milk_tea' || sim.idleAction === 'warm_paws'))
+            ? 'expr_comfort'
+            : (activeLayers.expr_curious && (sim.idleAction === 'ear_radar' || sim.idleAction === 'look_around' || sim.idleAction === 'count_stars' || reachTarget > 0.5))
+              ? 'expr_curious'
+              : (activeLayers.expr_focus && (typingTarget > 0.5 || sceneNow === 'academic'))
+                ? 'expr_focus'
+                : null;
+      const exprCfg = getTransClass('expression_blink', { closeMs: 50, openMs: 90 });
+      const et = sim.exprTrans;
+      if (et.phase === 'idle' && wantBaseExpr !== sim.currentV6BaseExpr) {
+        if (prefersReducedMotion) {
+          sim.currentV6BaseExpr = wantBaseExpr;
+        } else {
+          et.phase = 'closing';
+          et.target = wantBaseExpr;
+          et.elapsed = 0;
+          et.closeSec = (Number(exprCfg.closeMs) || 50) / 1000;
+          et.openSec = (Number(exprCfg.openMs) || 90) / 1000;
+          et.swapped = false;
+        }
+      }
+      if (et.phase === 'closing') {
+        et.elapsed += dt;
+        const cu = clamp(et.elapsed / Math.max(0.015, et.closeSec), 0, 1);
+        blinkTarget = Math.max(blinkTarget, smoothStep(cu));
+        if (cu >= 1) {
+          sim.currentV6BaseExpr = et.target;
+          et.swapped = true;
+          et.phase = 'opening';
+          et.elapsed = 0;
+        }
+      } else if (et.phase === 'opening') {
+        et.elapsed += dt;
+        const ou = clamp(et.elapsed / Math.max(0.02, et.openSec), 0, 1);
+        blinkTarget = Math.max(blinkTarget, 1 - smoothStep(ou));
+        if (ou >= 1) {
+          et.phase = 'idle';
+          et.target = null;
+        }
+      }
+    }
+    const perchCheck = false;
     const typingPostureTarget = (!walkingNow && !perchCheck && cuteFistTarget < 0.5 && reachTarget < 0.5 && !dizzyNow && sim.idleAction === 'none' && sim.t - sim.lastTypingAt < 3.0) ? 1 : 0;
     const wfTarget = sim.workflowState !== 'idle' ? 1 : 0;
 
-    const expMix = (cur, tgt, rate) => cur + (tgt - cur) * (1 - Math.exp(-dt * rate));
     sim.leftArmMix = expMix(sim.leftArmMix, leftTarget, leftTarget > sim.leftArmMix ? 24 : 14);
     sim.rightArmMix = expMix(sim.rightArmMix, rightTarget, rightTarget > sim.rightArmMix ? 24 : 14);
-    sim.typingPostureMix = expMix(sim.typingPostureMix, typingPostureTarget, typingPostureTarget > sim.typingPostureMix ? 18 : 3.6);
+    sim.typingPostureMix = expMix(sim.typingPostureMix, typingPostureTarget, typingPostureTarget > sim.typingPostureMix ? 10.5 : 3.6);
     sim.reachArmMix = expMix(sim.reachArmMix, reachTarget, reachTarget > sim.reachArmMix ? 15 : 11);
     if (sim.reachArmMix > 0.01) {
       sim.reachGrabPhase += dt * 3.2;
@@ -5674,14 +8647,61 @@
       else sim.keyPressAnim.set(k.code, nextVal);
     }
     stepTenFingers(dt, false);
-    sim.cuteFistMix = expMix(sim.cuteFistMix, cuteFistTarget, 14);
+    // 4-beat binary swap for torso_body <-> pose_cute_fists (90ms tuck -> peak swap -> 190ms overshoot)
+    const wantCuteFists = cuteFistTarget > 0.5;
+    const cft = sim.cuteFistsTrans;
+    if (wantCuteFists !== sim.cuteFistsActive && cft.phase === 'idle') {
+      const r2r = getTransClass('rig_to_rig', { anticipationMs: 90, overshootMs: 190 });
+      cft.phase = 'anticipation';
+      cft.target = wantCuteFists;
+      cft.elapsed = 0;
+      cft.antSec = prefersReducedMotion ? 0.01 : (Number(r2r.anticipationMs) || 90) / 1000;
+      cft.overSec = prefersReducedMotion ? 0.01 : (Number(r2r.overshootMs) || 190) / 1000;
+      cft.swapped = false;
+    }
+    if (cft.phase === 'anticipation') {
+      cft.elapsed += dt;
+      const u = clamp(cft.elapsed / Math.max(0.01, cft.antSec), 0, 1);
+      if (sim.poseTrans.phase === 'idle') {
+        sim.poseTrans.sqX = lerp(1, 1.05, smoothStep(u));
+        sim.poseTrans.sqY = lerp(1, 0.93, smoothStep(u));
+      }
+      if (u >= 1) {
+        sim.cuteFistsActive = Boolean(cft.target);
+        sim.cuteFistMix = sim.cuteFistsActive ? 1 : 0;
+        cft.swapped = true;
+        cft.phase = 'overshoot';
+        cft.elapsed = 0;
+        sim.sitBounceSpring.vel -= sim.cuteFistsActive ? 95 : 65;
+        sim.ahogeSpring.vel -= sim.cuteFistsActive ? 105 : 70;
+        if (sim.cuteFistsActive) {
+          spawnSparkles(NECK_ANCHOR[0] - 85, NECK_ANCHOR[1] - 30, 4, 38, 'heart');
+          spawnSparkles(NECK_ANCHOR[0] + 85, NECK_ANCHOR[1] - 30, 4, 38, 'heart');
+        }
+      }
+    } else if (cft.phase === 'overshoot') {
+      cft.elapsed += dt;
+      const u = clamp(cft.elapsed / Math.max(0.01, cft.overSec), 0, 1);
+      if (sim.poseTrans.phase === 'idle') {
+        const decay = 1 - easeOutCubic(u);
+        sim.poseTrans.sqX = lerp(1, 0.96, decay);
+        sim.poseTrans.sqY = lerp(1, 1.05, decay);
+      }
+      if (u >= 1) {
+        cft.phase = 'idle';
+        if (sim.poseTrans.phase === 'idle') { sim.poseTrans.sqX = 1; sim.poseTrans.sqY = 1; }
+      }
+    } else {
+      sim.cuteFistMix = sim.cuteFistsActive ? 1 : 0;
+    }
     sim.happyMix = expMix(sim.happyMix, happyTarget, 9.5);
     sim.cozyMix = expMix(sim.cozyMix, cozyTarget, 6.5);
     sim.blushMix = expMix(sim.blushMix, blushTarget, 7.5);
     sim.squintMix = expMix(sim.squintMix, squintTarget, 9.0);
     sim.browY = expMix(sim.browY, browTarget, 8.5);
     sim.blinkSmoothMix = expMix(sim.blinkSmoothMix, blinkTarget, 24);
-    const winkOffsetR = sim.idleAction === 'peek_master' ? 0.90 * iaEnv : 0;
+    const winkOffsetR = (sim.idleAction === 'peek_master' && iaP >= 0.45 && iaP <= 0.85) ? 0.95 : 0;
+    if (sim.idleAction === 'peek_master' && iaP >= 0.45 && iaP <= 0.85) sim.blinkSmoothMix = 0;
     sim.eyeOpenL = clamp(1 - sim.blinkSmoothMix - sim.squintMix * 0.25, 0, 1);
     sim.eyeOpenR = clamp(1 - Math.max(sim.blinkSmoothMix, winkOffsetR) - sim.squintMix * 0.25, 0, 1);
     sim.typingFocusMix = expMix(sim.typingFocusMix, typingTarget, typingTarget > 0.5 ? 9.5 : 4.5);
@@ -5693,13 +8713,48 @@
     const mouseVelX = (sim.mouseSmoothX - prevMouseSx) / Math.max(0.008, dt);
     const rightTypingFree = !sim.rightDown && (sim.t - sim.rightTypingBusyAt >= 0.35);
     const mouseGrabTarget = (
-      state.mouseTracking !== false && !walkingNow && !perchCheck && cuteFistTarget < 0.5 && !dizzyNow &&
-      rightTypingFree && (sim.t - sim.lastMouseWaveT < 2.2) && sim.idleAction === 'none'
+      dbgForceRig === 'pose_left_tap' ||
+      (state.mouseTracking !== false && !walkingNow && !perchCheck && cuteFistTarget < 0.5 && !dizzyNow &&
+        rightTypingFree && (sim.t - sim.lastMouseWaveT < 2.2) && sim.idleAction === 'none')
     ) ? 1 : 0;
-    sim.mouseGrabMix = expMix(sim.mouseGrabMix || 0, mouseGrabTarget, mouseGrabTarget > sim.mouseGrabMix ? 14 : 6.5);
-    sim.mouseWaveDx = expMix(sim.mouseWaveDx || 0, clamp(sim.mouseSmoothX * 24, -22, 26), 14);
-    sim.mouseWaveDy = expMix(sim.mouseWaveDy || 0, clamp(sim.mouseSmoothY * 11, -10, 12), 14);
-    sim.mouseWaveTilt = expMix(sim.mouseWaveTilt || 0, clamp(mouseVelX * 0.018, -0.10, 0.10), 12);
+    // Lean/reach anticipation -> midpoint binary swap for idle_hand_R + desk mouse <-> pose_left_tap
+    const wantMouseGrab = mouseGrabTarget > 0.5;
+    const mgt = sim.mouseGrabTrans;
+    if (wantMouseGrab !== sim.mouseGrabActive && mgt.phase === 'idle') {
+      mgt.phase = 'anticipation';
+      mgt.target = wantMouseGrab;
+      mgt.elapsed = 0;
+      mgt.antSec = prefersReducedMotion ? 0.01 : 0.07;
+      mgt.overSec = prefersReducedMotion ? 0.01 : 0.12;
+      mgt.swapped = false;
+    }
+    if (mgt.phase === 'anticipation') {
+      mgt.elapsed += dt;
+      if (mgt.elapsed >= mgt.antSec) {
+        sim.mouseGrabActive = Boolean(mgt.target);
+        sim.mouseGrabMix = sim.mouseGrabActive ? 1 : 0;
+        mgt.swapped = true;
+        mgt.phase = 'overshoot';
+        mgt.elapsed = 0;
+      }
+    } else if (mgt.phase === 'overshoot') {
+      mgt.elapsed += dt;
+      if (mgt.elapsed >= mgt.overSec) mgt.phase = 'idle';
+    } else {
+      sim.mouseGrabMix = sim.mouseGrabActive ? 1 : 0;
+    }
+    const idleWaveActive = (
+      state.mouseTracking !== false && !walkingNow && !perchCheck && !dizzyNow &&
+      rightTypingFree && !prefersReducedMotion && sim.idleAction === 'none' &&
+      (sim.t - sim.lastMouseWaveT >= 2.2) && (sim.t - sim.lastTypingAt >= 1.8) &&
+      Math.abs(sim.mouseNormX) < 0.04
+    );
+    const effMouseX = idleWaveActive ? Math.sin(sim.t * 1.15) * 0.65 : sim.mouseSmoothX;
+    const effMouseY = idleWaveActive ? Math.sin(sim.t * 0.85 + 0.6) * 0.40 : sim.mouseSmoothY;
+    const effTiltSrc = idleWaveActive ? Math.cos(sim.t * 1.15) * 0.08 : clamp(mouseVelX * 0.022, -0.14, 0.14);
+    sim.mouseWaveDx = expMix(sim.mouseWaveDx || 0, clamp(effMouseX * 30, -28, 30), 14);
+    sim.mouseWaveDy = expMix(sim.mouseWaveDy || 0, clamp(effMouseY * 14, -12, 14), 14);
+    sim.mouseWaveTilt = expMix(sim.mouseWaveTilt || 0, clamp(effTiltSrc, -0.14, 0.14), 12);
     sim.mouseClickPulse = Math.max(0, (sim.mouseClickPulse || 0) - dt * 6.5);
     sim.mouseLeftFlash = Math.max(0, sim.mouseLeftFlash - dt * 5.2);
     sim.mouseRightFlash = Math.max(0, sim.mouseRightFlash - dt * 5.2);
@@ -5719,30 +8774,36 @@
     }
     if (sim.idleAction === 'ear_radar') {
       const scanEnv = Math.sin(iaP * Math.PI);
-      aimLookX = lerp(aimLookX, Math.sin((sim.t - sim.idleActionStart) * 4.5) * 0.72, scanEnv);
+      aimLookX = lerp(aimLookX, Math.sin((sim.t - sim.idleActionStart) * 4.5) * 0.78, scanEnv);
       aimLookY = lerp(aimLookY, -0.25, scanEnv);
     } else if (sim.idleAction === 'look_around') {
-      aimLookX = Math.sin(iaP * Math.PI * 2) * 0.88 * iaEnv;
-      aimLookY = -0.14 * iaEnv;
+      const yaw = iaP < 0.18 ? lerp(0, -1, easeInOutCubic(iaP / 0.18))
+        : iaP < 0.40 ? -1
+          : iaP < 0.60 ? lerp(-1, 1, easeInOutCubic((iaP - 0.40) / 0.20))
+            : iaP < 0.82 ? 1
+              : lerp(1, 0, easeInOutCubic((iaP - 0.82) / 0.18));
+      aimLookX = yaw * 0.96;
+      aimLookY = -0.10 * iaEnv;
     } else if (sim.idleAction === 'count_stars') {
-      aimLookX = lerp(0.15, 0.58, iaP) * iaEnv;
+      aimLookX = lerp(0.15, 0.62, iaP) * iaEnv;
       aimLookY = -0.82 * iaEnv;
     } else if (sim.idleAction === 'play_tail') {
-      aimLookX = 0.86 * iaEnv;
-      aimLookY = 0.34 * iaEnv;
+      const relP = Number(SHARED_RULES.multiPhaseBeats?.play_tail?.releaseP) || 0.48;
+      aimLookX = (iaP < relP ? 0.84 : 0.96) * iaEnv;
+      aimLookY = (iaP < relP ? 0.34 : 0.12) * iaEnv;
     } else if (sim.idleAction === 'catch_star') {
       const [sx0, sy0] = getCatchStarStagePos(iaP);
-      aimLookX = lerp(aimLookX, clamp((sx0 - 512) / 260, -1, 1), iaEnv);
-      aimLookY = lerp(aimLookY, clamp((sy0 - 330) / 220, -1, 1), iaEnv);
+      aimLookX = lerp(aimLookX, clamp((sx0 - 512) / 260, -1, 1), Math.max(0.55, iaEnv));
+      aimLookY = lerp(aimLookY, clamp((sy0 - 330) / 220, -1, 1), Math.max(0.55, iaEnv));
     } else if (sim.idleAction === 'wipe_keyboard') {
-      aimLookX = Math.sin((sim.t - sim.idleActionStart) * 5.2) * 0.45 * iaEnv;
-      aimLookY = 0.68 * iaEnv;
+      aimLookX = Math.sin((sim.t - sim.idleActionStart) * 5.2) * 0.52 * iaEnv;
+      aimLookY = 0.70 * iaEnv;
     } else if (sim.idleAction === 'chin_rest') {
       aimLookX = lerp(aimLookX, -0.18, iaEnv);
       aimLookY = lerp(aimLookY, 0.14, iaEnv);
     } else if (sim.idleAction === 'peek_master') {
-      aimLookX = lerp(aimLookX, -0.12, iaEnv);
-      aimLookY = lerp(aimLookY, 0.04, iaEnv);
+      aimLookX = lerp(aimLookX, -0.06, iaEnv);
+      aimLookY = lerp(aimLookY, 0.02, iaEnv);
     }
 
     const lB = Math.min(1, dt * (sim.t < sim.chaseUntil ? 16 : 10.5));
@@ -5754,7 +8815,11 @@
     sim.headAy = clamp((nextHeadVy - sim.headVy) / dt, -90, 90);
     sim.headVx = nextHeadVx; sim.headVy = nextHeadVy;
 
-    sim.leftTapPulse = Math.max(0, sim.leftTapPulse - dt * 6.5); sim.rightTapPulse = Math.max(0, sim.rightTapPulse - dt * 6.5);
+    sim.leftTapPulse = Math.max(0, sim.leftTapPulse - dt * 5.0); sim.rightTapPulse = Math.max(0, sim.rightTapPulse - dt * 5.0);
+    const effTapL = (sim.leftDown || sim.t < sim.leftTapHoldUntil) ? 1 : 0;
+    const effTapR = (sim.rightDown || sim.t < sim.rightTapHoldUntil) ? 1 : 0;
+    sim.leftTapSmooth = expMix(sim.leftTapSmooth || 0, effTapL, effTapL > (sim.leftTapSmooth || 0) ? 35 : 13);
+    sim.rightTapSmooth = expMix(sim.rightTapSmooth || 0, effTapR, effTapR > (sim.rightTapSmooth || 0) ? 35 : 13);
     sim.evolutionFlash = Math.max(0, sim.evolutionFlash - dt * 1.15);
 
     const breeze = fbm1D(sim.t * 0.85, 2.1, 3) * 3.4;
@@ -5768,8 +8833,9 @@
     stepSpring(sim.squashSpring, 0, 195, 10.5, dt);
 
     // 5-node coupled spring tail chain
-    const tailFreq = (sim.happyMix > 0.45 || sim.t < sim.tailPetUntil || sim.idleAction === 'play_tail') ? 6.4 : 2.1;
-    const tailAmp = sim.t < sim.tailPetUntil ? 18 : sim.idleAction === 'play_tail' ? 21 : sim.happyMix > 0.45 ? 14 : 7.5;
+    const playTailReleased = sim.idleAction === 'play_tail' && iaP >= (Number(SHARED_RULES.multiPhaseBeats?.play_tail?.releaseP) || 0.48);
+    const tailFreq = playTailReleased ? 10.5 : sim.idleAction === 'play_tail' ? 2.2 : (sim.happyMix > 0.45 || sim.t < sim.tailPetUntil) ? 6.4 : 2.1;
+    const tailAmp = playTailReleased ? 30 : sim.idleAction === 'play_tail' ? 7 : sim.t < sim.tailPetUntil ? 18 : sim.happyMix > 0.45 ? 14 : 7.5;
     for (let ni = 0; ni < 5; ni++) {
       const node = sim.tailChain[ni];
       const u = ni / 4;
@@ -5787,7 +8853,7 @@
     }
 
     // 3-joint articulated arm FK/IK targets
-    const perchOn = isCompactPerchActive();
+    const perchOn = false;
     const kinL = ARM_KINEMATICS.L || { idleTarget: [298, 796], keyboardHome: [380, 818] };
     const kinR = ARM_KINEMATICS.R || { idleTarget: [726, 796], keyboardHome: [644, 818] };
     let aimLx = perchOn ? 350 : kinL.idleTarget[0], aimLy = perchOn ? 708 : kinL.idleTarget[1];
@@ -5809,7 +8875,7 @@
     if (!perchOn) {
       let restRx = kinR.idleTarget[0], restRy = kinR.idleTarget[1];
       if (!isV6Arm && state.mouseTracking !== false && sim.reachArmMix < 0.1) {
-        const [mx0, my0] = activeGeom.deskMouse || [796, 814];
+        const [mx0, my0] = activeGeom.deskMouse || [878, 804];
         restRx = clamp(mx0 - 70 + sim.mouseSmoothX * 22, 650, 790);
         restRy = clamp(my0 - 28 + sim.mouseSmoothY * 14, 760, 850);
       } else if (isV6Arm && state.mouseTracking !== false && sim.reachArmMix < 0.1) {
@@ -5820,8 +8886,10 @@
       if (sim.typingPostureMix > 0.01) {
         let lGoalX, lGoalY, rGoalX, rGoalY;
         if (isV6Arm) {
-          [lGoalX, lGoalY] = computeV6TypingTarget('L', lPtsNow, kinL, bsArm);
-          [rGoalX, rGoalY] = computeV6TypingTarget('R', rPtsNow, kinR, bsArm);
+          const lEffPts = lPtsNow.length ? lPtsNow : ((sim.lastTypedKeyBySide.left && (sim.t < sim.leftTapHoldUntil || sim.t - sim.leftTypingBusyAt < 0.55)) ? [getKeycapStagePos(sim.lastTypedKeyBySide.left, 'left')] : []);
+          const rEffPts = rPtsNow.length ? rPtsNow : ((sim.lastTypedKeyBySide.right && (sim.t < sim.rightTapHoldUntil || sim.t - sim.rightTypingBusyAt < 0.55)) ? [getKeycapStagePos(sim.lastTypedKeyBySide.right, 'right')] : []);
+          [lGoalX, lGoalY] = computeV6TypingTarget('L', lEffPts, kinL, bsArm);
+          [rGoalX, rGoalY] = computeV6TypingTarget('R', rEffPts, kinR, bsArm);
         } else {
           const lSumX = lPtsNow.reduce((s, p) => s + p[0], 0), lSumY = lPtsNow.reduce((s, p) => s + p[1], 0);
           const rSumX = rPtsNow.reduce((s, p) => s + p[0], 0), rSumY = rPtsNow.reduce((s, p) => s + p[1], 0);
@@ -5831,9 +8899,9 @@
           rGoalY = rPtsNow.length ? clamp(rSumY / rPtsNow.length + 12, 816, 856) : 828;
         }
         aimLx = lerp(aimLx, lGoalX, sim.typingPostureMix);
-        aimLy = lerp(aimLy, lGoalY + sim.leftTapPulse * (isV6Arm ? 9.5 : 4), sim.typingPostureMix);
+        aimLy = lerp(aimLy, isV6Arm ? (lGoalY - 3.5 + (sim.leftTapSmooth || 0) * 6.5) : (lGoalY + sim.leftTapPulse * 4), sim.typingPostureMix);
         aimRx = lerp(restRx, rGoalX, sim.typingPostureMix);
-        aimRy = lerp(restRy, rGoalY + sim.rightTapPulse * (isV6Arm ? 9.5 : 4), sim.typingPostureMix);
+        aimRy = lerp(restRy, isV6Arm ? (rGoalY - 3.5 + (sim.rightTapSmooth || 0) * 6.5) : (rGoalY + sim.rightTapPulse * 4), sim.typingPostureMix);
       } else if (isV6Arm) {
         aimLx = kinL.idleTarget[0] + clamp(sim.mouseSmoothX * 2, -3, 3);
         aimLy = kinL.idleTarget[1] + clamp(sim.mouseSmoothY * 2, -3, 3);
@@ -5867,12 +8935,14 @@
         aimRx = lerp(aimRx, perchOn ? 668 : (isV6Arm ? kinR.idleTarget[0] : 662), iaEnv); aimRy = lerp(aimRy, baseRy - bopR, iaEnv);
       }
     }
-    sim.arms.left.targetX = expMix(sim.arms.left.targetX, aimLx, 18);
-    sim.arms.left.targetY = expMix(sim.arms.left.targetY, aimLy, 18);
+    const lArmRate = (isV6Arm ? ((sim.leftDown || sim.t < sim.leftTapHoldUntil) ? 18.0 : 6.2) : 18);
+    const rArmRate = (isV6Arm ? ((sim.rightDown || sim.t < sim.rightTapHoldUntil) ? 18.0 : 6.2) : 18);
+    sim.arms.left.targetX = expMix(sim.arms.left.targetX, aimLx, lArmRate);
+    sim.arms.left.targetY = expMix(sim.arms.left.targetY, aimLy, lArmRate);
     sim.arms.left.wristDeg = expMix(sim.arms.left.wristDeg, wristL, 14);
     sim.arms.left.tapMix = sim.leftArmMix; sim.arms.left.tapPulse = sim.leftTapPulse;
-    sim.arms.right.targetX = expMix(sim.arms.right.targetX, aimRx, 18);
-    sim.arms.right.targetY = expMix(sim.arms.right.targetY, aimRy, 18);
+    sim.arms.right.targetX = expMix(sim.arms.right.targetX, aimRx, rArmRate);
+    sim.arms.right.targetY = expMix(sim.arms.right.targetY, aimRy, rArmRate);
     sim.arms.right.wristDeg = expMix(sim.arms.right.wristDeg, wristR, 14);
     sim.arms.right.tapMix = sim.rightArmMix; sim.arms.right.tapPulse = sim.rightTapPulse;
 
@@ -5945,10 +9015,10 @@
     for (let i = sim.sparkles.length - 1; i >= 0; i--) { sim.sparkles[i].age += dt; if (sim.sparkles[i].age >= sim.sparkles[i].dur) sim.sparkles.splice(i, 1); }
     sim.keyBubbles = sim.keyBubbles.filter((b) => sim.t - b.startT < b.dur);
     sim.keyPressTimestamps = sim.keyPressTimestamps.filter((ts) => ts >= sim.t - 5);
-    updateWpmMetrics();
+    updateCpmMetrics();
 
     if (sim.t - sim.lastActivityAt < 60) sim.activeWorkSec += dt; else if (sim.t - sim.lastActivityAt >= 300) sim.activeWorkSec = 0;
-    if (now - lastDomPoll >= 350) {
+    if (now - lastDomPoll >= 1000) {
       lastDomPoll = now;
       if (state.language === 'auto') {
         const prevLoc = cachedLocale;
@@ -5959,10 +9029,20 @@
         }
       }
       const drawer = detectAntigravityRightDrawer(); rightDrawerOffset = drawer.offsetRight;
+      detectHostTheme(false);
+      applyPopoverSmartYield(false);
       if (!state.manualSqueeze && state.autoSqueeze && drawer.squeeze !== state.squeezed) setSqueezed(drawer.squeeze, false);
       else applyHostPosition(getCanvasDims());
       const hr = new Date().getHours();
       if (
+        !state.focusMode && (state.autoIdleRoam !== false) && !state.locked && !state.squeezed && !sim.asleepInCorner && state.framing !== 'capsule' &&
+        !sim.entranceActive && sim.roamPhase === 'none' && sim.bugPhase === 'none' && sim.goodnightPhase === 'none' &&
+        sim.fishPhase === 'none' && sim.t >= sim.cuteFistsUntil && sim.t >= sim.dizzyUntil && sim.t >= sim.chaseUntil &&
+        sim.t - sim.lastActivityAt >= 26 && sim.t >= (sim.nextAutoIdleRoamAt || 42)
+      ) {
+        sim.nextAutoIdleRoamAt = sim.t + 54;
+        if (!triggerDeskIdleRoam(null) && state.autoComposerRoam) triggerComposerRoam(false);
+      } else if (
         !state.focusMode && state.autoComposerRoam && !state.locked && !state.squeezed && !sim.asleepInCorner && state.framing !== 'capsule' &&
         !sim.entranceActive && sim.roamPhase === 'none' && sim.bugPhase === 'none' && sim.goodnightPhase === 'none' &&
         sim.fishPhase === 'none' && sim.t >= sim.cuteFistsUntil && sim.t >= sim.dizzyUntil && sim.t >= sim.chaseUntil &&
@@ -5980,23 +9060,35 @@
       ) {
         triggerIdleAction();
       }
-      sim.activeScene = detectScenePersona(lastTaskEvent, { keysPer5s: sim.keyPressTimestamps.length, localHour: hr, idleSec: sim.t - sim.lastActivityAt, recentCompleteSec: lastTaskCompletedAt ? (now - lastTaskCompletedAt) / 1000 : null });
-      if (API_BASE && now - lastIncompletePoll >= 15000) {
+      sim.activeScene = detectScenePersona(lastTaskEvent, { keysPer5s: sim.keyPressTimestamps.length, localHour: hr, idleSec: sim.t - sim.lastActivityAt, recentCompleteSec: lastTaskCompletedAt ? (now - lastTaskCompletedAt) / 1000 : null, fgTitle: document.title || '' });
+      if (hasApiBridge() && now - lastIncompletePoll >= 15000) {
         lastIncompletePoll = now;
         hydrateIncompleteTasks();
       }
     }
 
     renderFrame();
-    rafId = root.requestAnimationFrame(tick);
+    scheduleNextTick(getTargetFpsCap());
   }
 
   const onVisibilityChange = () => {
-    if (document.hidden) clearLocalPressedKeys();
-    if (!document.hidden && !rafId) { hiddenPaused = false; lastNow = performance.now(); rafId = root.requestAnimationFrame(tick); }
+    if (document.hidden) {
+      clearLocalPressedKeys();
+      stopStatsFlushTimer();
+      flushStatsDelta();
+      if (rafId) { root.cancelAnimationFrame(rafId); rafId = 0; }
+      if (rafTimerId) { clearTimeout(rafTimerId); rafTimerId = 0; }
+      hiddenPaused = true;
+    } else {
+      startStatsFlushTimer();
+      detectHostTheme(true);
+      markFrameDirty();
+      wakeLoop();
+    }
   };
 
   canvas.addEventListener('mousedown', onCanvasDown);
+  canvas.addEventListener('wheel', onCanvasWheel, { passive: false });
   canvas.addEventListener('contextmenu', onCtxMenu);
   document.addEventListener('mousedown', onGlobalMouseDown, true);
   document.addEventListener('mousemove', onDocMouseMove, true);
@@ -6012,8 +9104,32 @@
 
   function receive(msg) {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'api.response') {
+      const reqId = String(msg.reqId || '');
+      const rec = pendingRpc.get(reqId);
+      if (rec) {
+        pendingRpc.delete(reqId);
+        clearTimeout(rec.timer);
+        const ok = Boolean(msg.ok);
+        const status = Number(msg.status) || (ok ? 200 : 500);
+        const data = msg.data !== undefined ? msg.data : (msg.error ? { error: msg.error } : null);
+        rec.resolve({
+          ok,
+          status,
+          json: async () => data,
+          text: async () => (typeof data === 'string' ? data : JSON.stringify(data)),
+        });
+      }
+      return;
+    }
+    markFrameDirty();
+    wakeLoop();
     if (msg.type === 'key-state') {
-      const codes = Array.isArray(msg.extendedPressedCodes) ? msg.extendedPressedCodes : msg.pressedCodes || [];
+      const codes = Array.isArray(msg.extendedPressedCodes)
+        ? msg.extendedPressedCodes
+        : (msg.mask || msg.maskWords)
+          ? decodeExtendedMaskWords(msg.mask || msg.maskWords)
+          : (msg.pressedCodes || []);
       sim.pressedRemote = new Set(codes.filter((c) => DESK_KEY_BY_CODE.has(c)));
       syncPressedKeys(true, true);
     } else if (msg.type === 'typing-stats-sync' && msg.stats) {
@@ -6081,6 +9197,7 @@
           spawnSparkles(ANCHOR_HEAD[0] + 60, ANCHOR_HEAD[1], 4, 36);
         } else if (wf === 'error_comfort') {
           sim.tailSpring.vel += 95;
+          if (typeof triggerEventPose === 'function') triggerEventPose('error_comfort', 3.2);
           if (!sim.asleepInCorner && !state.squeezed && sim.t >= sim.whisperUntil) {
             setWhisper(pickOwnerCustomLine('errorComfort') || t('wfComfortWhisper'), 3.4, 'cozy');
           }
@@ -6090,16 +9207,28 @@
       latestAgentState = msg.agentState || msg;
       renderAgentBadge();
     } else if (msg.type === 'quota-update') {
-      latestQuotaSnapshot = msg.quota || msg.pools || {};
+      latestQuotaSnapshot = unwrapQuotaPools(msg.quota || msg.pools || {});
       renderQuotaRing();
+    } else if (msg.type === 'powertools_usage') {
+      const snap = (msg.data && typeof msg.data === 'object') ? msg.data : (msg.lastRunUsage && typeof msg.lastRunUsage === 'object' ? msg.lastRunUsage : null);
+      if (snap) {
+        latestLastRunUsage = snap;
+        renderQuotaRing();
+        if (_part_prism && _part_prism.isOpen()) _part_prism.refresh();
+      }
     } else if (msg.type === 'owner-style') {
       applyOwnerStylePayload(msg);
+    } else if (msg.type === 'roadmap-update') {
+      applyRoadmapPayload(msg);
+    } else if ((msg.type === 'debug_transition' || msg.type === 'debug_reset') && isOwnerMachine === true && _part_debug) {
+      _part_debug.handleServerMessage(msg);
     } else if (msg.type === 'quota-alert') {
       if (!sim.asleepInCorner && !state.squeezed) {
         const title = msg.title || t(msg.kind === 'bonus' ? 'quotaBonusTitle' : 'quotaNormalTitle');
         const body = msg.message || msg.text || t('quotaDefaultBody');
         sim.lastActivityAt = sim.t;
         sim.happyUntil = Math.max(sim.happyUntil, sim.t + 3.4);
+        triggerEventPose('quota_alert', 3.4);
         sim.sitBounceSpring.vel -= 115;
         sim.tailSpring.vel += 180;
         sim.ahogeSpring.vel -= 120;
@@ -6112,7 +9241,46 @@
 
   function qaApply(spec) {
     if (!spec || typeof spec !== 'object') return;
+    markFrameDirty();
+    wakeLoop();
     if (spec.skipEntrance) skipEntrance();
+    if (spec.wake === true || spec.goodnight === false) {
+      if (spec.wake === true) wakeFromGoodnight();
+      else {
+        sim.asleepInCorner = false;
+        sim.goodnightPhase = 'none';
+        sim.goodnightAlpha = 1;
+        resizeCanvas();
+      }
+    }
+    if (typeof spec.focusMode === 'boolean') {
+      state.focusMode = spec.focusMode;
+      if (state.focusMode) {
+        if (sim.roamPhase !== 'none') retreatComposerRoam(true);
+        sim.idleAction = 'none';
+        todoBubbleOpen = false;
+        renderTodoBubble();
+      }
+    }
+    if (spec.expression && ['auto', 'happy', 'blink', 'cozy'].includes(spec.expression)) {
+      sim.expressionOverride = spec.expression;
+      state.expressionOverride = spec.expression;
+      if (spec.expression === 'happy') { sim.happyMix = 1; sim.blinkSmoothMix = 0; sim.cozyMix = 0; }
+      else if (spec.expression === 'blink') { sim.blinkSmoothMix = 1; sim.happyMix = 0; }
+      else if (spec.expression === 'cozy') { sim.cozyMix = 1; sim.happyMix = 0; sim.blinkSmoothMix = 0.25; }
+      else { sim.happyMix = 0; sim.blinkSmoothMix = 0; sim.cozyMix = 0; }
+    }
+    if (Object.hasOwn(spec, 'openMenu')) {
+      if (spec.openMenu === null || spec.openMenu === false) {
+        closeContextMenu(false);
+      } else if (spec.openMenu === 'root') {
+        openPrismMenu(null, { tab: 'actions', filter: 'all' });
+      } else if (spec.openMenu === 'wardrobe') {
+        openPrismMenu(null, { tab: 'actions', filter: 'outfits' });
+      } else if (spec.openMenu === 'interact') {
+        openPrismMenu(null, { tab: 'actions', filter: 'expr' });
+      }
+    }
     if (spec.language === 'auto' || spec.language === 'zh' || spec.language === 'en') {
       state.language = spec.language;
       detectAntigravityLocale(true);
@@ -6125,16 +9293,26 @@
     if (typeof spec.skin === 'string' && spec.skin) {
       applySkin(normalizeSkinId(spec.skin), { persist: false, announce: false });
     }
-    if (typeof spec.scale === 'number') state.scale = clamp(spec.scale, MIN_SCALE, MAX_SCALE);
+    if (typeof spec.scale === 'number') {
+      state.scale = clamp(spec.scale, MIN_SCALE, MAX_SCALE);
+      if (_part_prism && _part_prism.isOpen()) _part_prism.refresh();
+    }
+    if (typeof spec.slouchFactor === 'number') {
+      sim.slouchFactor = clamp(spec.slouchFactor, 0, 1);
+      sim.idleSlouchSec = sim.slouchFactor > 0 ? lerp(25, 55, sim.slouchFactor) : 0;
+    }
     if (spec.agentState && typeof spec.agentState === 'object') { latestAgentState = spec.agentState; renderAgentBadge(); }
-    if (spec.quota && typeof spec.quota === 'object') { latestQuotaSnapshot = spec.quota; renderQuotaRing(); }
+    if (spec.quota && typeof spec.quota === 'object') { latestQuotaSnapshot = unwrapQuotaPools(spec.quota); renderQuotaRing(); }
+    if (spec.lastRunUsage && typeof spec.lastRunUsage === 'object') { latestLastRunUsage = spec.lastRunUsage; renderQuotaRing(); }
     if (spec.showPrivacy === true) showPrivacyNotice();
-    else if (spec.showPrivacy === false) privacyModalEl.classList.remove('is-open');
-    if (typeof spec.showKeyHeatmap === 'boolean') state.showKeyHeatmap = spec.showKeyHeatmap;
+    else if (spec.showPrivacy === false) { privacyModalEl.classList.remove('is-open'); syncDialogFocus(privacyModalEl, false); syncModalScrim(); }
+    if (spec.onboarding === true) showOnboardingGuide();
+    else if (spec.onboarding === false) { privacyModalEl.classList.remove('is-open'); syncDialogFocus(privacyModalEl, false); syncModalScrim(); }
+    if (typeof spec.showKeyHeatmap === 'boolean') { state.showKeyHeatmap = spec.showKeyHeatmap; lastKbOverlaySig = ''; }
     if (typeof spec.mouseTracking === 'boolean') state.mouseTracking = spec.mouseTracking;
     if (spec.entrancePhase === 'walk_in') {
       sim.entranceActive = false; sim.entrancePhase = 'walk_in'; sim.catVisible = true;
-      sim.entranceAlpha = 1; sim.entranceTiltDeg = -2.4; sim.entranceOffsetX = 95; sim.entranceHopY = -12;
+      sim.entranceAlpha = 1; sim.entranceTiltDeg = -2.0; sim.entranceOffsetX = 165; sim.entranceHopY = 0;
       setCameraPreset('full', true);
       setWhisper(t('entranceWalkWhisper'), 4, 'happy');
     }
@@ -6192,12 +9370,15 @@
       sim.qaGrabPhase = null;
     }
     if (spec.pounce === false) {
-      sim.chaseUntil = -10; sim.proximityChaseUntil = -10; sim.qaGrabPhase = null;
+      sim.chaseUntil = -10; sim.proximityChaseUntil = -10; sim.pounceFxStart = -10; sim.qaGrabPhase = null;
     } else if (spec.pounce) {
       triggerCursorPounce(spec.pounce === 'right' ? 'right' : 'left');
+      sim.mouseGrabActive = false; sim.mouseGrabMix = 0;
+      sim.pounceFxStart = sim.t - 0.14;
       if (typeof spec.reachTargetBx === 'number') sim.cursorTargetBx = spec.reachTargetBx;
       if (typeof spec.reachTargetBy === 'number') sim.cursorTargetBy = spec.reachTargetBy;
     }
+    if (spec.headpat === true || spec.headpat) triggerHeadpat();
     if (typeof spec.idleTypingSec === 'number') {
       sim.lastTypingAt = sim.t - spec.idleTypingSec;
     }
@@ -6220,26 +9401,56 @@
     }
     if (spec.idleAction === 'none') {
       sim.idleAction = 'none';
+      sim.winkParticles = [];
     } else if (IDLE_MICRO_ACTION_BY_ID.has(spec.idleAction)) {
       triggerIdleAction(spec.idleAction, { fromPreview: true });
+      if (spec.idleAction !== 'peek_master') sim.winkParticles = [];
       if (!spec.showBubble) { sim.happyUntil = -10; sim.headpatUntil = -10; sim.bellyPetUntil = -10; }
       const p = typeof spec.idleActionProgress === 'number' ? clamp(spec.idleActionProgress, 0, 0.98) : 0.45;
       sim.idleActionStart = sim.t - sim.idleActionDur * p;
       const env = Math.sin(p * Math.PI);
       if (spec.idleAction === 'stretch_yawn' || spec.idleAction === 'desk_doze') sim.blinkSmoothMix = 0.95;
+      else if (spec.idleAction === 'peek_master' || (spec.idleAction === 'catch_star' && p < (Number(SHARED_RULES.multiPhaseBeats?.catch_star?.catchP) || 0.54))) sim.blinkSmoothMix = 0;
       if (spec.idleAction === 'stretch_yawn' && p > 0.2 && p < 0.8) { sim.mouthViseme = 'o'; sim.mouthOpenY = 0.82 * env; sim.mouthForm = -0.35; }
       else if (spec.idleAction === 'sip_milk_tea') { sim.mouthViseme = 'u'; sim.mouthOpenY = 0.38 * env; sim.mouthForm = -0.35; }
       else if (spec.idleAction === 'warm_paws') { sim.mouthViseme = 'u'; sim.mouthOpenY = 0.45 * env; sim.mouthForm = -0.45; }
       else if (spec.idleAction === 'ear_radar') { sim.lookX = Math.sin(sim.idleActionDur * p * 4.5) * 0.72; sim.lookY = -0.25; }
-      else if (spec.idleAction === 'look_around') { sim.lookX = Math.sin(p * Math.PI * 2) * 0.88 * env; sim.lookY = -0.14; }
-      else if (spec.idleAction === 'count_stars') { sim.lookX = lerp(0.15, 0.58, p); sim.lookY = -0.82; }
-      else if (spec.idleAction === 'play_tail') { sim.lookX = 0.86 * env; sim.lookY = 0.34 * env; }
+      else if (spec.idleAction === 'look_around') {
+        const yaw = p < 0.18 ? lerp(0, -1, easeInOutCubic(p / 0.18))
+          : p < 0.40 ? -1
+            : p < 0.60 ? lerp(-1, 1, easeInOutCubic((p - 0.40) / 0.20))
+              : p < 0.82 ? 1
+                : lerp(1, 0, easeInOutCubic((p - 0.82) / 0.18));
+        sim.lookX = yaw * 0.96;
+        sim.lookY = -0.10 * env;
+      }
+      else if (spec.idleAction === 'count_stars') { sim.lookX = lerp(0.15, 0.62, p); sim.lookY = -0.82; }
+      else if (spec.idleAction === 'play_tail') {
+        const relP = Number(SHARED_RULES.multiPhaseBeats?.play_tail?.releaseP) || 0.48;
+        sim.lookX = p < relP ? 0.84 : 0.96;
+        sim.lookY = p < relP ? 0.34 : 0.12;
+        if (p >= relP) sim.tailReleasedAt = sim.t - 0.1;
+      }
       else if (spec.idleAction === 'catch_star') { const [sx0, sy0] = getCatchStarStagePos(p); sim.lookX = clamp((sx0 - 512) / 260, -1, 1); sim.lookY = clamp((sy0 - 330) / 220, -1, 1); }
-      else if (spec.idleAction === 'wipe_keyboard') { sim.lookX = Math.sin(sim.idleActionDur * p * 5.2) * 0.45; sim.lookY = 0.68; }
+      else if (spec.idleAction === 'wipe_keyboard') { sim.lookX = Math.sin(sim.idleActionDur * p * 5.2) * 0.52; sim.lookY = 0.70; }
       else if (spec.idleAction === 'chin_rest') { sim.lookX = -0.18; sim.lookY = 0.14; }
-      else if (spec.idleAction === 'peek_master') { sim.lookX = -0.12; sim.lookY = 0.04; }
-      sim.squintMix = (spec.idleAction === 'peek_master' || spec.idleAction === 'chin_rest' || spec.idleAction === 'groom_paw') ? 0.65 * env : 0;
-      const winkR = spec.idleAction === 'peek_master' ? 0.90 * env : 0;
+      else if (spec.idleAction === 'peek_master') {
+        sim.lookX = -0.06; sim.lookY = 0.02;
+        if (p >= 0.45 && p <= 0.85) {
+          sim.winkSpawnedForRun = sim.idleActionStart;
+          const [wx0, wy0] = getOutfitEntry(state.outfit)?.seatedActions?.pose_peek_wink ? [556, 286] : [(EYE_R[0] || 570) + 18, (EYE_R[1] || 355) - 24];
+          sim.winkParticles = [{ x: wx0, y: wy0, vx: 98, vy: -32, age: clamp((p - 0.45) * 2.2, 0.08, 1.1), dur: 1.85 }];
+        } else {
+          sim.winkParticles = [];
+        }
+      }
+      else if (spec.idleAction === 'shift_posture') {
+        sim.shiftStartSlouch = 1.0;
+        sim.slouchFactor = p < 0.22 ? 1.0 : p < 0.72 ? lerp(1.0, 0, smoothStep((p - 0.22) / 0.50)) : 0;
+        sim.idleSlouchSec = sim.slouchFactor > 0 ? lerp(25, 55, sim.slouchFactor) : 0;
+      }
+      sim.squintMix = (spec.idleAction === 'chin_rest' || spec.idleAction === 'groom_paw') ? 0.65 * env : 0;
+      const winkR = (spec.idleAction === 'peek_master' && p >= 0.45 && p <= 0.85) ? 0.95 : 0;
       sim.eyeOpenL = clamp(1 - sim.blinkSmoothMix - sim.squintMix * 0.25, 0, 1);
       sim.eyeOpenR = clamp(1 - Math.max(sim.blinkSmoothMix, winkR) - sim.squintMix * 0.25, 0, 1);
     }
@@ -6272,7 +9483,11 @@
           step_on_words: p.stepDur > 0 ? (p.t3 + p.t4) * 0.5 : (p.t2 + p.t3) * 0.5,
           reach_pickup: (p.t4 + p.t5) * 0.5,
           inspect_hold: p.t5 + 0.8,
-          return_chair: p.t6 + 0.2,
+          return_crawl_down: (p.t6 + p.t7) * 0.5,
+          return_turn_hold: (p.t7 + p.t8) * 0.5,
+          return_walk: (p.t8 + p.t9) * 0.5,
+          return_enter: (p.t9 + p.t10) * 0.5,
+          return_chair: (p.t8 + p.t9) * 0.5,
         }[ph] ?? (p.t5 + 0.8);
         sim.roamElapsed = targetElapsed;
         sim.roamPhase = getRoamStateAtElapsed(sim.roamElapsed, sim.roamPlan).phase;
@@ -6281,22 +9496,31 @@
       retreatComposerRoam(true);
     }
     if (spec.bugPhase) { sim.bugPhase = spec.bugPhase; const bh = activeGeom.bugHome || [232, 646]; sim.bugX = bh[0]; sim.bugY = bh[1]; sim.bugProgress = 0.35; if (spec.bugPhase === 'slap') setWhisper(t('bugBonk'), 4, 'happy'); }
-    if (spec.goodnightWave) { sim.goodnightPhase = 'lantern_wave'; sim.goodnightWaveWhispered = true; sim.goodnightSummary = { taskCount: 7, totalTokens: 128400, totalCostUsd: 0.297 }; setWhisper(pickOwnerCustomLine('nightCompanion') || t('goodnightWaveWhisper'), 4, 'cozy'); }
+    if (spec.goodnightWave) {
+      sim.goodnightPhase = 'lantern_wave'; sim.goodnightWaveWhispered = true;
+      sim.goodnightSummary = { taskCount: 7, totalTokens: 128400, totalCostUsd: 0.297 };
+      if ((sim.longestFocusSec || 0) < 60 && spec.longestFocusSec == null) sim.longestFocusSec = 2700;
+      if ((sim.peakCpm || 0) < 1 && spec.peakCpm == null) sim.peakCpm = 84;
+      if (!(sim.errorsFixedCount > 0) && spec.errorsFixedCount == null) sim.errorsFixedCount = 3;
+      setWhisper(pickOwnerCustomLine('nightCompanion') || t('goodnightWaveWhisper'), 4, 'cozy');
+    }
     if (typeof spec.whisperText === 'string' && spec.whisperText) setWhisper(spec.whisperText, 6, 'happy');
 
     // Snap blend scalars cleanly when QA requests instant state poses
     sim.cuteFistMix = (sim.t < sim.cuteFistsUntil && sim.t >= sim.dizzyUntil) ? 1 : 0;
     sim.leftArmMix = (sim.cuteFistMix < 0.5 && (sim.leftDown || sim.t < sim.leftTapHoldUntil)) ? 1 : 0;
     sim.rightArmMix = (sim.cuteFistMix < 0.5 && (sim.rightDown || sim.t < sim.rightTapHoldUntil || sim.bugPhase === 'slap')) ? 1 : 0;
+    sim.leftTapSmooth = sim.leftArmMix;
+    sim.rightTapSmooth = sim.rightArmMix;
     const qaProxReach = sim.t >= sim.dizzyUntil && sim.t < sim.proximityChaseUntil && sim.t - sim.lastTypingAt >= 1.4;
     sim.reachArmMix = (sim.cuteFistMix < 0.5 && sim.t >= sim.dizzyUntil && (sim.t < sim.chaseUntil || qaProxReach)) ? 1 : 0;
-    sim.typingPostureMix = (sim.cuteFistMix < 0.5 && sim.reachArmMix < 0.5 && sim.t >= sim.dizzyUntil && !isCompactPerchActive() && sim.idleAction === 'none' && sim.t - sim.lastTypingAt < 3.0) ? 1 : 0;
+    sim.typingPostureMix = (sim.cuteFistMix < 0.5 && sim.reachArmMix < 0.5 && sim.t >= sim.dizzyUntil && sim.idleAction === 'none' && sim.t - sim.lastTypingAt < 3.0) ? 1 : 0;
     sim.keyPressAnim.clear();
     for (const c of sim.pressedExtended) sim.keyPressAnim.set(c, 1);
     stepTenFingers(0.016, true);
     const isV6Qa = isHybridV6Manifest(activeManifest);
     const bsQa = Math.max(0.5, Number(sim.milestone?.torsoScale || sim.milestone?.bodyScale || 1) * Number(sim.milestone?.overallScale || 1));
-    if (sim.typingPostureMix > 0.5 && !isCompactPerchActive()) {
+    if (sim.typingPostureMix > 0.5) {
       const lP = [], rP = [];
       for (const c of sim.pressedExtended) {
         const km = DESK_KEY_BY_CODE.get(c);
@@ -6317,7 +9541,7 @@
         sim.arms.right.targetX = rP.length ? clamp(rx + 4, 558, 688) : 626;
         sim.arms.right.targetY = rP.length ? clamp(ry + 12, 816, 856) : 828;
       }
-    } else if (sim.idleAction === 'wipe_keyboard' && !isCompactPerchActive()) {
+    } else if (sim.idleAction === 'wipe_keyboard') {
       const kl = ARM_KINEMATICS.L || {}, kr = ARM_KINEMATICS.R || {};
       if (isV6Qa) {
         const swp = Math.sin((sim.t - sim.idleActionStart) * 5.2) * 26;
@@ -6329,15 +9553,14 @@
         sim.arms.right.targetX = 639 - swp; sim.arms.right.targetY = 816;
       }
     } else if (sim.idleAction === 'music_bob') {
-      const perchOn = isCompactPerchActive();
       const kl = ARM_KINEMATICS.L || {}, kr = ARM_KINEMATICS.R || {};
       const iaElQ = Math.max(0, sim.t - sim.idleActionStart);
       const iaEnvQ = Math.sin(clamp(iaElQ / Math.max(0.01, sim.idleActionDur), 0, 1) * Math.PI);
       const bopL = Math.max(0, Math.sin(iaElQ * 7.2)) * (isV6Qa ? 11 : 20) * iaEnvQ;
       const bopR = Math.max(0, -Math.sin(iaElQ * 7.2)) * (isV6Qa ? 11 : 20) * iaEnvQ;
-      sim.arms.left.targetX = perchOn ? 356 : (isV6Qa ? (kl.idleTarget?.[0] ?? 366) : 362); sim.arms.left.targetY = (perchOn ? 700 : (isV6Qa ? (kl.idleTarget?.[1] ?? 755) : 802)) - bopL;
-      sim.arms.right.targetX = perchOn ? 668 : (isV6Qa ? (kr.idleTarget?.[0] ?? 634) : 662); sim.arms.right.targetY = (perchOn ? 700 : (isV6Qa ? (kr.idleTarget?.[1] ?? 755) : 802)) - bopR;
-    } else if (!isCompactPerchActive()) {
+      sim.arms.left.targetX = isV6Qa ? (kl.idleTarget?.[0] ?? 366) : 362; sim.arms.left.targetY = (isV6Qa ? (kl.idleTarget?.[1] ?? 755) : 802) - bopL;
+      sim.arms.right.targetX = isV6Qa ? (kr.idleTarget?.[0] ?? 634) : 662; sim.arms.right.targetY = (isV6Qa ? (kr.idleTarget?.[1] ?? 755) : 802) - bopR;
+    } else {
       const kl = ARM_KINEMATICS.L || {}, kr = ARM_KINEMATICS.R || {};
       sim.arms.left.targetX = kl.idleTarget?.[0] ?? 298; sim.arms.left.targetY = kl.idleTarget?.[1] ?? 796;
       sim.arms.right.targetX = kr.idleTarget?.[0] ?? 726; sim.arms.right.targetY = kr.idleTarget?.[1] ?? 796;
@@ -6348,7 +9571,8 @@
     }
     const qaIaP = sim.idleAction !== 'none' ? clamp((sim.t - sim.idleActionStart) / Math.max(0.01, sim.idleActionDur), 0, 1) : 0;
     const qaIaEnv = sim.idleAction !== 'none' ? Math.sin(qaIaP * Math.PI) : 0;
-    const qaHappyAction = ['catch_star', 'play_tail', 'music_bob', 'sip_milk_tea', 'groom_paw'].includes(sim.idleAction) && qaIaEnv > 0.15;
+    const qaCatchStarCaught = sim.idleAction === 'catch_star' && qaIaP >= (Number(SHARED_RULES.multiPhaseBeats?.catch_star?.catchP) || 0.54);
+    const qaHappyAction = (['play_tail', 'music_bob', 'sip_milk_tea', 'groom_paw'].includes(sim.idleAction) && qaIaEnv > 0.15) || qaCatchStarCaught;
     sim.happyMix = (sim.reachArmMix < 0.5 && sim.t >= sim.dizzyUntil && (sim.cuteFistMix > 0.5 || qaHappyAction || sim.t < sim.headpatUntil || sim.t < sim.bellyPetUntil || sim.t < sim.happyUntil || sim.expressionOverride === 'happy' || sim.bugPhase === 'victory' || sim.goodnightPhase === 'recap' || sim.goodnightPhase === 'lantern_wave' || sim.fishPhase === 'munch' || sim.fishPhase === 'bloom')) ? 1 : 0;
     sim.cozyMix = (sim.expressionOverride === 'cozy' || (['desk_doze', 'warm_paws', 'double_blink_daze', 'sip_milk_tea'].includes(sim.idleAction) && qaIaEnv > 0.15)) ? 1 : sim.cozyMix;
 
@@ -6356,17 +9580,37 @@
   }
 
   function dispose() {
-    clearInterval(statsFlushTimer);
+    stopStatsFlushTimer();
     if (welcomeTimer) clearTimeout(welcomeTimer);
     if (todoFeedbackTimer) { clearTimeout(todoFeedbackTimer); todoFeedbackTimer = null; }
     if (_part_ownerQuota.ownerToastTimer) { clearTimeout(_part_ownerQuota.ownerToastTimer); _part_ownerQuota.ownerToastTimer = null; }
     if (statusBootTimer) { clearTimeout(statusBootTimer); statusBootTimer = null; }
     if (welcomeObserver) { welcomeObserver.disconnect(); welcomeObserver = null; }
+    if (railRo) { railRo.disconnect(); railRo = null; }
+    if (modalScrimObserver) { modalScrimObserver.disconnect(); modalScrimObserver = null; }
+    if (popoverYieldObserver) { popoverYieldObserver.disconnect(); popoverYieldObserver = null; }
+    if (popoverYieldTimer) { clearTimeout(popoverYieldTimer); popoverYieldTimer = 0; }
+    if (popoverYieldRafId) { root.cancelAnimationFrame(popoverYieldRafId); popoverYieldRafId = 0; }
+    if (themeRafId) { root.cancelAnimationFrame(themeRafId); themeRafId = 0; }
+    if (themeObserver) { themeObserver.disconnect(); themeObserver = null; }
+    if (_part_prism) { try { _part_prism.dispose(); } catch (err) { logSwallowed('prismDispose', err); } _part_prism = null; }
+    if (usagePopoverEl) { try { usagePopoverEl.remove(); } catch (err) { logSwallowed('usagePopRemove', err); } usagePopoverEl = null; }
+    for (const [, rec] of pendingRpc.entries()) {
+      clearTimeout(rec.timer);
+      try { rec.reject(new Error('Overlay disposed')); } catch (_err) {}
+    }
+    pendingRpc.clear();
+    try { reducedMotionMq?.removeEventListener?.('change', onReducedMotionChange); } catch (err) { logSwallowed('rmMqOff', err); }
+    try { darkSchemeMq?.removeEventListener?.('change', onDarkSchemeChange); } catch (err) { logSwallowed('dsMqOff', err); }
+    if (sfxAudioCtx) { try { sfxAudioCtx.close?.(); } catch (err) { logSwallowed('sfxClose', err); } sfxAudioCtx = null; }
     restoreWelcomeGreetings();
     flushStatsDelta();
-    if (rafId) root.cancelAnimationFrame(rafId);
+    if (_part_debug) { try { _part_debug.dispose(); } catch (err) { logSwallowed('debugDispose', err); } _part_debug = null; }
+    if (rafId) { root.cancelAnimationFrame(rafId); rafId = 0; }
+    if (rafTimerId) { clearTimeout(rafTimerId); rafTimerId = 0; }
     if (glRig) { try { glRig.destroy(); } catch (err) { logSwallowed('glDestroy', err); } glRig = null; }
     canvas.removeEventListener('mousedown', onCanvasDown);
+    canvas.removeEventListener('wheel', onCanvasWheel);
     canvas.removeEventListener('contextmenu', onCtxMenu);
     document.removeEventListener('mousedown', onGlobalMouseDown, true);
     document.removeEventListener('mousemove', onDocMouseMove, true);
@@ -6387,6 +9631,19 @@
       img.onerror = null;
       img.src = '';
     }
+    for (const rec of actionImgCache.values()) {
+      if (rec && rec.img) {
+        rec.img.onload = null;
+        rec.img.onerror = null;
+        rec.img.src = '';
+      }
+    }
+    actionImgCache.clear();
+    outfitAtlasCache.clear();
+    kbOverlayCanvas.width = 0;
+    kbOverlayCanvas.height = 0;
+    roamCanvas.width = 0;
+    roamCanvas.height = 0;
     delete root.__geminiCatReceive;
     delete root.__gcpDebug;
     delete root.__geminiCatOverlay;
@@ -6402,15 +9659,19 @@
         version: OVERLAY_VERSION, theme: OVERLAY_THEME,
         mounted: Boolean(document.getElementById(HOST_ID)), atlasLoaded,
         rendererType: glRig ? glRig.getRendererType() : '2d',
-        compactPerch: isCompactPerchActive(),
+        compactPerch: false,
         activeIdleAction: sim.idleAction,
+        activeActionPoseKey: sim.activeActionPoseKey,
+        transitionPhase: sim.poseTrans?.phase || 'idle',
+        cuteFistsActive: Boolean(sim.cuteFistsActive),
+        mouseGrabActive: Boolean(sim.mouseGrabActive),
         mouthViseme: sim.mouthViseme,
         happyMix: Number(sim.happyMix.toFixed(3)),
         blinkMix: Number(sim.blinkSmoothMix.toFixed(3)),
         skin: state.skin, scale: state.scale, language: state.language, locale: getLocale(),
         ageTier: sim.milestone.id, ageLabel: sim.milestone.age,
         squeezed: state.squeezed, framing: state.framing, keyHudMode: state.keyHudMode,
-        style: activeManifest.style || 'chibi-soft',
+        style: activeManifest.style || 'grown-adult',
         leftOnKeyboard: Boolean(sim.leftDown || sim.t < sim.leftTapHoldUntil),
         rightOnKeyboard: Boolean(sim.rightDown || sim.t < sim.rightTapHoldUntil),
         typingPostureMix: Number(sim.typingPostureMix.toFixed(3)),
@@ -6418,13 +9679,18 @@
         reachGrabCurl: Number(sim.reachGrabCurl.toFixed(3)),
         reachCanvasActive: reachCanvas.style.display === 'block',
         deskMouseLoaded: deskMouseProp.isLoaded(),
-        currentWpm: sim.currentWpm, peakWpm: sim.peakWpm,
+        currentCpm: sim.currentCpm, peakCpm: sim.peakCpm,
+        currentWpm: cpmToWpm(sim.currentCpm), peakWpm: cpmToWpm(sim.peakCpm),
+        speedUnit: getSpeedUnit(),
+        slouchFactor: Number((sim.slouchFactor || 0).toFixed(3)),
+        idleSlouchSec: Number((sim.idleSlouchSec || 0).toFixed(2)),
+        winkParticles: Array.isArray(sim.winkParticles) ? sim.winkParticles.length : 0,
         idleAction: sim.idleAction, fishPhase: sim.fishPhase,
-        idleGestureL: Number(getIdleGestureArmMask(sim.idleAction, (sim.idleAction !== 'none' && sim.reachArmMix < 0.15 && sim.cuteFistMix < 0.15 && sim.typingPostureMix < 0.25) ? Math.sin(clamp((sim.t - sim.idleActionStart) / Math.max(0.01, sim.idleActionDur), 0, 1) * Math.PI) : 0, isCompactPerchActive()).left.toFixed(3)),
-        idleGestureR: Number(getIdleGestureArmMask(sim.idleAction, (sim.idleAction !== 'none' && sim.reachArmMix < 0.15 && sim.cuteFistMix < 0.15 && sim.typingPostureMix < 0.25) ? Math.sin(clamp((sim.t - sim.idleActionStart) / Math.max(0.01, sim.idleActionDur), 0, 1) * Math.PI) : 0, isCompactPerchActive()).right.toFixed(3)),
+        idleGestureL: Number(getIdleGestureArmMask(sim.idleAction, (sim.idleAction !== 'none' && sim.reachArmMix < 0.15 && sim.cuteFistMix < 0.15 && sim.typingPostureMix < 0.25) ? Math.sin(clamp((sim.t - sim.idleActionStart) / Math.max(0.01, sim.idleActionDur), 0, 1) * Math.PI) : 0, false).left.toFixed(3)),
+        idleGestureR: Number(getIdleGestureArmMask(sim.idleAction, (sim.idleAction !== 'none' && sim.reachArmMix < 0.15 && sim.cuteFistMix < 0.15 && sim.typingPostureMix < 0.25) ? Math.sin(clamp((sim.t - sim.idleActionStart) / Math.max(0.01, sim.idleActionDur), 0, 1) * Math.PI) : 0, false).right.toFixed(3)),
         workflowState: sim.workflowState, showKeyHeatmap: state.showKeyHeatmap,
         mouseTracking: state.mouseTracking, cuteFistMix: sim.cuteFistMix,
-        incompleteCount: state.incompleteTasks.length, todoBubbleOpen,
+        incompleteCount: state.incompleteTasks.length, todoBubbleOpen, roadmapOpen,
         streakCount: sim.streakCount,
         statsOpen, totalChars: typingStats.totalChars,
         charCounts: { ...typingStats.charCounts },
@@ -6441,13 +9707,31 @@
       return {
         atlasW: aw, atlasH: ah, atlasVramMB: Number(((aw * ah * 4) / (1024 * 1024)).toFixed(2)),
         canvasW: canvas.width, canvasH: canvas.height, canvasVramMB: Number(((canvas.width * canvas.height * 4) / (1024 * 1024)).toFixed(2)),
-        dpr: lastDpr, currentFpsCap: curFpsCap, hiddenPaused, style: activeManifest.style || 'chibi-soft', theme: OVERLAY_THEME,
+        dpr: lastDpr, currentFpsCap: curFpsCap, hiddenPaused, style: activeManifest.style || 'grown-adult', theme: OVERLAY_THEME,
       };
     },
   };
   root.__geminiCatReceive = receive;
 
-  root.__gcpDebug = {
+  if (GCP_DEBUG_ENABLED) root.__gcpDebug = {
+    setOutfit: (oid) => setOutfit(oid),
+    triggerDeskIdleRoam: (opts) => {
+      const aid = typeof opts === 'string' ? opts : (opts?.actionId || null);
+      const ok = triggerDeskIdleRoam(aid);
+      if (ok && opts && opts.phase && sim.roamPlan) {
+        const p = sim.roamPlan;
+        const tMap = {
+          stand_walk_out: p.t1 * 0.5,
+          walk_top: (p.t1 + p.t2) * 0.5,
+          idle_dest_action: (p.t2 + p.t3) * 0.5,
+          return_chair: (p.t3 + p.t4) * 0.5,
+        };
+        sim.roamElapsed = tMap[opts.phase] ?? ((p.t2 + p.t3) * 0.5);
+        sim.roamPhase = getRoamStateAtElapsed(sim.roamElapsed, sim.roamPlan).phase;
+      }
+      renderFrame();
+      return ok;
+    },
     triggerComposerRoam: (opts) => {
       if (typeof opts === 'string') return triggerComposerRoam(true, opts);
       const word = opts && typeof opts.word === 'string' ? opts.word : null;
@@ -6461,7 +9745,11 @@
           step_on_words: p.stepDur > 0 ? (p.t3 + p.t4) * 0.5 : (p.t2 + p.t3) * 0.5,
           reach_pickup: (p.t4 + p.t5) * 0.5,
           inspect_hold: p.t5 + 0.8,
-          return_chair: p.t6 + 0.2,
+          return_crawl_down: (p.t6 + p.t7) * 0.5,
+          return_turn_hold: (p.t7 + p.t8) * 0.5,
+          return_walk: (p.t8 + p.t9) * 0.5,
+          return_enter: (p.t9 + p.t10) * 0.5,
+          return_chair: (p.t8 + p.t9) * 0.5,
         };
         if (tMap[opts.phase] != null) {
           sim.roamElapsed = tMap[opts.phase];
@@ -6473,7 +9761,7 @@
     },
     triggerCuteFistPose: (durSec = 3.2) => {
       const ok = triggerCuteFistPose(durSec);
-      if (ok) { sim.cuteFistMix = 1; sim.happyMix = 1; renderFrame(); }
+      if (ok) { sim.cuteFistsActive = true; sim.cuteFistMix = 1; sim.happyMix = 1; sim.currentV6BaseExpr = activeLayers.expr_happy_purr ? 'expr_happy_purr' : sim.currentV6BaseExpr; renderFrame(); }
       return ok;
     },
     openMenuFolder: (folderId) => {
@@ -6484,7 +9772,7 @@
       let id = null;
       if (tierOrAge === '9-10' || Number(tierOrAge) === 1) id = 1;
       else if (tierOrAge === '16' || Number(tierOrAge) === 2) id = 2;
-      else if (tierOrAge === '24' || Number(tierOrAge) === 3) id = 3;
+      else if (Number(tierOrAge) === 3) id = 3;
       else if (Number(tierOrAge) === 4) id = 4;
       saveState({ milestoneOverride: id });
       sim.milestone = resolveMilestone(state.lifetimeTokens, id);
@@ -6523,10 +9811,11 @@
       sim.lookY = sim.targetLookY;
       sim.lastMouseWaveT = sim.t;
       const grab = opts.grab !== false && state.mouseTracking !== false;
+      sim.mouseGrabActive = grab;
       sim.mouseGrabMix = grab ? 1 : 0;
-      sim.mouseWaveDx = grab ? clamp(sim.mouseSmoothX * 24, -22, 26) : 0;
-      sim.mouseWaveDy = grab ? clamp(sim.mouseSmoothY * 11, -10, 12) : 0;
-      sim.mouseWaveTilt = grab ? clamp(Number(opts.tilt ?? sim.mouseSmoothX * 0.06), -0.10, 0.10) : 0;
+      sim.mouseWaveDx = grab ? clamp(sim.mouseSmoothX * 30, -28, 30) : 0;
+      sim.mouseWaveDy = grab ? clamp(sim.mouseSmoothY * 14, -12, 14) : 0;
+      sim.mouseWaveTilt = grab ? clamp(Number(opts.tilt ?? sim.mouseSmoothX * 0.09), -0.14, 0.14) : 0;
       if (opts.click === 'left') { sim.mouseLeftFlash = 1; sim.mouseClickPulse = 1; }
       else if (opts.click === 'right') { sim.mouseRightFlash = 1; sim.mouseClickPulse = 1; }
       if (opts.flick) setWhisper(pickAgeQuote('mouseReact'), 2.6, 'happy');
@@ -6545,7 +9834,7 @@
       sim.keyGlows.set(c, 1);
       sim.keyPressAnim.set(c, 1);
       sim.keyRipples.push({ u: m.u + m.uw * 0.5, v: m.v + m.vh * 0.5, age: 0.04, dur: 0.46, side: m.side });
-      const activeSide = m.side === 'right' ? 'right' : 'left';
+      const activeSide = m.side === 'space' ? pickSpaceHandSide(c) : (m.side === 'right' ? 'right' : 'left');
       sim.lastTypingAt = sim.t;
       sim.lastTypedSide = activeSide;
       sim.lastTypedKeyBySide[activeSide] = c;
@@ -6573,6 +9862,9 @@
       return true;
     },
     openOwnerMemory: () => { toggleOwnerMemCard(true); renderFrame(); return _part_ownerQuota.ownerMemOpen; },
+    openRoadmap: () => { setRoadmapOpen(true); renderFrame(); return roadmapOpen; },
+    closeRoadmap: () => { setRoadmapOpen(false); renderFrame(); return roadmapOpen; },
+    setRoadmapMock: (payload) => { applyRoadmapPayload(payload); renderFrame(); return _part_roadmap.getActiveProject(); },
     closeOwnerMemory: () => { toggleOwnerMemCard(false); renderFrame(); return _part_ownerQuota.ownerMemOpen; },
     requestEnableOwnerStyle: (opts = {}) => { requestEnableOwnerStyle(opts); renderFrame(); return true; },
     openOwnerStyleMd: () => openOwnerStyleMd(),
@@ -6600,7 +9892,7 @@
     getState: () => ({
       version: OVERLAY_VERSION,
       rendererType: glRig ? glRig.getRendererType() : '2d',
-      compactPerch: isCompactPerchActive(),
+      compactPerch: false,
       activeIdleAction: sim.idleAction,
       mouthViseme: sim.mouthViseme,
       happyMix: Number(sim.happyMix.toFixed(3)),
@@ -6616,8 +9908,10 @@
         mouseNormX: sim.mouseNormX,
         mouseNormY: sim.mouseNormY,
         activeScene: sim.activeScene,
-        currentWpm: sim.currentWpm,
-        peakWpm: sim.peakWpm,
+        currentCpm: sim.currentCpm,
+        peakCpm: sim.peakCpm,
+        slouchFactor: Number((sim.slouchFactor || 0).toFixed(3)),
+        idleSlouchSec: Number((sim.idleSlouchSec || 0).toFixed(2)),
         whisperText: sim.whisperText,
         idleAction: sim.idleAction,
         mouthViseme: sim.mouthViseme,
@@ -6634,15 +9928,19 @@
   applyLocaleToStaticDom();
   installWelcomeGreetingObserver();
   hydrateIncompleteTasks();
+  if (INITIAL_ROADMAPS && Array.isArray(INITIAL_ROADMAPS.projects)) applyRoadmapPayload(INITIAL_ROADMAPS);
+  else hydrateRoadmaps();
   if (state.incompleteTasks.length > 0) renderTodoBubble();
   renderAgentBadge();
   renderQuotaRing();
   if (INITIAL_OWNER_STYLE) applyOwnerStylePayload(INITIAL_OWNER_STYLE);
   else void fetchOwnerStyle();
-  const _pver = Number(SHARED_RULES.privacyNoticeVersion || 1);
-  if (!state.privacyNoticeShown || Number(state.privacyNoticeVersion || 0) < _pver) {
-    showPrivacyNotice();
+  if (!latestLastRunUsage) void hydrateLastRunUsage();
+  if (BOOT_IS_OWNER_MACHINE) void verifyOwnerMachine();
+  if ((!SKIP_ENTRANCE_BOOT || FORCE_ONBOARDING_BOOT) && !state.onboardingDismissed && !state.privacyNoticeShown) {
+    showOnboardingGuide();
   }
+  overlayBooted = true;
   resizeCanvas(); renderFrame(); statusBootTimer = setTimeout(reportOverlayStatus, 180);
-  if (!document.hidden) rafId = root.requestAnimationFrame(tick);
+  if (!document.hidden) scheduleNextTick(getTargetFpsCap());
 })(globalThis);

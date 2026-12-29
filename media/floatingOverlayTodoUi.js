@@ -10,6 +10,20 @@
       return h;
     }
 
+    function callSidecar(path, opts = {}) {
+      if (typeof ctx.apiFetch === 'function') return ctx.apiFetch(path, opts);
+      if (!ctx.API_BASE || typeof fetch !== 'function') return Promise.resolve(null);
+      const method = opts.method || 'GET';
+      const fOpts = { method, headers: apiHeaders(opts.body != null) };
+      if (opts.body != null) fOpts.body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+      return fetch(`${ctx.API_BASE}${path}`, fOpts);
+    }
+
+    function hasSidecar() {
+      if (typeof ctx.hasApiBridge === 'function') return ctx.hasApiBridge();
+      return Boolean(ctx.API_BASE && typeof fetch === 'function');
+    }
+
     function persistDismissedTodoFingerprints(list) {
       const clean = ctx.normalizeDismissedList(list);
       ctx.state.dismissedTodoFingerprints = clean;
@@ -62,18 +76,18 @@
     }
 
     function hydrateIncompleteTasks() {
-      if (!ctx.API_BASE || typeof fetch !== 'function') return;
+      if (!hasSidecar()) return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const seqAtStart = ctx.todoMutationSeq;
-      fetch(`${ctx.API_BASE}/api/incomplete-tasks`, { headers: apiHeaders(false) })
-        .then((res) => (res.ok ? res.json() : null))
+      callSidecar('/api/incomplete-tasks', { method: 'GET' })
+        .then((res) => (res && res.ok ? res.json() : null))
         .then((data) => {
           if (seqAtStart !== ctx.todoMutationSeq) return;
           if (data && Array.isArray(data.items)) {
             syncIncompleteTasks(data.items, { autoOpen: false });
           }
         })
-        .catch(() => {});
+        .catch((err) => { ctx.logSwallowed('hydrateIncompleteTasks', err); });
     }
 
     function formatTodoAge(createdAtMs) {
@@ -118,13 +132,7 @@
       return `${verb}：${item.title}${tgt}。${detailTxt ? `具体情况：${detailTxt}` : ''}`;
     }
 
-    function copyTextFallback(text) {
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-          void navigator.clipboard.writeText(text).catch(() => {});
-          return true;
-        }
-      } catch (err) { ctx.logSwallowed('clipboardCopy', err); }
+    function legacyCopyText(text) {
       try {
         const ta = document.createElement('textarea');
         ta.value = text;
@@ -132,13 +140,23 @@
         ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0';
         document.body.appendChild(ta);
         ta.select();
-        const ok = document.execCommand('copy');
+        const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
         ta.remove();
         return Boolean(ok);
       } catch (err) {
-        ctx.logSwallowed('execCommandCopy', err);
+        ctx.logSwallowed('legacyCopy', err);
         return false;
       }
+    }
+
+    function copyTextFallback(text) {
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          void navigator.clipboard.writeText(text).catch(() => { legacyCopyText(text); });
+          return true;
+        }
+      } catch (err) { ctx.logSwallowed('clipboardCopy', err); }
+      return legacyCopyText(text);
     }
 
     function buildAllTodosFollowUpPrompt(items) {
@@ -218,7 +236,8 @@
             let cmdOk = false;
             try {
               cmdOk = Boolean(document.execCommand?.('insertText', false, toInsert));
-            } catch {
+            } catch (cmdErr) {
+              ctx.logSwallowed('execCommandInsertText', cmdErr);
               cmdOk = false;
             } finally {
               root.removeEventListener('beforeinput', onBeforeInput, false);
@@ -228,9 +247,19 @@
             if (cmdOk || beforeInputPrevented || sawInputEvent || changedSync) {
               inserted = true;
             } else {
-              el.textContent = `${beforeRaw}${toInsert}`;
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              inserted = ctx.readComposerText(el).length > beforeRaw.length;
+              // T6-safe: NEVER overwrite textContent when editor already has content or uses a rich framework (Lexical/ProseMirror).
+              const isRichEditor = Boolean(
+                el.matches?.('.ProseMirror,[data-lexical-editor]') ||
+                el.closest?.('.ProseMirror,[data-lexical-editor]') ||
+                (el.children && el.children.length > 0)
+              );
+              if (!hasExisting && !isRichEditor && typeof document.createTextNode === 'function') {
+                el.appendChild(document.createTextNode(toInsert));
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                inserted = ctx.readComposerText(el).length > beforeRaw.length;
+              } else {
+                inserted = false;
+              }
             }
           }
         }
@@ -239,7 +268,7 @@
       if (inserted) {
         try {
           if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-            void navigator.clipboard.writeText(cleanPrompt).catch(() => {});
+            void navigator.clipboard.writeText(cleanPrompt).catch((err) => { ctx.logSwallowed('fillClipboardAsync', err); });
           }
         } catch (err) { ctx.logSwallowed('fillClipboard', err); }
       } else {
@@ -298,12 +327,11 @@
       }
       renderTodoBubble();
       ctx.postToHost({ type: 'command', command: 'resolveIncompleteTask', id: targetId });
-      if (ctx.API_BASE && typeof fetch === 'function') {
-        fetch(`${ctx.API_BASE}/api/incomplete-tasks/resolve`, {
+      if (hasSidecar()) {
+        callSidecar('/api/incomplete-tasks/resolve', {
           method: 'POST',
-          headers: apiHeaders(true),
-          body: JSON.stringify({ id: targetId }),
-        }).catch(() => {});
+          body: { id: targetId },
+        }).catch((err) => { ctx.logSwallowed('resolveIncompleteTask', err); });
       }
     }
 
@@ -312,7 +340,7 @@
       const show = Boolean(isStageVisible && ctx.todoBubbleOpen && ctx.state.incompleteTasks.length > 0);
       ctx.todoBubbleEl.classList.toggle('is-on', show);
       if (!show) {
-        if (ctx.state.incompleteTasks.length === 0) ctx.todoBubbleEl.innerHTML = '';
+        if (ctx.state.incompleteTasks.length === 0) ctx.todoBubbleEl.textContent = '';
         ctx.positionFloatingOverlays();
         return;
       }
@@ -414,6 +442,7 @@
     return {
       apiHeaders,
       hydrateIncompleteTasks,
+      insertPromptIntoComposer,
       renderTodoBubble,
       syncIncompleteTasks,
     };

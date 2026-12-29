@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { cleanupStaleTempFiles, withFileLockSync, writeJsonAtomicSync } from '../sidecar/atomicFs.mjs';
 import {
+  OWNER_STYLE_CURSOR_FILENAME,
   OWNER_STYLE_FILENAME,
   OWNER_STYLE_SECRET_FILENAME,
   PERSONA_MD_FILENAME,
@@ -12,6 +14,7 @@ import {
   clearOwnerStyle,
   formatOwnerMirrorSnippet,
   getOwnerStylePayload,
+  isAllowedEndpointUrl,
   isLoopbackEndpointUrl,
   maybeAutoDistillOwnerStyle,
   parsePersonaMarkdown,
@@ -23,8 +26,17 @@ import {
   scanBrainForOwnerStyle,
   updateOwnerStyleConfig,
 } from '../sidecar/ownerStyle.mjs';
+import { evaluateQuotaTransitions, pollQuotaStateShared } from '../sidecar/quotaWatcher.mjs';
 import { startSidecarServer } from '../sidecar/server.mjs';
 import { buildOverlayBootstrapSource, loadOverlayAssets } from '../sidecar/nativeOverlayHost.mjs';
+import { autoResolveIncompleteTasks, extractIncompleteTasksFromTurn } from '../sidecar/telemetryIncompleteAnalysis.mjs';
+import {
+  MAX_DAILY_HISTORY_DAYS,
+  getLocalDateKey,
+  loadTypingStats,
+  mergeTypingDelta,
+  updateTypingStatsAtomic,
+} from '../sidecar/typingStats.mjs';
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -326,8 +338,8 @@ test('runAiDistill enforces confirmation, enable switch, API key, daily cap, and
     assert.equal(badEp.ok, false);
     assert.equal(badEp.error, 'invalid_endpoint');
 
-    // 5) Succeeds with mock endpoint, records tokens & increments daily count
-    const okRes = await runAiDistill({ dataDir, confirmTokenCost: true, endpoint: mockUrl });
+    // 5) Succeeds with mock endpoint (explicitly opting into loopback for test mock), records tokens & increments daily count
+    const okRes = await runAiDistill({ dataDir, confirmTokenCost: true, endpoint: mockUrl, allowLoopback: true });
     assert.equal(okRes.ok, true);
     assert.equal(okRes.tokensUsed, 1420);
     assert.equal(okRes.tokenMode, 'ai_manual');
@@ -340,7 +352,7 @@ test('runAiDistill enforces confirmation, enable switch, API key, daily cap, and
     assert.ok(receivedBody.includes('动画确实丝滑了不少'));
 
     // 6) Refuses once daily cap is hit
-    const capRes = await runAiDistill({ dataDir, confirmTokenCost: true, endpoint: mockUrl });
+    const capRes = await runAiDistill({ dataDir, confirmTokenCost: true, endpoint: mockUrl, allowLoopback: true });
     assert.equal(capRes.ok, false);
     assert.equal(capRes.error, 'daily_cap_exceeded');
 
@@ -393,6 +405,8 @@ test('sidecar HTTP /api/owner-style* endpoints enforce auth, hide secrets, broad
   await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
   const mockUrl = `http://127.0.0.1:${mockServer.address().port}/mock`;
 
+  const prevAllowLoopback = process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT;
+  process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT = '1';
   const srv = await startSidecarServer({ port: 0, token, dataDir, brainDir, enableOwnerStyleWatcher: true });
   const abortCtrl = new AbortController();
   const headers = { 'Content-Type': 'application/json', 'X-Sidecar-Token': token };
@@ -521,6 +535,8 @@ test('sidecar HTTP /api/owner-style* endpoints enforce auth, hide secrets, broad
   } finally {
     abortCtrl.abort();
     await srv.close();
+    if (prevAllowLoopback === undefined) delete process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT;
+    else process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT = prevAllowLoopback;
     await new Promise((r) => mockServer.close(r));
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(brainDir, { recursive: true, force: true });
@@ -619,7 +635,7 @@ test('ownerStyle supports OpenAI & local Ollama endpoints without API key on loo
       { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-21T07:00:00Z', content: '<USER_REQUEST>用本地 Ollama 帮我整理一下台词风格~</USER_REQUEST>' },
     ]);
 
-    // Configure local Ollama OpenAI-compatible endpoint with NO API key and colon model name
+    // Configure local Ollama OpenAI-compatible endpoint with NO API key and colon model name (S1 opt-in allowLoopback)
     const cfg = updateOwnerStyleConfig(dataDir, {
       enabled: true,
       noticeDismissed: true,
@@ -628,7 +644,7 @@ test('ownerStyle supports OpenAI & local Ollama endpoints without API key on loo
       aiModel: 'qwen2.5:7b',
       aiEndpoint: 'http://127.0.0.1:11434/v1/chat/completions',
       aiApiKey: '',
-    });
+    }, Date.now(), { allowLoopback: true });
     assert.equal(cfg.config.aiModel, 'qwen2.5:7b');
     assert.equal(cfg.config.aiProtocol, 'auto');
     scanBrainForOwnerStyle({ dataDir, brainDir });
@@ -637,6 +653,7 @@ test('ownerStyle supports OpenAI & local Ollama endpoints without API key on loo
     const openAiRes = await runAiDistill({
       dataDir,
       confirmTokenCost: true,
+      allowLoopback: true,
       fetchFn: async (url, init) => {
         capturedReq = { url, headers: init.headers, body: JSON.parse(init.body) };
         return {
@@ -672,6 +689,7 @@ test('ownerStyle supports OpenAI & local Ollama endpoints without API key on loo
       dataDir,
       confirmTokenCost: true,
       endpoint: 'http://localhost:11434/api/chat',
+      allowLoopback: true,
       fetchFn: async (_url, init) => {
         const body = JSON.parse(init.body);
         assert.equal(body.format, 'json');
@@ -702,5 +720,399 @@ test('ownerStyle supports OpenAI & local Ollama endpoints without API key on loo
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 1.5 regressions: atomicFs lock token guard & stale .tmp sweep', () => {
+  const dir = makeTempDir('gcp-w15-afs-');
+  try {
+    const target = join(dir, 'state.json');
+    writeJsonAtomicSync(target, { ok: true });
+
+    const staleTmp = `${target}.9999.1000.abcd12.tmp`;
+    const freshTmp = `${target}.9999.${Date.now()}.wxyz99.tmp`;
+    writeFileSync(staleTmp, 'stale', 'utf8');
+    writeFileSync(freshTmp, 'fresh', 'utf8');
+    const oldTime = new Date(Date.now() - 2 * 3600_000);
+    utimesSync(staleTmp, oldTime, oldTime);
+
+    assert.equal(cleanupStaleTempFiles(dir), 1);
+    assert.equal(existsSync(staleTmp), false);
+    assert.equal(existsSync(freshTmp), true);
+    assert.equal(existsSync(target), true);
+
+    const lockPath = `${target}.lock`;
+    withFileLockSync(target, () => {
+      // Simulate another worker reclaiming the lock after staleMs elapsed.
+      writeFileSync(lockPath, '88888:123456:newholder', 'utf8');
+    });
+    assert.equal(existsSync(lockPath), true, 'expired holder must not delete new holder lock');
+    assert.equal(readFileSync(lockPath, 'utf8'), '88888:123456:newholder');
+    rmSync(lockPath, { force: true });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 1.5 regressions: ownerStyle URL userinfo/selfPort/redirect/500-cap, PII redaction, notice gate, and full purge', async () => {
+  const dataDir = makeTempDir('gcp-w15-os-');
+  const brainDir = makeTempDir('gcp-w15-os-brain-');
+  const redirectSrv = createServer((req, res) => {
+    res.writeHead(302, { Location: 'http://127.0.0.1:1/forbidden' });
+    res.end();
+  });
+  await new Promise((r) => redirectSrv.listen(0, '127.0.0.1', r));
+  const redirectUrl = `http://127.0.0.1:${redirectSrv.address().port}/v1/chat/completions`;
+
+  try {
+    // URL userinfo spoofing & selfPort blocking (S1: loopback denied by default unless allowLoopback: true)
+    assert.equal(isLoopbackEndpointUrl('http://127.0.0.1:47121@evil.example/v1'), false);
+    assert.equal(isAllowedEndpointUrl('http://127.0.0.1:47121@evil.example/v1', { allowLoopback: true }), false);
+    assert.equal(isAllowedEndpointUrl('http://127.0.0.1:47121/v1', { blockedPorts: [47121], allowLoopback: true }), false);
+    assert.equal(isAllowedEndpointUrl('http://127.0.0.1:11434/v1', { blockedPorts: [47121] }), false);
+    assert.equal(isAllowedEndpointUrl('http://127.0.0.1:11434/v1', { blockedPorts: [47121], allowLoopback: true }), true);
+
+    // Expanded PII & secret redaction
+    const redacted = redactSecrets(
+      '联系 alice@example.com 手机 13812345678 身份证 11010119900101123X 密码是 supersecret99 IP 10.20.30.40',
+    );
+    for (const leaked of ['alice@example.com', '13812345678', '11010119900101123X', 'supersecret99', '10.20.30.40']) {
+      assert.equal(redacted.includes(leaked), false, `expected redaction of ${leaked}, got: ${redacted}`);
+    }
+
+    // noticeDismissed: false blocks runAiDistill
+    updateOwnerStyleConfig(dataDir, {
+      enabled: true,
+      noticeDismissed: false,
+      aiDistillEnabled: true,
+      aiApiKey: 'k-test',
+      aiDailyCap: 1,
+    });
+    const noNotice = await runAiDistill({ dataDir, confirmTokenCost: true, endpoint: 'https://api.openai.com/v1' });
+    assert.equal(noNotice.ok, false);
+    assert.equal(noNotice.error, 'notice_required');
+
+    // selfPort rejection inside runAiDistill
+    updateOwnerStyleConfig(dataDir, { noticeDismissed: true });
+    const selfPortRes = await runAiDistill({
+      dataDir,
+      confirmTokenCost: true,
+      endpoint: 'http://127.0.0.1:49999/v1',
+      selfPort: 49999,
+      allowLoopback: true,
+    });
+    assert.equal(selfPortRes.ok, false);
+    assert.equal(selfPortRes.error, 'invalid_endpoint');
+
+    // Real HTTP 302 redirect is rejected via redirect: 'error'
+    let sawRedirectOpt = '';
+    const redirRes = await runAiDistill({
+      dataDir,
+      confirmTokenCost: true,
+      endpoint: redirectUrl,
+      allowLoopback: true,
+      fetchFn: (url, init) => {
+        sawRedirectOpt = init.redirect;
+        return fetch(url, init);
+      },
+    });
+    assert.equal(sawRedirectOpt, 'error');
+    assert.equal(redirRes.ok, false);
+    assert.equal(redirRes.error, 'ai_request_failed');
+
+    // Failed outbound call already reserved aiDailyCount -> next call blocked by cap
+    const capAfterFail = await runAiDistill({
+      dataDir,
+      confirmTokenCost: true,
+      endpoint: 'https://api.openai.com/v1',
+      fetchFn: async () => ({ ok: false, status: 500 }),
+    });
+    assert.equal(capAfterFail.ok, false);
+    assert.equal(capAfterFail.error, 'daily_cap_exceeded');
+
+    // Also test HTTP 500 reservation returning 429 on next /api/owner-style/distill call
+    const srvDataDir = makeTempDir('gcp-w15-os-srv-');
+    const mock500 = createServer((_req, res) => {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end('{"error":"boom"}');
+    });
+    await new Promise((r) => mock500.listen(0, '127.0.0.1', r));
+    const mock500Url = `http://127.0.0.1:${mock500.address().port}/v1/chat/completions`;
+    const prevAllowEnv = process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT;
+    process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT = '1';
+    const srv = await startSidecarServer({ port: 0, token: 'w15-cap-tok', dataDir: srvDataDir });
+    try {
+      const hdrs = { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'w15-cap-tok' };
+      const base = `http://127.0.0.1:${srv.port}`;
+      await fetch(`${base}/api/owner-style/config`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          enabled: true,
+          noticeDismissed: true,
+          aiDistillEnabled: true,
+          aiDailyCap: 1,
+          aiEndpoint: mock500Url,
+        }),
+      });
+      const r1 = await fetch(`${base}/api/owner-style/distill`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ confirmTokenCost: true }),
+      });
+      assert.equal(r1.status, 502);
+      const r2 = await fetch(`${base}/api/owner-style/distill`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ confirmTokenCost: true }),
+      });
+      assert.equal(r2.status, 429);
+
+      // Server rejects pointing aiEndpoint to its own boundPort
+      const selfCfg = await fetch(`${base}/api/owner-style/config`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ aiEndpoint: `http://127.0.0.1:${srv.port}/api/state` }),
+      });
+      assert.equal(selfCfg.status, 400);
+    } finally {
+      await srv.close();
+      if (prevAllowEnv === undefined) delete process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT;
+      else process.env.GCP_ALLOW_LOOPBACK_TEST_ENDPOINT = prevAllowEnv;
+      await new Promise((r) => mock500.close(r));
+      rmSync(srvDataDir, { recursive: true, force: true });
+    }
+
+    // Thorough purge clears secret, cursors, and manual persona file
+    writeTranscript(brainDir, 'conv-purge-1', [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-21T08:00:00Z', content: '<USER_REQUEST>保留或清除测试喵</USER_REQUEST>' },
+    ]);
+    scanBrainForOwnerStyle({ dataDir, brainDir });
+    assert.equal(existsSync(join(dataDir, OWNER_STYLE_SECRET_FILENAME)), true);
+    assert.equal(existsSync(join(dataDir, OWNER_STYLE_CURSOR_FILENAME)), true);
+    assert.equal(existsSync(resolvePersonaMdPath(dataDir)), true);
+    const purged = clearOwnerStyle(dataDir, {
+      brainDir,
+      clearSecret: true,
+      clearCursors: true,
+      clearPersonaManual: true,
+      resetEnabled: true,
+      resetNotice: true,
+    });
+    assert.equal(purged.config.enabled, false);
+    assert.equal(purged.config.noticeDismissed, false);
+    assert.equal(purged.config.hasApiKey, false);
+    assert.equal(existsSync(join(dataDir, OWNER_STYLE_SECRET_FILENAME)), false);
+    assert.equal(existsSync(join(dataDir, OWNER_STYLE_CURSOR_FILENAME)), false);
+    assert.equal(existsSync(resolvePersonaMdPath(dataDir)), false);
+  } finally {
+    await new Promise((r) => redirectSrv.close(r));
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(brainDir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 1.5 regressions: typingStats dateKey roll, Infinity guard, key allowlist, corrupt backup, and 30-day history', () => {
+  const dir = makeTempDir('gcp-w15-ts-');
+  try {
+    const startMs = Date.parse('2026-11-01T12:00:00Z');
+    // Populate 35 distinct days to verify 30-day cap and dateKey pass-through (independent of Date.now()).
+    for (let i = 0; i < 35; i += 1) {
+      const dayMs = startMs + i * 86_400_000;
+      updateTypingStatsAtomic(
+        dir,
+        (cur, dk) =>
+          mergeTypingDelta(
+            cur,
+            {
+              chars: { a: 1 },
+              keys: { KeyA: 1, 'EVIL_ARBITRARY_KEY': 5 },
+              keyCount: i === 0 ? Infinity : 2,
+            },
+            dk,
+          ),
+        dayMs,
+      );
+    }
+
+    const lastDayMs = startMs + 34 * 86_400_000;
+    const loaded = loadTypingStats(dir, lastDayMs);
+    assert.equal(loaded.todayDate, getLocalDateKey(lastDayMs));
+    assert.equal(loaded.todayChars, 1);
+    assert.equal(loaded.todayKeystrokes, 2);
+    assert.equal(loaded.totalKeystrokes, 34 * 2, 'Infinity keyCount on day 0 must be sanitized to 0, never null');
+    assert.equal('EVIL_ARBITRARY_KEY' in loaded.keyCounts, false);
+    assert.equal(loaded.keyCounts.KeyA, 35);
+    assert.equal(loaded.dailyHistory.length, MAX_DAILY_HISTORY_DAYS);
+
+    // Corrupt file must be backed up to .corrupt.bak
+    const statsPath = join(dir, 'typing-stats.json');
+    writeFileSync(statsPath, '{corrupted-json', 'utf8');
+    const recovered = loadTypingStats(dir, lastDayMs);
+    assert.equal(recovered.totalChars, 0);
+    assert.equal(existsSync(`${statsPath}.corrupt.bak`), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 1.5 regressions: exit=0 TypeError log does not false-flag failure & cross-conversation auto-resolve is scoped', () => {
+  const dir = makeTempDir('gcp-w15-tel-');
+  try {
+    const txZero = join(dir, 'tx-zero.jsonl');
+    writeFileSync(
+      txZero,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>Run unit tests</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }] }),
+        JSON.stringify({ step_index: 2, type: 'SYSTEM_MESSAGE', content: 'Command exited with code 0\nExpected TypeError and ENOENT test cases passed' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(extractIncompleteTasksFromTurn(txZero, { conversationId: 'conv-a' }, '').length, 0);
+
+    const dataDir = join(dir, 'data');
+    const txFailA = join(dir, 'tx-fail-a.jsonl');
+    writeFileSync(
+      txFailA,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>Fix alpha button layout</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: '- 阻塞: alpha button layout 样式冲突需要排查' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const itemsA = extractIncompleteTasksFromTurn(txFailA, { conversationId: 'conv-a' }, '');
+    assert.ok(itemsA.length >= 1);
+    mkdirSync(dataDir, { recursive: true });
+    writeJsonAtomicSync(join(dataDir, 'incomplete-tasks.json'), { items: itemsA, updatedAtMs: Date.now() });
+
+    const txPassB = join(dir, 'tx-pass-b.jsonl');
+    writeFileSync(
+      txPassB,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>Other task</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: '已完成 alpha button layout 检查并通过' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const resB = autoResolveIncompleteTasks(dataDir, txPassB, {}, '', 'conv-b');
+    assert.equal(resB.items.length, itemsA.length, 'conv-b must not auto-resolve conv-a incomplete task');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 1.5 regressions: server UTF-8 chunk boundary, 413 oversize, CORS restriction, and open-md auth guard', async () => {
+  const dataDir = makeTempDir('gcp-w15-srv-data-');
+  const mediaDir = makeTempDir('gcp-w15-srv-media-');
+  writeFileSync(join(mediaDir, 'panel.html'), '<html><body>ok</body></html>', 'utf8');
+  const token = 'w15-srv-token';
+  const srv = await startSidecarServer({ port: 0, token, dataDir, mediaDir });
+  try {
+    const base = `http://127.0.0.1:${srv.port}`;
+
+    // Split 3-byte UTF-8 Chinese character across two TCP chunks
+    const bodyBuf = Buffer.from(JSON.stringify({ taskTitle: '猫娘分块测试', inputTokens: 12, outputTokens: 8 }), 'utf8');
+    const splitIdx = bodyBuf.indexOf(Buffer.from('猫', 'utf8')) + 1;
+    const chunkedRes = await new Promise((resolveDone, rejectDone) => {
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port: srv.port,
+          path: '/api/task/complete',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Sidecar-Token': token,
+            'Content-Length': bodyBuf.length,
+          },
+        },
+        (res) => {
+          const out = [];
+          res.on('data', (c) => out.push(c));
+          res.on('end', () => resolveDone({ status: res.statusCode, text: Buffer.concat(out).toString('utf8') }));
+        },
+      );
+      req.on('error', rejectDone);
+      req.write(bodyBuf.subarray(0, splitIdx));
+      setTimeout(() => {
+        req.write(bodyBuf.subarray(splitIdx));
+        req.end();
+      }, 10);
+    });
+    assert.equal(chunkedRes.status, 200);
+    assert.equal(JSON.parse(chunkedRes.text).event.taskTitle, '猫娘分块测试');
+
+    // Oversized body (>16KB) returns 413
+    const oversizeRes = await fetch(`${base}/api/task/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': token },
+      body: JSON.stringify({ taskTitle: 'a'.repeat(20_000) }),
+    });
+    assert.equal(oversizeRes.status, 413);
+
+    // Unrelated localhost Origin gets no CORS ACAO header
+    const badOriginMedia = await fetch(`${base}/media/panel.html`, {
+      headers: { Origin: 'http://localhost:54321' },
+    });
+    assert.equal(badOriginMedia.headers.get('access-control-allow-origin'), null);
+    const badOriginApi = await fetch(`${base}/api/state`, {
+      headers: { Origin: 'http://127.0.0.1:54322', 'X-Sidecar-Token': token },
+    });
+    assert.equal(badOriginApi.headers.get('access-control-allow-origin'), null);
+
+    // open-md enforces auth (note: route ignores body.path and always resolves catgirl-persona.md inside dataDir)
+    assert.equal((await fetch(`${base}/api/owner-style/open-md`, { method: 'POST' })).status, 401);
+  } finally {
+    await srv.close();
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(mediaDir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 1.5 regressions: quotaWatcher skips disk rewrite when unchanged and marks offline resets as estimated', () => {
+  const dir = makeTempDir('gcp-w15-qw-');
+  try {
+    const samplesPath = join(dir, 'quota-samples.json');
+    const statePath = join(dir, 'quota-watcher-state.json');
+    const now = Date.parse('2026-12-25T10:00:00Z');
+    writeFileSync(
+      samplesPath,
+      JSON.stringify([
+        {
+          id: 'acct::gemini-5h',
+          resetTimeMs: now + 3_600_000,
+          lastAt: now - 1_000,
+          checkpoints: [{ fraction: 0.5, atMs: now - 1_000 }],
+        },
+      ]),
+      'utf8',
+    );
+    const first = pollQuotaStateShared({ samplesPath, statePath, nowMs: now });
+    assert.equal(first.changed, true);
+    const oldMtime = new Date(now - 60_000);
+    utimesSync(statePath, oldMtime, oldMtime);
+    const mtimeBefore = statSync(statePath).mtimeMs;
+
+    const second = pollQuotaStateShared({ samplesPath, statePath, nowMs: now + 30_000 });
+    assert.equal(second.changed, false);
+    assert.equal(statSync(statePath).mtimeMs, mtimeBefore, 'unchanged poll must not rewrite state file');
+
+    const prevState = {
+      pools: {
+        gemini: {
+          '5h': { fraction: 0.2, resetTimeMs: now - 1_000, lastAt: now - 60_000 },
+          weekly: { fraction: 0.8, resetTimeMs: now + 86_400_000, lastAt: now - 60_000 },
+        },
+        claude: { '5h': null, weekly: null },
+      },
+      emittedKeys: [],
+    };
+    const zhEst = evaluateQuotaTransitions(prevState, { gemini: { '5h': null, weekly: null }, claude: { '5h': null, weekly: null } }, now, { locale: 'zh' });
+    assert.equal(zhEst.alerts.length, 1);
+    assert.equal(zhEst.alerts[0].estimated, true);
+    assert.ok(zhEst.alerts[0].title.includes('预计已重置（待确认）'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

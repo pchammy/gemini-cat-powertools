@@ -301,6 +301,23 @@ def render_circular_avatar(
     return final_hi.resize((out_size, out_size), Image.Resampling.LANCZOS)
 
 
+def _crop_box_from_manifest(manifest_path: Path) -> tuple[int, int, int] | None:
+    if not manifest_path.exists():
+        return None
+    try:
+        manifest = parse_rig_manifest(manifest_path)
+    except Exception:
+        return None
+    hb = manifest.get("headBounds")
+    if isinstance(hb, (list, tuple)) and len(hb) == 4:
+        hx0, hy0, hx1, hy1 = [float(v) for v in hb]
+        cx = int(round((hx0 + hx1) * 0.5))
+        cy = int(round(hy0 + (hy1 - hy0) * 0.53))
+        half = max(210, min(320, int(round(max(hx1 - hx0, hy1 - hy0) * 0.72))))
+        return (cx, cy, half)
+    return None
+
+
 def build_avatar(
     *,
     master_path: Path = DEFAULT_MASTER_PATH,
@@ -314,7 +331,7 @@ def build_avatar(
         if master.size != (1024, 1024):
             master = master.resize((1024, 1024), Image.Resampling.LANCZOS)
         source_rgba = remove_outer_white_bg(master)
-        crop_box = (494, 272, 244)
+        crop_box = _crop_box_from_manifest(manifest_path) or (494, 272, 244)
         mode = "master-png"
     else:
         source_rgba, detected_box = compose_from_atlas(atlas_path, manifest_path)

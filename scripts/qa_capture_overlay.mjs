@@ -49,11 +49,11 @@ function printUsage() {
   console.log(`Usage: node scripts/qa_capture_overlay.mjs [options]
 
 Options:
-  --out <dir>         Output directory for captured PNGs & report JSON
-  --mode <mode>       Capture mode: baseline | matrix | delta | phase2 (default: baseline)
-  --skin <skin>       Skin filter: auto | grown-adult (default: grown-adult)
-  --viewport <WxH>    Viewport size, e.g. 1280x860 (default: 1280x860)
-  -h, --help          Show this help message
+  --out, --out-dir <dir>  Output directory for captured PNGs & report JSON
+  --mode <mode>           Capture mode: baseline | matrix | delta | phase2 | jk | fallback2d (default: baseline)
+  --skin <skin>           Skin filter: auto | grown-adult (default: grown-adult)
+  --viewport <WxH>        Viewport size, e.g. 1280x860 (default: 1280x860)
+  -h, --help              Show this help message
 `);
 }
 
@@ -70,7 +70,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '-h' || arg === '--help') {
       opts.help = true;
-    } else if (arg === '--out' && i + 1 < argv.length) {
+    } else if ((arg === '--out' || arg === '--out-dir') && i + 1 < argv.length) {
       opts.out = resolve(argv[++i]);
     } else if (arg === '--mode' && i + 1 < argv.length) {
       opts.mode = String(argv[++i]).toLowerCase();
@@ -85,8 +85,8 @@ function parseArgs(argv) {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  if (!['baseline', 'matrix', 'delta', 'phase2'].includes(opts.mode)) {
-    throw new Error(`Invalid --mode "${opts.mode}"; expected baseline, matrix, delta, or phase2`);
+  if (!['baseline', 'matrix', 'delta', 'phase2', 'jk', 'fallback2d'].includes(opts.mode)) {
+    throw new Error(`Invalid --mode "${opts.mode}"; expected baseline, matrix, delta, phase2, jk, or fallback2d`);
   }
   if (opts.skin === 'starry-modest' || opts.skin === 'starry-academy' || opts.skin === 'small-chibi' || opts.skin === 'both') {
     opts.skin = 'grown-adult';
@@ -127,6 +127,12 @@ function toCamelPropKey(baseName) {
 
 function buildQaBootstrapPayload(apiBase) {
   const menuSpec = JSON.parse(readFileSync(join(MEDIA_DIR, 'menuSpec.json'), 'utf8'));
+  const outfitManifest = existsSync(join(MEDIA_DIR, 'outfitManifest.json'))
+    ? JSON.parse(readFileSync(join(MEDIA_DIR, 'outfitManifest.json'), 'utf8'))
+    : null;
+  const actionTransitions = existsSync(join(MEDIA_DIR, 'actionTransitions.json'))
+    ? JSON.parse(readFileSync(join(MEDIA_DIR, 'actionTransitions.json'), 'utf8'))
+    : null;
   const sharedRules = existsSync(join(MEDIA_DIR, 'sharedRules.json'))
     ? JSON.parse(readFileSync(join(MEDIA_DIR, 'sharedRules.json'), 'utf8'))
     : {};
@@ -172,6 +178,8 @@ function buildQaBootstrapPayload(apiBase) {
     skins,
     props,
     menuSpec,
+    outfitManifest,
+    actionTransitions,
     sharedRules,
     i18n,
     initialOwnerStyle: {
@@ -479,6 +487,7 @@ function buildHostHtml(bootstrapJson) {
     };
   </script>
   <script src="/media/catRigManifest.js"></script>
+  <script src="/media/catRigManifestJk.js"></script>
   <script src="/media/live2dRigCore.js"></script>
   <script src="/media/live2dRigDeform.js"></script>
   <script src="/media/live2dRigBackends.js"></script>
@@ -488,10 +497,13 @@ function buildHostHtml(bootstrapJson) {
   </script>
   <script src="/media/floatingOverlayOwnerQuotaUi.js"></script>
   <script src="/media/floatingOverlayTodoUi.js"></script>
+  <script src="/media/floatingOverlayRoadmapUi.js"></script>
   <script src="/media/floatingOverlayRoam.js"></script>
   <script src="/media/floatingOverlayHands.js"></script>
   <script src="/media/floatingOverlayProps.js"></script>
+  <script src="/media/floatingOverlayPrismMenu.js"></script>
   <script src="/media/floatingOverlayMenuUi.js"></script>
+  <script src="/media/floatingOverlayDebugUi.js"></script>
   <script src="/media/floatingOverlay.js"></script>
 </body>
 </html>`;
@@ -944,7 +956,22 @@ async function waitForOverlayReady(cdp) {
   throw new Error('Timed out waiting for __geminiCatOverlay mounted & atlasLoaded');
 }
 
+async function dismissPrivacyModal(cdp) {
+  await evalInPage(
+    cdp,
+    `(() => {
+      const host = Array.from(document.querySelectorAll('div')).find((el) => el.shadowRoot);
+      const sr = host && host.shadowRoot;
+      if (!sr) return;
+      const btns = Array.from(sr.querySelectorAll('button'));
+      const okBtn = btns.find((b) => (b.textContent || '').includes('我知道了'));
+      if (okBtn) okBtn.click();
+    })()`,
+  );
+}
+
 async function applyCaseAndCapture(cdp, theme, spec, settleMs = 180) {
+  await dismissPrivacyModal(cdp);
   await evalInPage(
     cdp,
     `(async () => {
@@ -1100,7 +1127,7 @@ async function runPhase2Mode(cdp, outDir, skin) {
       const stage = sr.querySelector('.gcp-stage-wrap');
       const agent = sr.querySelector('.gcp-agent-badge');
       const quota = sr.querySelector('.gcp-quota-wrap');
-      const wpm = sr.querySelector('.gcp-wpm-pill');
+      const cpm = sr.querySelector('.gcp-cpm-pill');
       const listener = sr.querySelector('.gcp-listener-pill');
       const mem = sr.querySelector('.gcp-owner-card, .gcp-owner-mem');
       const notice = sr.querySelector('.gcp-owner-notice');
@@ -1125,7 +1152,7 @@ async function runPhase2Mode(cdp, outDir, skin) {
         pills,
         agent: agent ? { text: agent.textContent.trim(), rect: r(agent) } : null,
         quota: quota ? { text: quota.textContent.trim(), rect: r(quota) } : null,
-        wpm: wpm ? { text: wpm.textContent.trim(), rect: r(wpm) } : null,
+        cpm: cpm ? { text: cpm.textContent.trim(), rect: r(cpm) } : null,
         listener: listener ? { text: listener.textContent.trim(), rect: r(listener) } : null,
         memVisible: Boolean(mem && getComputedStyle(mem).display !== 'none' && mem.getBoundingClientRect().width > 0),
         memStats: mem ? Array.from(mem.querySelectorAll('.gcp-mc')).map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim()) : [],
@@ -1252,8 +1279,8 @@ async function runPhase2Mode(cdp, outDir, skin) {
   if (!row1Hover?.dom?.railRight || row1Hover.dom.railRight.w <= 0) {
     throw new Error(`Row 1 right action buttons must become visible on hover at 0.9x: right=${JSON.stringify(row1Hover?.dom?.railRight)}`);
   }
-  if (!row1Hover?.dom?.wpm?.rect || row1Hover.dom.wpm.rect.w <= 0) {
-    throw new Error(`Row 1 WPM pill must be visible in p2-13 hover stress check: wpm=${JSON.stringify(row1Hover?.dom?.wpm)}`);
+  if (!row1Hover?.dom?.cpm?.rect || row1Hover.dom.cpm.rect.w <= 0) {
+    throw new Error(`Row 1 CPM pill must be visible in p2-13 hover stress check: cpm=${JSON.stringify(row1Hover?.dom?.cpm)}`);
   }
   if (row1Hover?.dom?.railRight?.right > 1280) {
     throw new Error(`Row 1 right action buttons overflow viewport right edge: right=${JSON.stringify(row1Hover?.dom?.railRight)}`);
@@ -1268,6 +1295,84 @@ async function runPhase2Mode(cdp, outDir, skin) {
   return {
     captures: results.map(({ buf, ...rest }) => rest),
     diffs,
+  };
+}
+
+async function runJkMode(cdp, outDir, skin) {
+  const targetSkin = skin === 'auto' ? 'grown-adult' : skin;
+  const baseSpec = {
+    skipEntrance: true,
+    skin: targetSkin,
+    framing: 'full',
+    keyHudMode: 'desk',
+    scene: 'casual',
+    squeezed: false,
+    pressedCodes: [],
+    showBubble: false,
+    clearWhisper: true,
+  };
+  const dressShot = await applyCaseAndCapture(cdp, 'light', baseSpec, 220);
+  await evalInPage(cdp, `window.__gcpDebug.setOutfit('starry-jk')`);
+  await evalInPage(cdp, `new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 650))`);
+  await waitForOverlayReady(cdp);
+  const jkSpec = {
+    skipEntrance: true,
+    framing: 'full',
+    keyHudMode: 'desk',
+    scene: 'casual',
+    squeezed: false,
+    pressedCodes: [],
+    showBubble: false,
+    clearWhisper: false,
+  };
+  const jkLight = await applyCaseAndCapture(cdp, 'light', jkSpec, 220);
+  const jkDark = await applyCaseAndCapture(cdp, 'dark', { ...jkSpec, clearWhisper: true, pressedCodes: ['KeyW', 'KeyE'] }, 220);
+  const diff = computeImageDiffSummary(dressShot.pngBuffer, jkLight.pngBuffer, 6);
+  if (jkLight.status?.outfit && jkLight.status.outfit !== 'starry-jk') {
+    throw new Error(`jk mode did not switch outfit: got ${jkLight.status.outfit}`);
+  }
+  if (diff.diffRatio < 0.005) {
+    throw new Error(`jk mode did not switch atlas visuals: diffRatio=${diff.diffRatio}, dress=${dressShot.perf?.atlasW}x${dressShot.perf?.atlasH}, jk=${jkLight.perf?.atlasW}x${jkLight.perf?.atlasH}`);
+  }
+  writeFileSync(join(outDir, 'jk-dress-ref.png'), dressShot.pngBuffer);
+  writeFileSync(join(outDir, 'jk-light.png'), jkLight.pngBuffer);
+  writeFileSync(join(outDir, 'jk-dark.png'), jkDark.pngBuffer);
+  return {
+    captures: [
+      { name: 'jk-dress-ref.png', bytes: dressShot.pngBuffer.length, status: dressShot.status, perf: dressShot.perf },
+      { name: 'jk-light.png', bytes: jkLight.pngBuffer.length, status: jkLight.status, perf: jkLight.perf },
+      { name: 'jk-dark.png', bytes: jkDark.pngBuffer.length, status: jkDark.status, perf: jkDark.perf },
+    ],
+    diffs: [{ pair: ['jk-dress-ref.png', 'jk-light.png'], ...diff }],
+  };
+}
+
+async function runFallback2dMode(cdp, outDir, skin) {
+  const targetSkin = skin === 'auto' ? 'grown-adult' : skin;
+  const spec = {
+    skipEntrance: true,
+    skin: targetSkin,
+    framing: 'full',
+    keyHudMode: 'desk',
+    scene: 'casual',
+    squeezed: false,
+    pressedCodes: [],
+    showBubble: true,
+    clearWhisper: true,
+  };
+  const light = await applyCaseAndCapture(cdp, 'light', spec, 220);
+  const dark = await applyCaseAndCapture(cdp, 'dark', { ...spec, showBubble: false, pressedCodes: ['KeyW', 'KeyE'] }, 220);
+  if (light.status?.rendererType !== '2d') {
+    throw new Error(`fallback2d mode expected rendererType="2d", got "${light.status?.rendererType}"`);
+  }
+  writeFileSync(join(outDir, 'fallback2d-light.png'), light.pngBuffer);
+  writeFileSync(join(outDir, 'fallback2d-dark.png'), dark.pngBuffer);
+  return {
+    captures: [
+      { name: 'fallback2d-light.png', bytes: light.pngBuffer.length, status: light.status, perf: light.perf },
+      { name: 'fallback2d-dark.png', bytes: dark.pngBuffer.length, status: dark.status, perf: dark.perf },
+    ],
+    diffs: [],
   };
 }
 
@@ -1303,6 +1408,17 @@ async function main() {
 
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
+    if (opts.mode === 'fallback2d') {
+      await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(() => {
+          const orig = HTMLCanvasElement.prototype.getContext;
+          HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+            if (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') return null;
+            return orig.call(this, type, attrs);
+          };
+        })();`,
+      });
+    }
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: opts.width,
       height: opts.height,
@@ -1332,6 +1448,14 @@ async function main() {
       const p2Res = await runPhase2Mode(cdp, opts.out, opts.skin);
       captures.push(...p2Res.captures);
       diffs = p2Res.diffs;
+    } else if (opts.mode === 'jk') {
+      const jkRes = await runJkMode(cdp, opts.out, opts.skin);
+      captures.push(...jkRes.captures);
+      diffs = jkRes.diffs;
+    } else if (opts.mode === 'fallback2d') {
+      const fbRes = await runFallback2dMode(cdp, opts.out, opts.skin);
+      captures.push(...fbRes.captures);
+      diffs = fbRes.diffs;
     } else {
       const cases = buildCaptureCases(opts.mode, opts.skin);
       for (const item of cases) {

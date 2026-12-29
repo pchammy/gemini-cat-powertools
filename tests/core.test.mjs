@@ -16,6 +16,14 @@ import {
   decodeExtendedBitmaskToCodes,
 } from '../sidecar/keyMonitor.mjs';
 import {
+  OWNER_MACHINE_HASH,
+  OWNER_MACHINE_SALT,
+  computeOwnerFingerprint,
+  isOwnerMachine,
+  readWindowsMachineGuid,
+} from '../sidecar/ownerMachine.mjs';
+import { hostname as osHostname, userInfo as osUserInfo } from 'node:os';
+import {
   extractBalancedJsonObject,
   withFileLockSync,
   writeFileAtomicSync,
@@ -78,6 +86,7 @@ import {
   formatStatDisplayLabel,
   getLocalDateKey,
   getTopFrequencies,
+  isAllowedKeyCode,
   isEnglishLetter,
   loadTypingStats,
   mergeTypingDelta,
@@ -85,6 +94,12 @@ import {
   resetTypingStats,
   saveTypingStats,
 } from '../sidecar/typingStats.mjs';
+import {
+  computeInvocationCost,
+  createPowertoolsUsageReader,
+  loadPowertoolsUsageSnapshot,
+  resolvePricingRate,
+} from '../sidecar/powertoolsUsage.mjs';
 
 test('stripped BongoCat-only bundle, light SVG logo, avatar PNG, and v1.0.0 overlay invariants hold', () => {
   for (const removed of [
@@ -110,7 +125,7 @@ test('stripped BongoCat-only bundle, light SVG logo, avatar PNG, and v1.0.0 over
   }
 
   const pkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.0.1');
+  assert.equal(pkg.version, '1.1.0');
 
   const avatarPath = join(process.cwd(), 'media', 'gemini-cat-avatar.png');
   assert.equal(existsSync(avatarPath), true, 'media/gemini-cat-avatar.png must exist');
@@ -136,13 +151,14 @@ test('stripped BongoCat-only bundle, light SVG logo, avatar PNG, and v1.0.0 over
   const overlaySrc = [
     'floatingOverlayOwnerQuotaUi.js',
     'floatingOverlayTodoUi.js',
+    'floatingOverlayRoadmapUi.js',
     'floatingOverlayRoam.js',
     'floatingOverlayHands.js',
     'floatingOverlayProps.js',
     'floatingOverlayMenuUi.js',
     'floatingOverlay.js',
   ].map((f) => readFileSync(join(process.cwd(), 'media', f), 'utf8')).join('\n');
-  assert.ok(overlaySrc.includes("OVERLAY_VERSION = '1.0.1'"));
+  assert.ok(overlaySrc.includes("OVERLAY_VERSION = '1.1.0'"));
   assert.ok(overlaySrc.includes("OVERLAY_THEME = 'light-starry'"));
   assert.ok(!overlaySrc.includes('.gcp-bwrap'));
   assert.ok(!overlaySrc.includes('.gcp-bcard'));
@@ -160,7 +176,7 @@ test('stripped BongoCat-only bundle, light SVG logo, avatar PNG, and v1.0.0 over
     'drawStarryChaseEyes',
     'keyGlows',
     'announceTaskComplete',
-    'currentWpm',
+    'currentCpm',
     'drawStarlightFishFeast',
     'idleAction',
     'showKeyHeatmap',
@@ -221,17 +237,16 @@ test('stripped BongoCat-only bundle, light SVG logo, avatar PNG, and v1.0.0 over
   ]) {
     assert.ok(overlaySrc.includes(sym), `floatingOverlay.js should include ${sym}`);
   }
-  assert.ok(!overlaySrc.includes('onDocWheel'), 'wheel zoom handler must be removed');
-  assert.ok(!overlaySrc.includes("addEventListener('wheel'"), 'wheel zoom listener must be removed');
+  assert.ok(overlaySrc.includes('onCanvasWheel'), 'wheel zoom handler must be wired');
+  assert.ok(overlaySrc.includes("addEventListener('wheel'"), 'wheel zoom listener must be attached');
   assert.ok(!overlaySrc.includes('drawAcademicGlasses'));
   assert.ok(!overlaySrc.includes('.gcp-bar'));
   assert.ok(!overlaySrc.includes('.gcp-runes'));
   assert.ok(!overlaySrc.includes('recentTypedText'));
   assert.ok(!overlaySrc.includes('.fillText('), 'All text UI must render in crisp DOM elements');
 
-  const logoSvg = readFileSync(join(process.cwd(), 'assets', 'logo.svg'), 'utf8');
-  assert.ok(logoSvg.startsWith('<svg') && logoSvg.includes('viewBox="0 0 128 128"'));
-  assert.ok(logoSvg.includes('#F5F3FF') && logoSvg.includes('#F43F5E') && logoSvg.includes('#F59E0B'));
+  const icon128 = readFileSync(join(process.cwd(), 'assets', 'icon-128.png'));
+  assert.ok(icon128.length > 1000 && icon128.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), 'assets/icon-128.png must be a valid PNG');
 });
 
 test('typingStats keeps English-only letters (a-z), merges key deltas, cleans legacy CJK, rolls days, prunes, ranks, and persists', () => {
@@ -332,7 +347,7 @@ test('telemetry helpers format USD, durations, and parse transcript turns accura
   assert.equal(formatUsd(0.0444), '$0.0444');
   assert.equal(formatUsd(1.25), '$1.25');
   assert.equal(formatDurationMs(84200), '1m 24s');
-  assert.equal(matchPricingForModel('gemini-4-neon-xhigh').id, 'gemini-3-pro');
+  assert.equal(matchPricingForModel('gemini-4-neon-xhigh').id, 'gemini-4-neon');
 
   const tmp = mkdtempSync(join(tmpdir(), 'gcp-transcript-'));
   try {
@@ -515,11 +530,12 @@ test('shouldEmitTaskCompletion filters subagents, custom hooks, pending waits, a
 
 test('task-complete-hook CLI skips non-terminal/subagent stops, preserves earliest startedAtMs, and writes task-events.json on clean completion', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'gcp-hook-'));
+  mkdirSync(join(tmp, 'brain'), { recursive: true });
   const runHook = (eventName, payload, dataDir) => {
     const res = spawnSync(process.execPath, ['hooks/task-complete-hook.mjs', eventName], {
       input: JSON.stringify(payload),
       encoding: 'utf8',
-      env: { ...process.env, PLUGIN_DATA: dataDir },
+      env: { ...process.env, PLUGIN_DATA: dataDir, ANTIGRAVITY_APP_DATA_DIR: tmp },
     });
     assert.equal(res.status, 0, `${eventName} stderr: ${res.stderr}`);
   };
@@ -527,7 +543,7 @@ test('task-complete-hook CLI skips non-terminal/subagent stops, preserves earlie
   try {
     // a) Subagent transcript -> skipped, task-events.json NOT created/updated
     const subDataDir = join(tmp, 'subagent_data');
-    const subTranscript = join(tmp, 'subagent-cli.jsonl');
+    const subTranscript = join(tmp, 'brain', 'subagent-cli.jsonl');
     writeFileSync(
       subTranscript,
       [
@@ -558,7 +574,7 @@ test('task-complete-hook CLI skips non-terminal/subagent stops, preserves earlie
     const earliestStart = Date.now() - 45_000;
     recordTurnStart(dataDir, { conversationId: cid, startedAtMs: earliestStart, lastUserInput: '/goal Verify hook gating' });
 
-    const goalTranscript = join(tmp, 'goal-turn.jsonl');
+    const goalTranscript = join(tmp, 'brain', 'goal-turn.jsonl');
     const userStep = JSON.stringify({
       step_index: 0,
       type: 'USER_INPUT',
@@ -657,7 +673,7 @@ test('task-complete-hook CLI skips non-terminal/subagent stops, preserves earlie
     const normalCid = 'conv-normal-test';
     const normalStart = Date.now() - 12_000;
     recordTurnStart(dataDir, { conversationId: normalCid, startedAtMs: normalStart, lastUserInput: 'Verify hook token billing' });
-    const normalTranscript = join(tmp, 'normal-turn.jsonl');
+    const normalTranscript = join(tmp, 'brain', 'normal-turn.jsonl');
     writeFileSync(
       normalTranscript,
       [
@@ -713,9 +729,11 @@ test('sidecar HTTP server serves BongoCat-only light UI, SVG logo, typing-stats 
     assert.ok(!html.includes('cheat-sheet-root'));
     assert.ok(!html.includes('token-tracker-root'));
 
-    const logoRes = await fetch(`${base}/assets/logo.svg`);
+    const logoRes = await fetch(`${base}/assets/icon-128.png`);
     assert.equal(logoRes.status, 200);
-    assert.ok((await logoRes.text()).includes('viewBox="0 0 128 128"'));
+    assert.ok((logoRes.headers.get('content-type') || '').includes('image/png'));
+    const logoBytes = Buffer.from(await logoRes.arrayBuffer());
+    assert.ok(logoBytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])));
 
     for (const asset of [
       '/media/live2dRig.js',
@@ -788,15 +806,41 @@ test('sidecar HTTP server serves BongoCat-only light UI, SVG logo, typing-stats 
   }
 });
 
-test('keyMonitor decodes 21-key and 45-key extended bitmasks without 32-bit sign overflow', () => {
+test('keyMonitor decodes 21-key and 103-key full-size extended bitmasks without 32-bit sign overflow', () => {
   assert.equal(MONITORED_KEYS.length, 21);
-  assert.equal(EXTENDED_KEYS.length, 45);
+  assert.equal(EXTENDED_KEYS.length, 103);
+  assert.equal(new Set(EXTENDED_KEYS.map((k) => k.code)).size, EXTENDED_KEYS.length);
+  assert.equal(new Set(EXTENDED_KEYS.map((k) => k.vk)).size, EXTENDED_KEYS.length);
   assert.deepEqual(decodeBitmaskToCodes((1 << 2) | (1 << 20)), ['KeyW', 'Space']);
 
   const idxW = EXTENDED_KEYS.findIndex((k) => k.code === 'KeyW');
   const idxK = EXTENDED_KEYS.findIndex((k) => k.code === 'KeyK');
   const idx0 = EXTENDED_KEYS.findIndex((k) => k.code === 'Digit0');
   assert.deepEqual(decodeExtendedBitmaskToCodes(1 << idxW, (1 << (idxK - 30)) | (1 << (idx0 - 30))), ['KeyW', 'KeyK', 'Digit0']);
+
+  const mustHave = [
+    'Backquote', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash',
+    'Semicolon', 'Quote', 'Comma', 'Period', 'Slash',
+    'CapsLock', 'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight',
+    'MetaLeft', 'MetaRight', 'ContextMenu',
+    'F1', 'F12', 'Insert', 'Home', 'PageUp', 'Delete', 'End', 'PageDown',
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+    'NumLock', 'NumpadDivide', 'NumpadMultiply', 'NumpadSubtract', 'NumpadAdd', 'NumpadDecimal', 'Numpad0', 'Numpad9',
+  ];
+  for (const code of mustHave) {
+    assert.ok(EXTENDED_KEYS.some((k) => k.code === code), `EXTENDED_KEYS missing ${code}`);
+    assert.equal(isAllowedKeyCode(code), true, `typingStats must allow ${code}`);
+  }
+  assert.equal(isAllowedKeyCode('NumpadEnter'), true, 'typingStats must allow DOM NumpadEnter');
+
+  const idxSemi = EXTENDED_KEYS.findIndex((k) => k.code === 'Semicolon');
+  const idxF12 = EXTENDED_KEYS.findIndex((k) => k.code === 'F12');
+  const idxNum9 = EXTENDED_KEYS.findIndex((k) => k.code === 'Numpad9');
+  const words = [0, 0, 0, 0];
+  for (const idx of [idxW, idxSemi, idxF12, idxNum9]) {
+    words[Math.floor(idx / 30)] |= 1 << (idx % 30);
+  }
+  assert.deepEqual(decodeExtendedBitmaskToCodes(...words), ['KeyW', 'Semicolon', 'F12', 'Numpad9']);
 });
 
 test('nativeOverlayHost targets Antigravity Hub pages, loads hybrid-master-v6 assets, migrates legacy skins, and injects typing stats', () => {
@@ -849,21 +893,27 @@ test('nativeOverlayHost targets Antigravity Hub pages, loads hybrid-master-v6 as
 
   const hashObj = createHash('sha1')
     .update(assets.overlaySrc)
-    .update(readFileSync(join(process.cwd(), 'media', 'catRigManifest.js'), 'utf8'))
+    .update(readFileSync(join(process.cwd(), 'media', 'catRigManifest.json'), 'utf8'))
     .update(assets.live2dRigSrc)
     .update(readFileSync(join(process.cwd(), 'media', 'menuSpec.json'), 'utf8'));
   for (const partFile of [
     'floatingOverlayOwnerQuotaUi.js',
     'floatingOverlayTodoUi.js',
+    'floatingOverlayRoadmapUi.js',
     'floatingOverlayRoam.js',
     'floatingOverlayHands.js',
     'floatingOverlayProps.js',
+    'floatingOverlayPrismMenu.js',
     'floatingOverlayMenuUi.js',
+    'floatingOverlayDebugUi.js',
   ]) {
-    hashObj.update(readFileSync(join(process.cwd(), 'media', partFile), 'utf8'));
+    const partPath = join(process.cwd(), 'media', partFile);
+    if (existsSync(partPath)) hashObj.update(readFileSync(partPath, 'utf8'));
   }
+  hashObj.update(readFileSync(join(process.cwd(), 'media', 'actionTransitions.json'), 'utf8'));
   for (const propName of [
     'prop-desk-table',
+    'prop-desk-table-dark',
     'prop-desk-mouse',
     'prop-milk-tea',
     'prop-star-fish',
@@ -871,10 +921,17 @@ test('nativeOverlayHost targets Antigravity Hub pages, loads hybrid-master-v6 as
     'prop-sleep-cap',
     'prop-bell-bow',
     'prop-star-hairpins',
-    'roam-walk-a',
-    'roam-walk-b',
-    'roam-pickup',
-    'roam-inspect',
+    'prop-stray-star',
+    'fx-pounce-paw',
+    'fx-heart',
+    'fx-sparkle',
+    'actions/starry-dress/roam_walk-a',
+    'actions/starry-dress/roam_walk-b',
+    'actions/starry-dress/roam_pickup',
+    'actions/starry-dress/roam_inspect',
+    'actions/starry-dress/roam_crawl_back-a',
+    'actions/starry-dress/roam_crawl_back-b',
+    'actions/starry-dress/roam_turn_hold',
   ]) {
     for (const ext of ['.webp', '.png']) {
       const p = join(process.cwd(), 'media', `${propName}${ext}`);
@@ -882,9 +939,9 @@ test('nativeOverlayHost targets Antigravity Hub pages, loads hybrid-master-v6 as
     }
   }
   const expectedHash = hashObj.digest('hex').slice(0, 12);
-  assert.equal(assets.bundleHash, expectedHash, 'bundleHash must match v6 manifest, menuSpec, and active 12 props');
+  assert.equal(assets.bundleHash, expectedHash, 'bundleHash must match v6 manifest, menuSpec, and active 20 props/FX');
   assert.equal('starCrown' in (assets.props || {}), false, 'starCrown prop must be removed');
-  for (const propKey of ['deskMouse', 'deskTable', 'milkTea', 'starFish', 'bugBeetle', 'sleepCap', 'bellBow', 'starHairpins', 'roamWalkA', 'roamWalkB', 'roamPickup', 'roamInspect']) {
+  for (const propKey of ['deskMouse', 'deskTable', 'deskTableDark', 'milkTea', 'starFish', 'bugBeetle', 'sleepCap', 'bellBow', 'starHairpins', 'strayStar', 'fxPouncePaw', 'fxHeart', 'fxSparkle', 'roamWalkA', 'roamWalkB', 'roamPickup', 'roamInspect', 'roamCrawlBackA', 'roamCrawlBackB', 'roamTurnHold']) {
     assert.ok(assets.props?.[propKey]?.startsWith('data:image/webp;base64,'), `props.${propKey} must load`);
   }
 
@@ -1127,8 +1184,8 @@ test('inspectActiveWorkflowState classifies terminal, search_art, error_comfort,
   }
 });
 
-test('quotaWatcher defaults to 1.5h, prioritizes avatar PNG, localizes EN/ZH, handles offline reset, and watches online updates', async () => {
-  assert.equal(DEFAULT_POLL_INTERVAL_MS, 5_400_000);
+test('quotaWatcher defaults to 5m (T8), prioritizes avatar PNG, localizes EN/ZH, handles offline reset, and watches online updates', async () => {
+  assert.equal(DEFAULT_POLL_INTERVAL_MS, 300_000);
   assert.equal(DEFAULT_STARTUP_INTERVAL_MS, 5_400_000);
   assert.ok(resolveLogoPath().endsWith('gemini-cat-avatar.png'));
 
@@ -1292,6 +1349,7 @@ test('telemetry persistent incomplete-task ledger extracts, deduplicates, auto-r
   const dataDir = join(tmp, 'plugin_data');
   const wsRoot = join(tmp, 'workspace');
   mkdirSync(wsRoot, { recursive: true });
+  mkdirSync(join(tmp, 'brain'), { recursive: true });
 
   try {
     writeFileSync(
@@ -1305,7 +1363,7 @@ test('telemetry persistent incomplete-task ledger extracts, deduplicates, auto-r
       'utf8',
     );
 
-    const tFail = join(tmp, 'turn-fail.jsonl');
+    const tFail = join(tmp, 'brain', 'turn-fail.jsonl');
     writeFileSync(
       tFail,
       [
@@ -1417,7 +1475,7 @@ test('telemetry persistent incomplete-task ledger extracts, deduplicates, auto-r
     const resFail = spawnSync(process.execPath, ['hooks/task-complete-hook.mjs', 'Stop'], {
       input: JSON.stringify(hookFailPayload),
       encoding: 'utf8',
-      env: { ...process.env, PLUGIN_DATA: dataDir },
+      env: { ...process.env, PLUGIN_DATA: dataDir, ANTIGRAVITY_APP_DATA_DIR: tmp },
     });
     assert.equal(resFail.status, 0, resFail.stderr);
 
@@ -1428,7 +1486,7 @@ test('telemetry persistent incomplete-task ledger extracts, deduplicates, auto-r
     assert.equal(taskEventsAfterFail.lastEvent.incompleteTasks.length, savedAfterFail.items.length);
 
     // Follow-up passing turn automatically resolves failed test, pending step, and goal
-    const tPass = join(tmp, 'turn-pass.jsonl');
+    const tPass = join(tmp, 'brain', 'turn-pass.jsonl');
     writeFileSync(
       tPass,
       [
@@ -1472,7 +1530,7 @@ test('telemetry persistent incomplete-task ledger extracts, deduplicates, auto-r
         terminationReason: 'NO_TOOL_CALL',
       }),
       encoding: 'utf8',
-      env: { ...process.env, PLUGIN_DATA: dataDir },
+      env: { ...process.env, PLUGIN_DATA: dataDir, ANTIGRAVITY_APP_DATA_DIR: tmp },
     });
     assert.equal(resPass.status, 0, resPass.stderr);
 
@@ -1804,9 +1862,11 @@ test('live2dRig runtime supports hybrid-master-v6 WebGL2 + Canvas2D, compactPerc
 
   // 2) Canvas2D runtime on hybrid-master-v6 + inline legacy v4 fixture fallback
   const c2dCalls = { clip: 0, ellipse: 0, drawImage: 0 };
+  const fakeGrad = { addColorStop: () => {} };
   const mockCtx2d = {
     save: () => {}, restore: () => {}, clearRect: () => {}, translate: () => {}, scale: () => {}, rotate: () => {},
     beginPath: () => {}, closePath: () => {}, rect: () => {}, moveTo: () => {}, quadraticCurveTo: () => {},
+    arc: () => {}, createRadialGradient: () => fakeGrad, createLinearGradient: () => fakeGrad,
     ellipse: () => { c2dCalls.ellipse += 1; },
     clip: () => { c2dCalls.clip += 1; },
     fill: () => {}, stroke: () => {}, fillRect: () => {},
@@ -1840,6 +1900,7 @@ test('telemetry humanizes failed commands, suppresses headings/prose/read-only p
   const dataDir = join(tmp, 'plugin_data');
   const wsRoot = join(tmp, 'workspace');
   mkdirSync(wsRoot, { recursive: true });
+  mkdirSync(join(tmp, 'brain'), { recursive: true });
 
   try {
     writeFileSync(
@@ -1992,11 +2053,12 @@ test('telemetry humanizes failed commands, suppresses headings/prose/read-only p
 test('Stop hook suppresses fullyIdle=false, mid-turn active subagents, and isolates incompleteTasks per conversation', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'gcp-subagent-gate-'));
   const dataDir = join(tmp, 'plugin_data');
+  mkdirSync(join(tmp, 'brain'), { recursive: true });
   const runHook = (eventName, payload) => {
     const res = spawnSync(process.execPath, ['hooks/task-complete-hook.mjs', eventName], {
       input: JSON.stringify(payload),
       encoding: 'utf8',
-      env: { ...process.env, PLUGIN_DATA: dataDir },
+      env: { ...process.env, PLUGIN_DATA: dataDir, ANTIGRAVITY_APP_DATA_DIR: tmp },
     });
     assert.equal(res.status, 0, `${eventName} stderr: ${res.stderr}`);
   };
@@ -2128,7 +2190,7 @@ test('Stop hook suppresses fullyIdle=false, mid-turn active subagents, and isola
     assert.equal(filteredForB.length, 1);
     assert.equal(filteredForB[0].conversationId, 'conv-B');
 
-    const convBPath = join(tmp, 'conv-b.jsonl');
+    const convBPath = join(tmp, 'brain', 'conv-b.jsonl');
     writeFileSync(
       convBPath,
       [
@@ -2208,6 +2270,7 @@ test('menuSpec.json, floatingOverlay.js, and deploy-antigravity-plugin.mjs uphol
   const overlaySrc = [
     'floatingOverlayOwnerQuotaUi.js',
     'floatingOverlayTodoUi.js',
+    'floatingOverlayRoadmapUi.js',
     'floatingOverlayRoam.js',
     'floatingOverlayHands.js',
     'floatingOverlayProps.js',
@@ -2226,8 +2289,8 @@ test('menuSpec.json, floatingOverlay.js, and deploy-antigravity-plugin.mjs uphol
   assert.ok(overlaySrc.includes('function requestEnableOwnerStyle('), 'opt-in confirmation flow required');
   assert.ok(overlaySrc.includes('catgirl-persona.md'), 'persona markdown filename reference required');
   assert.ok(overlaySrc.includes('ResizeObserver'), 'top rail resize observer required to avoid overlap');
-  assert.ok(overlaySrc.includes("stage4Name: 'Lv.4 银河星咏 (成年满阶)'"));
-  assert.ok(overlaySrc.includes("stage4Name: 'Lv.4 Galaxy Star-Chanter'"));
+  assert.ok(overlaySrc.includes("stage4Name: 'Lv.5 苍穹星神 (满阶)'"));
+  assert.ok(overlaySrc.includes("stage4Name: 'Lv.5 Celestial Sovereign'"));
   assert.equal(overlaySrc.includes('starCrownProp'), false, 'starCrownProp must be removed');
   assert.equal(overlaySrc.includes('prop-star-crown'), false, 'prop-star-crown fetch must be removed');
   for (const fnName of ['drawCelAnimeArm', 'drawArticulatedAnimeHand', 'drawCuteFistHands', 'drawExtendedGraspArm']) {
@@ -2585,6 +2648,7 @@ test('live2dRig prioritizes squashAnchorY, floatingOverlay & extension uphold cl
   const overlaySrc = [
     'floatingOverlayOwnerQuotaUi.js',
     'floatingOverlayTodoUi.js',
+    'floatingOverlayRoadmapUi.js',
     'floatingOverlayRoam.js',
     'floatingOverlayHands.js',
     'floatingOverlayProps.js',
@@ -2601,7 +2665,7 @@ test('live2dRig prioritizes squashAnchorY, floatingOverlay & extension uphold cl
 
   const extSrc = readFileSync(join(process.cwd(), 'src', 'extension.ts'), 'utf8');
   assert.ok(extSrc.includes('connect-src http://127.0.0.1:*'));
-  assert.ok(extSrc.includes("webview.postMessage({ type: 'init' })"));
+  assert.ok(extSrc.includes("webview.postMessage({ type: 'init', version: 1 })"));
   assert.ok(extSrc.includes('event.reason !== undefined'));
 });
 
@@ -2727,7 +2791,7 @@ test('Focus Mode, Companion Ranks, fullscreen menu entry, and desktop pet autost
   const menuSpec = JSON.parse(readFileSync(join(process.cwd(), 'media', 'menuSpec.json'), 'utf8'));
   const focusItem = menuSpec.root.find((x) => x.id === 'focusMode');
   assert.ok(focusItem, 'focusMode must be in menuSpec.root');
-  assert.equal(focusItem.key, 'Ctrl+Shift+D');
+  assert.equal(focusItem.key, 'Ctrl+Alt+Shift+D');
   const advFolder = menuSpec.root.find((x) => x.id === 'advanced');
   const fsItem = advFolder.items.find((x) => x.id === 'autoHideFullscreen');
   assert.ok(fsItem, 'autoHideFullscreen must be in advanced folder');
@@ -2745,9 +2809,9 @@ test('Focus Mode, Companion Ranks, fullscreen menu entry, and desktop pet autost
   assert.equal(clean.locked, false);
   assert.equal(Object.hasOwn(clean, 'unknownKey'), false);
 
-  // 3) floatingOverlay.js includes COMPANION_RANKS, resolveCompanionRank, and focusMode guards
+  // 3) floatingOverlay.js includes COMPANION_RANKS (SSOT from sharedRules.json), resolveCompanionRank, and focusMode guards
   const overlayJs = readFileSync(join(process.cwd(), 'media', 'floatingOverlay.js'), 'utf8');
-  assert.ok(overlayJs.includes('const COMPANION_RANKS = ['));
+  assert.ok(overlayJs.includes('const COMPANION_RANKS =') && overlayJs.includes('_rankCfg.tiers'));
   assert.ok(overlayJs.includes('function resolveCompanionRank('));
   assert.ok(overlayJs.includes('if (state.focusMode && !(opts && opts.force)) return;'));
   assert.ok(overlayJs.includes("if (k === 'D')"));
@@ -2787,4 +2851,1117 @@ test('Focus Mode, Companion Ranks, fullscreen menu entry, and desktop pet autost
   } finally {
     rmSync(tmpStartup, { recursive: true, force: true });
   }
+});
+
+test('Wardrobe outfit manifest, state sanitization, and nested /media/ route work safely', async () => {
+  const cleanJk = sanitizeOverlayStatePatch({ outfit: 'starry-jk', autoIdleRoam: false, autoComposerRoam: true });
+  assert.equal(cleanJk.outfit, 'starry-jk');
+  assert.equal(cleanJk.autoIdleRoam, false);
+  assert.equal(cleanJk.autoComposerRoam, true);
+  const cleanBad = sanitizeOverlayStatePatch({ outfit: '../evil' });
+  assert.equal(cleanBad.outfit, 'starry-dress');
+
+  const assets = loadOverlayAssets(join(process.cwd(), 'media'));
+  assert.ok(assets.outfitManifest && Array.isArray(assets.outfitManifest.outfits));
+  const dress = assets.outfitManifest.outfits.find((o) => o.id === 'starry-dress');
+  const jk = assets.outfitManifest.outfits.find((o) => o.id === 'starry-jk');
+  assert.ok(dress && dress.portraitUrl, 'starry-dress portraitUrl must be set');
+  assert.ok(jk && jk.portraitUrl, 'starry-jk portraitUrl must be set');
+  assert.equal(Object.keys(dress.seatedActions || {}).length, 17);
+  assert.ok(Object.keys(dress.roamFrames || {}).length >= 7);
+
+  const tmpData = mkdtempSync(join(tmpdir(), 'gcp-media-srv-'));
+  const srv = await startSidecarServer({
+    port: 0,
+    mediaDir: join(process.cwd(), 'media'),
+    dataDir: tmpData,
+    enableGlobalKeyMonitor: false,
+    enableTaskWatcher: false,
+    enableOwnerStyleWatcher: false,
+    enableNativeOverlay: false,
+    token: 'test-token',
+  });
+  try {
+    const port = srv.port;
+    const okRes = await fetch(`http://127.0.0.1:${port}/media/actions/starry-dress/pose_sip_tea.webp`);
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get('content-type'), 'image/webp');
+    const buf = Buffer.from(await okRes.arrayBuffer());
+    assert.ok(buf.length > 10_000);
+
+    const travRes = await fetch(`http://127.0.0.1:${port}/media/actions/../server.mjs`);
+    assert.equal(travRes.status, 404);
+    const dirRes = await fetch(`http://127.0.0.1:${port}/media/actions`);
+    assert.equal(dirRes.status, 404);
+  } finally {
+    await srv.close();
+    rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('floatingOverlayRoam enforces outfit guard, 4-step ground return, and distance-coupled stride', () => {
+  const roamSrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlayRoam.js'), 'utf8');
+  const g = { __GeminiCatOverlayParts: {} };
+  vm.runInNewContext(roamSrc, { globalThis: g, window: g, document: { activeElement: null, querySelectorAll: () => [] }, NodeFilter: { SHOW_TEXT: 4 } });
+  const createRoamController = g.__GeminiCatOverlayParts.createRoamController;
+  assert.equal(typeof createRoamController, 'function');
+
+  let fallbackWord = null;
+  let hasFull = false;
+  const sim = {
+    t: 10, roamPhase: 'none', roamElapsed: 0, roamPlan: null, roamWord: '', roamReply: '',
+    roamTarget: null, roamFootprints: [], roamStartCenter: null, roamPerchCenter: null,
+    roamLastAt: 0, roamBurstKeys: 0, roamBurstWindowStart: 0, lastActivityAt: 0,
+    asleepInCorner: false, entranceActive: false,
+  };
+  const ctx = {
+    root: { innerWidth: 1280, innerHeight: 800, getComputedStyle: () => ({}) },
+    HOST_ID: 'gcp-host',
+    hostEl: { contains: () => false },
+    stageWrap: { getBoundingClientRect: () => ({ left: 1000, top: 520, width: 250, height: 224 }) },
+    roamWrap: { style: {} },
+    state: { squeezed: false, framing: 'half', scale: 1, outfit: 'starry-jk' },
+    sim,
+    activeManifest: {},
+    ROAM_BOX_SIZE: 252,
+    STOP_WORDS: new Set(),
+    ROAM_ACTION_SPECS: [{ id: 'roam_inspect', holdSec: 3, zh: 'ok', en: 'ok' }],
+    clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
+    lerp: (a, b, t) => a + (b - a) * t,
+    easeInOutCubic: (t) => (t < 0.5 ? 4 * t * t * t : 1 - ((-2 * t + 2) ** 3) / 2),
+    smoothStep: (t) => t * t * (3 - 2 * t),
+    getLocale: () => 'zh',
+    pickAgeQuote: () => 'hi',
+    hasFullRoamSprites: () => hasFull,
+    isHybridV6Manifest: () => true,
+    canUseRoamFrame: () => hasFull,
+    skipEntrance: () => {},
+    toggleStatsPopover: () => {},
+    logSwallowed: () => {},
+    onNoRoamFallback: (w) => { fallbackWord = w; },
+  };
+  const ctrl = createRoamController(ctx);
+  assert.equal(ctrl.triggerComposerRoam(true, '修复'), false);
+  assert.equal(fallbackWord, '修复');
+  assert.equal(sim.roamPhase, 'none');
+
+  hasFull = true;
+  ctx.state.outfit = 'starry-dress';
+  assert.equal(ctrl.triggerComposerRoam(true, '修复'), true);
+  const p = sim.roamPlan;
+  assert.ok(p.t10 > p.t9 && p.t9 > p.t8 && p.t8 > p.t7 && p.t7 > p.t6);
+  const crawl = ctrl.getRoamStateAtElapsed((p.t6 + p.t7) * 0.5, p);
+  const turnHold = ctrl.getRoamStateAtElapsed((p.t7 + p.t8) * 0.5, p);
+  const walkA = ctrl.getRoamStateAtElapsed(p.t8 + (p.t9 - p.t8) * 0.3, p);
+  const walkB = ctrl.getRoamStateAtElapsed(p.t8 + (p.t9 - p.t8) * 0.7, p);
+  const enter = ctrl.getRoamStateAtElapsed((p.t9 + p.t10) * 0.5, p);
+  assert.equal(crawl.phase, 'return_crawl_down');
+  assert.equal(crawl.center[0], p.wordPerchCenter[0], 'return_crawl_down must descend straight down');
+  assert.equal(crawl.backFacing, true);
+  assert.equal(turnHold.phase, 'return_turn_hold');
+  assert.equal(turnHold.holdWord, true);
+  assert.equal(walkA.phase, 'return_walk');
+  assert.equal(walkA.center[1], p.groundY);
+  assert.equal(walkB.center[1], p.groundY);
+  assert.ok(Math.abs(walkA.walkPhase - (Math.abs(walkA.center[0] - p.wordPerchCenter[0]) / 66) * Math.PI) < 1e-6);
+  assert.ok(walkB.walkPhase > walkA.walkPhase);
+  assert.equal(enter.phase, 'return_enter');
+});
+
+test('privacy notice shows only on first install and persists across reloads without multi-tab clobber', () => {
+  const overlaySrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlay.js'), 'utf8');
+  const petSrc = readFileSync(join(process.cwd(), 'desktop', 'gemini_cat_pet.py'), 'utf8');
+
+  // Overlay & desktop boot guards must depend only on first-install shown flag (not version bumps).
+  assert.ok(overlaySrc.includes('if ((!SKIP_ENTRANCE_BOOT || FORCE_ONBOARDING_BOOT) && !state.onboardingDismissed && !state.privacyNoticeShown) {\n    showOnboardingGuide();\n  }'));
+  assert.ok(!overlaySrc.includes('Number(state.privacyNoticeVersion || 0) < _pver'));
+  assert.ok(petSrc.includes('if self.enable_global_hooks and not st.get("privacy_notice_shown"):'));
+  assert.ok(!petSrc.includes('privacy_notice_version") or 0) <'));
+
+  // saveState must forward privacyNoticeShown/Version ONLY when explicitly patched (no multi-tab clobber).
+  const fnStart = overlaySrc.indexOf('function saveState(patch) {');
+  const fnEnd = overlaySrc.indexOf('\n  if (needsSkinMigration || needsScaleMigration)', fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart, 'saveState function bounds must be found');
+  const posted = [];
+  const state = {
+    x: 0, y: 0, scale: 1, scaleCompactMigrated: true, scaleHalfMigrated: true, scale125Migrated: true,
+    scale09Migrated: true, scale110Migrated: true, skin: 'grown-adult', outfit: 'starry-dress',
+    autoIdleRoam: true, framing: 'full', keyHudMode: 'desk', locked: false, focusMode: false,
+    companionRankSeen: 1, autoSqueeze: true, autoComposerRoam: true, manualSqueeze: false,
+    expressionOverride: 'auto', sceneOverride: 'auto', milestoneOverride: null, showKeyBubbles: true,
+    showKeyHeatmap: true, lastFishMilestoneTier: 0, mouseTracking: true, sfxEnabled: false,
+    language: 'zh', catgirlWelcome: true, dismissedTodoFingerprints: [],
+    privacyNoticeShown: false, privacyNoticeVersion: 0,
+  };
+  const noop = () => {};
+  assert.ok(overlaySrc.includes('function getSpeedUnit()'), 'getSpeedUnit must be hoisted to avoid TDZ when saveState runs at boot');
+  const saveState = vm.runInNewContext(`(${overlaySrc.slice(fnStart, fnEnd)})`, {
+    state,
+    sim: null,
+    getSpeedUnit: () => (state.speedUnit === 'cpm' ? 'cpm' : 'wpm'),
+    clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
+    postToHost: (msg) => posted.push(msg),
+    toggleStatsPopover: noop,
+    renderTodoBubble: noop,
+    syncModalScrim: noop,
+    privacyModalEl: { classList: { remove: noop } },
+    ownerNoticeEl: { classList: { remove: noop } },
+    aiConfirmEl: { classList: { remove: noop } },
+    aiBackdropEl: { classList: { remove: noop } },
+  });
+
+  saveState({ x: 42 });
+  assert.equal(Object.hasOwn(posted[0].patch, 'privacyNoticeShown'), false, 'unrelated save must not clobber privacyNoticeShown');
+  assert.equal(Object.hasOwn(posted[0].patch, 'privacyNoticeVersion'), false, 'unrelated save must not clobber privacyNoticeVersion');
+
+  saveState({ privacyNoticeShown: true, privacyNoticeVersion: 1 });
+  assert.equal(posted[1].patch.privacyNoticeShown, true);
+  assert.equal(posted[1].patch.privacyNoticeVersion, 1);
+
+  const sanitized = sanitizeOverlayStatePatch(posted[1].patch);
+  assert.equal(sanitized.privacyNoticeShown, true);
+  assert.equal(sanitized.privacyNoticeVersion, 1);
+
+  // Scrim and Escape dismissal must also mark the notice as shown.
+  assert.ok(overlaySrc.includes('if (privacyWasOpen) {\n      saveState({ privacyNoticeShown: true, privacyNoticeVersion: Number(SHARED_RULES.privacyNoticeVersion || 1) });\n    }'));
+  assert.ok(overlaySrc.includes("privacyModalEl.classList.remove('is-open');\n        syncDialogFocus(privacyModalEl, false);\n        saveState({ privacyNoticeShown: true, privacyNoticeVersion: Number(SHARED_RULES.privacyNoticeVersion || 1) });"));
+});
+
+test('ownerMachine verifies exact normalized hash, fails closed, matches Python constants, and leaks zero plaintext IDs', () => {
+  const sampleFp = computeOwnerFingerprint({
+    platform: ' WIN32 ',
+    machineGuid: ' ABC-123 ',
+    hostname: ' TestHost ',
+    username: ' TestUser ',
+  });
+  const expectedSample = createHash('sha256')
+    .update([OWNER_MACHINE_SALT, 'win32', 'abc-123', 'testhost', 'testuser'].join('|'), 'utf8')
+    .digest('hex');
+  assert.equal(sampleFp, expectedSample);
+  assert.equal(computeOwnerFingerprint({ platform: 'win32', machineGuid: '', hostname: 'h', username: 'u' }), null);
+
+  assert.equal(isOwnerMachine({ platform: 'darwin', readMachineGuid: () => 'x', hostname: 'h', username: 'u' }), false);
+  assert.equal(isOwnerMachine({ platform: 'win32', readMachineGuid: () => { throw new Error('boom'); }, hostname: 'h', username: 'u' }), false);
+  assert.equal(isOwnerMachine({ platform: 'win32', readMachineGuid: () => 'wrong-guid', hostname: 'wrong-host', username: 'wrong-user' }), false);
+  assert.equal(isOwnerMachine({ platform: 'win32', readMachineGuid: () => '', hostname: 'h', username: 'u' }), false);
+
+  if (process.platform === 'win32' && isOwnerMachine()) {
+    const liveGuid = readWindowsMachineGuid();
+    const liveHost = osHostname();
+    const liveUser = osUserInfo().username;
+    assert.equal(
+      isOwnerMachine({ platform: 'win32', readMachineGuid: () => liveGuid, hostname: liveHost, username: liveUser }),
+      true,
+    );
+    assert.equal(
+      isOwnerMachine({ platform: 'win32', readMachineGuid: () => '00000000-0000-0000-0000-000000000000', hostname: liveHost, username: liveUser }),
+      false,
+    );
+    assert.equal(
+      isOwnerMachine({ platform: 'win32', readMachineGuid: () => liveGuid, hostname: `${liveHost}-other`, username: liveUser }),
+      false,
+    );
+    assert.equal(
+      isOwnerMachine({ platform: 'win32', readMachineGuid: () => liveGuid, hostname: liveHost, username: `${liveUser}-other` }),
+      false,
+    );
+    const ownerModSrc = readFileSync(join(process.cwd(), 'sidecar', 'ownerMachine.mjs'), 'utf8').toLowerCase();
+    for (const secretId of [liveGuid, liveHost, liveUser]) {
+      if (secretId && secretId.length >= 3) {
+        assert.equal(ownerModSrc.includes(secretId.toLowerCase()), false, 'ownerMachine.mjs must not contain plaintext machine IDs');
+      }
+    }
+  }
+
+  const pyOwnerPath = join(process.cwd(), 'desktop', 'pet_owner_machine.py');
+  if (existsSync(pyOwnerPath)) {
+    const pySrc = readFileSync(pyOwnerPath, 'utf8');
+    assert.ok(pySrc.includes(`OWNER_MACHINE_SALT = "${OWNER_MACHINE_SALT}"`));
+    assert.ok(pySrc.includes(`OWNER_MACHINE_HASH = "${OWNER_MACHINE_HASH}"`));
+  }
+});
+
+test('server gates /api/debug/* with 401/403 (fail-closed) and 200 for verified owner only', async () => {
+  const tmpNonOwner = mkdtempSync(join(tmpdir(), 'gcp-dbg-no-'));
+  const tmpOwner = mkdtempSync(join(tmpdir(), 'gcp-dbg-ok-'));
+  const prevDebugEnv = process.env.GCP_OWNER_DEBUG;
+  process.env.GCP_OWNER_DEBUG = '1';
+  let srvNo;
+  let srvOk;
+  try {
+    srvNo = await startSidecarServer({ port: 0, token: 'tok-no', dataDir: tmpNonOwner, enableNativeOverlay: false, isOwnerMachine: false });
+    const baseNo = `http://127.0.0.1:${srvNo.port}`;
+
+    // 401 without token
+    assert.equal((await fetch(`${baseNo}/api/debug/actions`)).status, 401);
+    assert.equal((await fetch(`${baseNo}/api/debug/transition`, { method: 'POST' })).status, 401);
+    assert.equal((await fetch(`${baseNo}/api/debug/reset`, { method: 'POST' })).status, 401);
+
+    // Non-owner with valid token: /api/state reports false, /api/debug/* returns 403
+    const stNo = await (await fetch(`${baseNo}/api/state`, { headers: { 'X-Sidecar-Token': 'tok-no' } })).json();
+    assert.equal(stNo.isOwnerMachine, false);
+    const dbgNo = await fetch(`${baseNo}/api/debug/actions`, { headers: { 'X-Sidecar-Token': 'tok-no' } });
+    assert.equal(dbgNo.status, 403);
+    assert.equal((await dbgNo.json()).error, 'owner_machine_only');
+    assert.equal((await fetch(`${baseNo}/api/debug/transition`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': 'tok-no', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: 'idle', to: 'pose_wave_hi' }),
+    })).status, 403);
+    assert.equal((await fetch(`${baseNo}/api/debug/reset`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': 'tok-no' },
+    })).status, 403);
+
+    // Owner via factory injection (no env bypass)
+    srvOk = await startSidecarServer({ port: 0, token: 'tok-ok', dataDir: tmpOwner, enableNativeOverlay: false, isOwnerMachine: true });
+    const baseOk = `http://127.0.0.1:${srvOk.port}`;
+    const stOk = await (await fetch(`${baseOk}/api/state`, { headers: { 'X-Sidecar-Token': 'tok-ok' } })).json();
+    assert.equal(stOk.isOwnerMachine, true);
+
+    const actionsRes = await fetch(`${baseOk}/api/debug/actions`, { headers: { 'X-Sidecar-Token': 'tok-ok' } });
+    assert.equal(actionsRes.status, 200);
+    const actionsBody = await actionsRes.json();
+    assert.equal(actionsBody.ok, true);
+    assert.equal(actionsBody.actionTransitions?.version, 1);
+
+    const badRes = await fetch(`${baseOk}/api/debug/transition`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': 'tok-ok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: 'bad id with spaces!', to: 'pose_wave_hi' }),
+    });
+    assert.equal(badRes.status, 400);
+
+    const trRes = await fetch(`${baseOk}/api/debug/transition`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': 'tok-ok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: 'idle', to: 'pose_wave_hi', dwellMs: 800, speed: 0.5 }),
+    });
+    assert.equal(trRes.status, 200);
+    const trBody = await trRes.json();
+    assert.equal(trBody.ok, true);
+    assert.equal(trBody.transition.from, 'idle');
+    assert.equal(trBody.transition.to, 'pose_wave_hi');
+    assert.equal(trBody.transition.speed, 0.5);
+
+    const rstRes = await fetch(`${baseOk}/api/debug/reset`, { method: 'POST', headers: { 'X-Sidecar-Token': 'tok-ok' } });
+    assert.equal(rstRes.status, 200);
+    assert.equal((await rstRes.json()).reset, true);
+  } finally {
+    if (srvNo) await srvNo.close();
+    if (srvOk) await srvOk.close();
+    if (prevDebugEnv === undefined) delete process.env.GCP_OWNER_DEBUG;
+    else process.env.GCP_OWNER_DEBUG = prevDebugEnv;
+    rmSync(tmpNonOwner, { recursive: true, force: true });
+    rmSync(tmpOwner, { recursive: true, force: true });
+  }
+});
+
+test('keyMonitor uses PS 5.1-safe clock, double-newline stdin flush, and emits READY live on Windows', async () => {
+  const kmSrc = readFileSync(join(process.cwd(), 'sidecar', 'keyMonitor.mjs'), 'utf8');
+  assert.equal(kmSrc.includes('TickCount64'), false, 'PowerShell 5.1 does not have [Environment]::TickCount64');
+  assert.ok(kmSrc.includes('[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()'));
+  assert.ok(kmSrc.includes('proc.stdin.end(`${script}\\n\\n`'), 'PS 5.1 -Command - requires trailing blank line');
+
+  if (process.platform === 'win32') {
+    await new Promise((resolveDone, rejectDone) => {
+      let settled = false;
+      const km = createKeyMonitor({
+        enabled: true,
+        onStatus: (s) => {
+          if (!settled && s.active) {
+            settled = true;
+            clearTimeout(timer);
+            km.stop();
+            resolveDone();
+          }
+        },
+      });
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          const st = km.getStatus();
+          km.stop();
+          rejectDone(new Error(`keyMonitor did not reach READY: ${JSON.stringify(st)}`));
+        }
+      }, 8000);
+      km.start();
+    });
+  }
+});
+
+test('actionTransitions.json, sharedRules, outfitManifest, and menuSpec maintain single-source integrity', () => {
+  const tr = JSON.parse(readFileSync(join(process.cwd(), 'media', 'actionTransitions.json'), 'utf8'));
+  const shared = JSON.parse(readFileSync(join(process.cwd(), 'media', 'sharedRules.json'), 'utf8'));
+  const manifest = JSON.parse(readFileSync(join(process.cwd(), 'media', 'outfitManifest.json'), 'utf8'));
+  const menu = JSON.parse(readFileSync(join(process.cwd(), 'media', 'menuSpec.json'), 'utf8'));
+
+  assert.equal(tr.version, 1);
+  assert.equal(tr.swapContract?.swapMode, 'binary_peak');
+  assert.equal(tr.swapContract?.forbidAlphaCrossfade, true);
+  assert.equal(tr.roamActions.length, 11);
+  assert.ok(tr.roamActions.some((r) => r.id === 'roam_wave'));
+  const poseKeys = Object.keys(tr.poseProfiles);
+  assert.equal(poseKeys.length, 17);
+
+  // Pending image-generator art blocked on HTTP 429 (#14; starry-dress 100% complete after #54 Final Batch-5)
+  const pending429RoamByOutfit = {
+    'starry-dress': new Set(),
+    'starry-jk': new Set(['roam_crawl_back-a', 'roam_crawl_back-b', 'roam_turn_hold']),
+  };
+  const pending429PosesByOutfit = {
+    'starry-dress': new Set(),
+    'starry-jk': new Set([
+      'pose_look_left', 'pose_look_right', 'pose_catch_star', 'pose_slouch',
+      'pose_peek_tilt', 'pose_peek_wink', 'pose_ear_radar', 'pose_count_stars', 'pose_double_blink',
+    ]),
+  };
+  assert.ok(existsSync(join(process.cwd(), 'media', 'prop-stray-star.webp')), 'missing media/prop-stray-star.webp');
+  for (const outfit of ['starry-dress', 'starry-jk']) {
+    const skipRoam = pending429RoamByOutfit[outfit];
+    const skipPoses = pending429PosesByOutfit[outfit];
+    for (const pk of poseKeys) {
+      if (skipPoses.has(pk)) continue;
+      assert.ok(existsSync(join(process.cwd(), 'media', 'actions', outfit, `${pk}.webp`)), `missing ${outfit}/${pk}.webp`);
+    }
+    for (const ra of tr.roamActions) {
+      if (skipRoam.has(ra.id)) continue;
+      assert.ok(existsSync(join(process.cwd(), 'media', 'actions', outfit, `${ra.id}.webp`)), `missing ${outfit}/${ra.id}.webp`);
+    }
+  }
+  for (const [cls, spec] of Object.entries(tr.transitionClasses)) {
+    assert.equal(spec.swapMode, 'binary_peak', `transitionClasses.${cls} must use binary_peak`);
+  }
+  assert.deepEqual(tr.transitionClasses.outfit_switch, {
+    totalMs: 200,
+    anticipationMs: 85,
+    overshootMs: 115,
+    blinkMask: true,
+    curtainAlpha: 0,
+    vfx: 'none',
+    swapMode: 'binary_peak',
+  });
+
+  assert.deepEqual(shared.atlasExpectedSizesByOutfit?.['starry-jk'], [2048, 1776]);
+  const jk = manifest.outfits.find((o) => o.id === 'starry-jk');
+  assert.equal(jk?.seatedActions?.pose_stretch_yawn?.drawScale, 1.06);
+  const adv = menu.root.find((e) => e.id === 'advanced');
+  const dbg = adv?.items?.find((e) => e.id === 'debugInspector');
+  assert.ok(dbg && dbg.ownerOnly === true, 'debugInspector must be ownerOnly inside advanced folder');
+});
+
+test('overlay typing filter, fail-closed debug gate, zero-crossfade contract, heatmap, and WPM pill hold', () => {
+  const overlaySrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlay.js'), 'utf8');
+  const menuUiSrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlayMenuUi.js'), 'utf8');
+  const debugUiSrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlayDebugUi.js'), 'utf8');
+  const propsSrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlayProps.js'), 'utf8');
+  const handsSrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlayHands.js'), 'utf8');
+  const deformSrc = readFileSync(join(process.cwd(), 'media', 'live2dRigDeform.js'), 'utf8');
+
+  // 1) isSensitiveInputTarget allows benign contenteditable composers while blocking password/secret inputs
+  const fnStart = overlaySrc.indexOf('function isSensitiveInputTarget(e) {');
+  const fnEnd = overlaySrc.indexOf('\n  pillModeBtn.addEventListener(', fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart);
+  const makeEl = (tag, attrs = {}, extra = {}) => ({
+    tagName: tag,
+    type: attrs.type || '',
+    name: attrs.name || '',
+    id: attrs.id || '',
+    isContentEditable: Boolean(extra.isContentEditable),
+    getAttribute: (k) => (Object.hasOwn(attrs, k) ? attrs[k] : null),
+  });
+  const isSensitive = vm.runInNewContext(`(${overlaySrc.slice(fnStart, fnEnd)})`, { document: { activeElement: null } });
+  assert.equal(isSensitive({ target: makeEl('DIV', { contenteditable: 'true', role: 'combobox', 'aria-label': '消息输入框' }, { isContentEditable: true }) }), false);
+  assert.equal(isSensitive({ target: makeEl('DIV', { contenteditable: 'true', class: 'ProseMirror' }, { isContentEditable: true }) }), false);
+  assert.equal(isSensitive({ target: makeEl('INPUT', { type: 'password' }) }), true);
+  assert.equal(isSensitive({ target: makeEl('INPUT', { type: 'text', name: 'api_key' }) }), true);
+  assert.equal(isSensitive({ target: makeEl('INPUT', { type: 'text', autocomplete: 'cc-number' }) }), true);
+  assert.equal(isSensitive({ target: makeEl('INPUT', { type: 'text', placeholder: 'Enter OTP code' }) }), true);
+  assert.equal(isSensitive({ target: makeEl('TEXTAREA', { 'aria-label': 'Paste secret token' }) }), true);
+  assert.equal(isSensitive({ target: makeEl('DIV', { contenteditable: 'true', 'data-sensitive': 'true' }, { isContentEditable: true }) }), true);
+
+  // 2) Fail-closed owner gate (BOOT.debug / __GCP_DEBUG__ never leak into isOwnerMachine)
+  assert.ok(overlaySrc.includes('let isOwnerMachine = false;'));
+  assert.ok(!overlaySrc.includes('isOwnerMachine = Boolean(GCP_DEBUG_ENABLED'));
+  assert.ok(menuUiSrc.includes('ownerOnly'));
+  const dbgParts = {};
+  vm.runInNewContext(debugUiSrc, { window: { __GeminiCatOverlayParts: dbgParts }, globalThis: { __GeminiCatOverlayParts: dbgParts } });
+  const noopDbg = dbgParts.createDebugUi({ isOwnerMachine: () => false });
+  assert.equal(noopDbg.isOpen(), false);
+  assert.equal(typeof noopDbg.toggle, 'function');
+
+  // 3) Zero-crossfade contracts
+  assert.equal(deformSrc.includes('rawA * 1.18'), false);
+  assert.equal(deformSrc.includes('1 - mgFade'), false);
+  assert.equal(handsSrc.includes('mouseFade = clamp(1 - grabMix'), false);
+  assert.equal(overlaySrc.includes('roamWrap.style.opacity = alpha'), false);
+
+  // 4) Heatmap + CPM pill >= 1 + rail-right resting visibility
+  assert.ok(propsSrc.includes('sampleBlueVioletHeat'));
+  assert.ok(overlaySrc.includes('sampleBlueVioletHeat'));
+  assert.ok(overlaySrc.includes('sim.currentCpm >= 1'));
+  assert.ok(overlaySrc.includes('display:inline-flex'));
+});
+
+test('powertoolsUsage reads pricing/fx/usage/quota read-only, caches by stat, strips PII, and serves /api/powertools-usage', async () => {
+  const tmpPt = mkdtempSync(join(tmpdir(), 'gcp-pt-usage-'));
+  const tmpData = mkdtempSync(join(tmpdir(), 'gcp-pt-srv-'));
+  let srv = null;
+  try {
+    // Missing dir fails safe
+    const missing = loadPowertoolsUsageSnapshot({ dataDir: join(tmpPt, 'does-not-exist') });
+    assert.equal(missing.available, false);
+    assert.equal(missing.lastRun, null);
+    assert.ok(missing.error);
+
+    const pricing = {
+      status: 'live',
+      checkedAt: '2026-12-20T00:00:00Z',
+      rates: [
+        { model: 'gemini-helium', input: 1.5, output: 7.5, cache: 0.075 },
+        { model: 'gemini-4-neon', input: 3, output: 15, cache: 0.15 },
+        { model: 'gemini-4-argon', input: 2, output: 10, cache: 0.1, until: '2026-12-01', next: { input: 4, output: 20, cache: 0.2 } },
+      ],
+    };
+    writeFileSync(join(tmpPt, 'pricing.json'), JSON.stringify(pricing), 'utf8');
+    writeFileSync(join(tmpPt, 'fx-rate.json'), JSON.stringify({ usdToCny: 7.0, updatedAt: 1796641271670 }), 'utf8');
+    writeFileSync(join(tmpPt, 'quota-snapshots.json'), JSON.stringify({
+      'secret@example.com': {
+        email: 'secret@example.com',
+        observedAt: 1798283216468,
+        buckets: [
+          { groupKey: 'gemini', bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9, remainingPercent: 90, resetTimeMs: null },
+          { groupKey: 'gemini', bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.35, remainingPercent: 35, resetTimeMs: 1798341154000 },
+        ],
+      },
+    }), 'utf8');
+
+    const nowMs = Date.parse('2026-12-26T12:00:00Z');
+    const history = [
+      {
+        id: 'err-run',
+        conversationId: 'conv-a',
+        timestampMs: nowMs + 1000,
+        model: 'Gemini Helium (XHigh)',
+        responseModel: 'gemini-4-helium',
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheReadTokens: 0,
+        status: 'error',
+      },
+      {
+        id: 'ok-latest',
+        conversationId: 'conv-a',
+        stepIndex: 4,
+        timestampMs: nowMs,
+        model: 'Gemini Helium (XHigh)',
+        responseModel: 'gemini-4-helium',
+        inputTokens: 100000,
+        cacheReadTokens: 1000000,
+        outputTokens: 10000,
+        thinkingTokens: 6000,
+        responseTokens: 4000,
+        status: 'success',
+        source: 'app',
+      },
+      {
+        id: 'ok-orch',
+        conversationId: 'conv-a',
+        stepIndex: 3,
+        timestampMs: nowMs - 5000,
+        model: 'Orchestrator (Neon)',
+        responseModel: '',
+        inputTokens: 10000,
+        cacheReadTokens: 0,
+        outputTokens: 1000,
+        status: 'success',
+        source: 'app',
+      },
+    ];
+    writeFileSync(join(tmpPt, 'usage-history-cache.json'), JSON.stringify(history), 'utf8');
+
+    // Date rollover check (argon after 2026-12-01 uses next rates)
+    const argonAfter = resolvePricingRate(pricing, { responseModel: 'gemini-4-argon', timestampMs: nowMs });
+    assert.equal(argonAfter?.input, 4);
+    assert.equal(argonAfter?.output, 20);
+    const orchRate = resolvePricingRate(pricing, { model: 'Orchestrator (Neon)', responseModel: '', timestampMs: nowMs });
+    assert.equal(orchRate?.model, 'gemini-4-neon');
+
+    // Direct cost math: thinkingTokens must NOT double-count into totalTokens/output cost
+    const costCheck = computeInvocationCost(history[1], pricing, 7.0, nowMs);
+    assert.equal(costCheck.totalTokens, 1_110_000);
+    assert.equal(costCheck.thinkingTokens, 6000);
+    assert.equal(costCheck.usdCost, 0.3); // 0.15 + 0.075 + 0.075
+    assert.equal(costCheck.cnyCost, 2.1);
+
+    let fakeNow = nowMs;
+    const reader = createPowertoolsUsageReader({ dataDir: tmpPt, minReloadIntervalMs: 5000, now: () => fakeNow });
+    const snap = reader.getSnapshot();
+    assert.equal(snap.available, true);
+    assert.equal(snap.lastRun.id, 'ok-latest');
+    assert.equal(snap.lastRun.pricingModel, 'gemini-helium');
+    assert.equal(snap.lastRun.usdCost, 0.3);
+    assert.equal(snap.lastRun.cnyCost, 2.1);
+    assert.equal(snap.todaySummary.runCount, 2);
+    assert.equal(snap.quota?.gemini?.weekly?.percent, 35);
+    assert.equal(/secret@example\.com/.test(JSON.stringify(snap)), false, 'must strip email PII');
+
+    // Throttle check: mutating cache before 5s returns cached snapshot
+    writeFileSync(join(tmpPt, 'usage-history-cache.json'), 'CORRUPT', 'utf8');
+    fakeNow += 1000;
+    assert.equal(reader.getSnapshot().lastRun.id, 'ok-latest');
+    fakeNow += 5000;
+    const corrupt = reader.getSnapshot();
+    assert.equal(corrupt.available, false);
+    assert.equal(corrupt.lastRun, null);
+
+    // Restore valid cache and check HTTP endpoints
+    writeFileSync(join(tmpPt, 'usage-history-cache.json'), JSON.stringify(history), 'utf8');
+    srv = await startSidecarServer({ port: 0, token: 'tok-pt', dataDir: tmpData, agyPowertoolsDataDir: tmpPt });
+    const base = `http://127.0.0.1:${srv.port}`;
+    assert.equal((await fetch(`${base}/api/powertools-usage`)).status, 401);
+    const ptRes = await fetch(`${base}/api/powertools-usage`, { headers: { 'X-Sidecar-Token': 'tok-pt' } });
+    assert.equal(ptRes.status, 200);
+    const ptJson = await ptRes.json();
+    assert.equal(ptJson.ok, true);
+    assert.equal(ptJson.lastRun?.id, 'ok-latest');
+    const stJson = await (await fetch(`${base}/api/state`, { headers: { 'X-Sidecar-Token': 'tok-pt' } })).json();
+    assert.equal(stJson.lastRunUsage?.lastRun?.id, 'ok-latest');
+  } finally {
+    if (srv) await srv.close();
+    rmSync(tmpPt, { recursive: true, force: true });
+    rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('overlay-r2 regressions: zero outfit curtain, Prism zero-SVG & owner gate, 103/104-key parity, 0.0px hair root seam, and .pools unwrap', () => {
+  const overlaySrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlay.js'), 'utf8');
+  const prismSrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlayPrismMenu.js'), 'utf8');
+  const quotaUiSrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlayOwnerQuotaUi.js'), 'utf8');
+  const rigCoreSrc = readFileSync(join(process.cwd(), 'media', 'live2dRigCore.js'), 'utf8');
+  const rigDeformSrc = readFileSync(join(process.cwd(), 'media', 'live2dRigDeform.js'), 'utf8');
+  const qaSrc = readFileSync(join(process.cwd(), 'scripts', 'qa_capture_overlay.mjs'), 'utf8');
+
+  // 1) Zero outfit-switch flash curtain + QA harness loads floatingOverlayPrismMenu.js
+  assert.equal(overlaySrc.includes('gcp-outfit-curtain'), false);
+  assert.equal(overlaySrc.includes('curtainAlpha'), false);
+  assert.ok(qaSrc.includes('/media/floatingOverlayPrismMenu.js'), 'qa_capture_overlay.mjs must load floatingOverlayPrismMenu.js');
+
+  // 2) Prism control panel has zero inline <svg> and gates Debug triggers on ctx.isOwnerMachine() === true
+  assert.equal(/<svg/i.test(prismSrc), false, 'floatingOverlayPrismMenu.js must contain zero inline <svg>');
+  const ownerGateCount = (prismSrc.match(/ctx\.isOwnerMachine\s*&&\s*ctx\.isOwnerMachine\(\)\s*===\s*true/g) || []).length;
+  assert.ok(ownerGateCount >= 3, 'Prism header, tile, and footer Debug triggers must be owner-gated');
+  for (const label of ['调试', '动作调试台']) {
+    const idx = prismSrc.indexOf(label);
+    assert.ok(idx > 0, `Prism must include ${label}`);
+    const preceding = prismSrc.slice(Math.max(0, idx - 220), idx);
+    assert.ok(preceding.includes('isOwnerMachine() === true'), `${label} must sit inside owner gate`);
+  }
+
+  // 3) EXTENDED_KEYS_103 matches sidecar/keyMonitor.mjs 1:1 & normalizeDeskKeysList handles real v3 manifests
+  const extStart = overlaySrc.indexOf('const EXTENDED_KEYS_103 = [');
+  const extEnd = overlaySrc.indexOf('];', extStart) + 2;
+  assert.ok(extStart > 0 && extEnd > extStart);
+  const overlayExtCodes = [...vm.runInNewContext(`${overlaySrc.slice(extStart, extEnd)}; EXTENDED_KEYS_103;`)];
+  assert.deepEqual(overlayExtCodes, EXTENDED_KEYS.map((k) => k.code));
+
+  const canonStart = overlaySrc.indexOf('const TOTAL_KB_UNITS =');
+  const normEnd = overlaySrc.indexOf('\n  let DESK_KEYS =', canonStart);
+  assert.ok(canonStart > 0 && normEnd > canonStart);
+  const normalizeDeskKeysList = vm.runInNewContext(
+    `${overlaySrc.slice(canonStart, normEnd)}; normalizeDeskKeysList;`,
+  );
+  for (const [file, globalName] of [
+    ['catRigManifest.js', 'GeminiCatRigManifest'],
+    ['catRigManifestJk.js', 'GeminiCatRigManifestJk'],
+  ]) {
+    const manifest = extractBalancedJsonObject(readFileSync(join(process.cwd(), 'media', file), 'utf8'), globalName);
+    const keys = normalizeDeskKeysList(manifest.geometry?.deskKeys104);
+    assert.equal(keys.length, 74, `${file} deskKeys104 must normalize to 74 compact keys`);
+    const space = keys.find((k) => k.code === 'Space');
+    assert.equal(space?.side, 'space');
+    assert.equal(space?.label, 'Space');
+    assert.ok(keys.some((k) => k.code === 'Enter') && keys.some((k) => k.code === 'Escape'));
+  }
+
+  // 4) Unified hair skeleton keeps 0.0px root seam between hair_back (-0.2) and head_base (0.24)
+  const rigParts = {};
+  const rigGlobal = { __GeminiCatRigParts: rigParts };
+  vm.runInNewContext(rigCoreSrc, { globalThis: rigGlobal, window: rigGlobal, Math, Number, Array, Object, Boolean });
+  vm.runInNewContext(rigDeformSrc, { globalThis: rigGlobal, window: rigGlobal, Math, Number, Array, Object, Boolean });
+  const core = rigGlobal.__GeminiCatRigCore;
+  const adultManifest = extractBalancedJsonObject(readFileSync(join(process.cwd(), 'media', 'catRigManifest.js'), 'utf8'), 'GeminiCatRigManifest');
+  const hairGeom = adultManifest.geometry?.hairGeometry || adultManifest.hairGeometry;
+  const rootX = Number(hairGeom?.crownPivot?.[0] ?? 500);
+  const rootY = Number(hairGeom?.rootY ?? hairGeom?.yBands?.crown ?? 159);
+  const mkMesh = () => ({ vxCount: 1, basePos: new Float32Array([rootX, rootY]), curPos: new Float32Array([0, 0]) });
+  const hbMesh = mkMesh();
+  const headMesh = mkMesh();
+  const layerDepths = { ...core.DEFAULT_LAYER_DEPTHS, ...(adultManifest.layerDepths || {}) };
+  const rigCtx = {
+    BASE_W: 1024,
+    EXPR_LAYERS: core.EXPR_LAYERS,
+    MOUTH_VISEMES: core.MOUTH_VISEMES,
+    POSE_LAYERS: core.POSE_LAYERS,
+    clamp: core.clamp,
+    lerp: core.lerp,
+    smoothStep: core.smoothStep,
+    isHybridV6Manifest: core.isHybridV6Manifest,
+    normalizeTailChain: core.normalizeTailChain,
+    solveTwoBoneIK: core.solveTwoBoneIK,
+    layerDepths,
+    irisTravel: { maxX: 8, maxY: 5 },
+    eyeAperture: { L: 20, R: 20 },
+    armKinematics: {},
+    eyeL: adultManifest.geometry?.eyeL || [440, 290],
+    eyeR: adultManifest.geometry?.eyeR || [560, 290],
+    faceCenter: adultManifest.geometry?.faceCenter || [500, 300],
+    manifest: adultManifest,
+    meshes: { hair_back: hbMesh, head_base: headMesh },
+    pivots: adultManifest.pivots || {},
+    rigState: {
+      externalParams: {
+        t: 1.2,
+        ParamAngleX: 16,
+        ParamAngleY: -12,
+        ParamAngleZ: 8,
+        dragVx: 900,
+        dragVy: -500,
+        hairBackSpring: 12,
+        hairBackChainX: [0, 6, 12, 18, 24],
+        hairBackChainY: [0, 1, 2, 3, 4],
+      },
+    },
+    buildInternalParams: () => ({}),
+  };
+  const deformer = rigParts.createRigDeformer(rigCtx);
+  assert.ok(rigCtx.layerDepths.hair_back < 0, `expected negative hair_back depth, got ${rigCtx.layerDepths.hair_back}`);
+  assert.equal(rigCtx.layerDepths.head_base, 0.24);
+  deformer.computeDeformedState(1.2, 0.016, false);
+  const seamPx = Math.hypot(hbMesh.curPos[0] - headMesh.curPos[0], hbMesh.curPos[1] - headMesh.curPos[1]);
+  assert.ok(seamPx < 1e-6, `hair_back/head_base root seam must be 0.0px, got ${seamPx}`);
+
+  // 5) floatingOverlayOwnerQuotaUi unwraps { pools } and displays '—' (never 'N/A') when unavailable
+  const quotaParts = {};
+  const quotaGlobal = { __GeminiCatOverlayParts: quotaParts };
+  const makeEl = (tag = 'div') => {
+    const attrs = {};
+    const drawOps = [];
+    let curStroke = '';
+    let curDash = [];
+    let lastArc = null;
+    const fakeCtx2d = {
+      setTransform() {},
+      clearRect() {},
+      save() {},
+      restore() {},
+      beginPath() { lastArc = null; },
+      arc(cx, cy, r, s, e) { lastArc = { cx, cy, r, startAng: s, endAng: e }; },
+      setLineDash(d) { curDash = Array.isArray(d) ? [...d] : []; },
+      stroke() { if (lastArc) drawOps.push({ ...lastArc, strokeStyle: curStroke, lineDash: [...curDash] }); },
+      get strokeStyle() { return curStroke; },
+      set strokeStyle(v) { curStroke = String(v); },
+      lineWidth: 0,
+      lineCap: '',
+    };
+    return {
+      tagName: tag,
+      className: '',
+      innerHTML: '',
+      title: '',
+      textContent: '',
+      style: {},
+      dataset: {},
+      attrs,
+      children: [],
+      drawOps,
+      getContext(kind) { return kind === '2d' ? fakeCtx2d : null; },
+      append(...nodes) { this.children.push(...nodes); },
+      appendChild(node) { this.children.push(node); return node; },
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); },
+        remove(c) { this._set.delete(c); },
+        toggle(c, f) { if (f) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); },
+      },
+      addEventListener() {},
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k]; },
+      querySelector() { return null; },
+      getRootNode() { return null; },
+    };
+  };
+  const readNodeText = (node) => `${node.textContent || ''}${(node.children || []).map(readNodeText).join('')}`;
+  const quotaWrapEl = makeEl();
+  vm.runInNewContext(quotaUiSrc, {
+    globalThis: quotaGlobal,
+    window: quotaGlobal,
+    document: { createElement: (t) => makeEl(t) },
+    Math, Number, String, Array, Object, Boolean,
+  });
+  const qUi = quotaParts.createOwnerQuotaUi({
+    root: { devicePixelRatio: 2 },
+    quotaWrapEl,
+    agentBadgeEl: makeEl(),
+    privacyModalEl: makeEl(),
+    ownerNoticeEl: makeEl(),
+    aiBackdropEl: makeEl(),
+    aiConfirmEl: makeEl(),
+    ownerMemCardEl: makeEl(),
+    SHARED_RULES: {},
+    DEFAULT_SCALE: 0.9,
+    state: { scale: 0.9, squeezed: false },
+    latestLastRunUsage: { available: false, lastRun: null },
+    latestQuotaSnapshot: { pools: { gemini: { '5h': { fraction: 0.8 }, weekly: { fraction: 0.5 } } } },
+    getLocale: () => 'zh',
+    clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
+    escHtml: (s) => String(s),
+    logSwallowed() {},
+  });
+  qUi.renderQuotaRing();
+  const ringText = readNodeText(quotaWrapEl);
+  assert.ok(ringText.includes('—'), `unavailable usage must show —, got: ${ringText}`);
+  assert.equal(ringText.includes('N/A'), false, 'must never show N/A');
+  assert.equal(quotaWrapEl.innerHTML, '', 'renderQuotaRing must build DOM via createElement/textContent instead of innerHTML');
+  assert.ok(quotaWrapEl.title.includes('80%') && quotaWrapEl.title.includes('50%'), `expected unwrapped pools 80%/50%, got: ${quotaWrapEl.title}`);
+  assert.equal(quotaWrapEl.children.some((n) => n.tagName === 'svg'), false, 'quota ring must contain ZERO <svg> elements');
+  const ringCanvas = quotaWrapEl.children.find((n) => n.tagName === 'canvas' && n.className === 'gcp-quota-ring');
+  assert.ok(ringCanvas, 'must render DPR-scaled <canvas class="gcp-quota-ring">');
+  assert.equal(ringCanvas.width, 40, 'canvas backing width must scale by dpr=2 (20*2)');
+  assert.equal(ringCanvas.height, 40, 'canvas backing height must scale by dpr=2 (20*2)');
+  assert.equal(ringCanvas.attrs['aria-hidden'], 'true');
+  assert.equal(ringCanvas.attrs['data-ring-5h-pct'], '80');
+  assert.equal(ringCanvas.attrs['data-ring-weekly-pct'], '50');
+  assert.ok(ringCanvas.drawOps.some((op) => op.strokeStyle === '#6366f1' && op.r > 7), 'outer weekly ring must stroke #6366f1');
+  assert.ok(ringCanvas.drawOps.some((op) => op.strokeStyle === '#0ea5e9' && op.r < 6), 'inner 5h ring must stroke #0ea5e9');
+  assert.deepEqual(
+    {
+      a: qUi.unwrapQuotaPools({ pools: { '5h': { remainingFraction: 0.2 }, weekly: { remainingFraction: 0.05 } } }).gemini['5h'].fraction,
+      b: qUi.unwrapQuotaPools({ pools: { '5h': { remainingFraction: 0.2 }, weekly: { remainingFraction: 0.05 } } }).gemini.weekly.fraction,
+      c: qUi.unwrapQuotaPools({ gemini: { '5h': { fraction: 0.65 } } }).gemini['5h'].fraction,
+      d: qUi.unwrapQuotaPools({ gemini: { '5h': { fraction: 0.65 } } }).gemini.weekly,
+    },
+    { a: 0.2, b: 0.05, c: 0.65, d: null },
+    'unwrapQuotaPools must accept both {pools:{5h:{remainingFraction}}} and {gemini:{5h:{fraction}}}',
+  );
+  // Regression (#57): floatingOverlay.js calls unwrapQuotaPools(BOOT.initialQuota) at top level before L951
+  const qStart = overlaySrc.indexOf('  function readQuotaFrac(');
+  const qEnd = overlaySrc.indexOf('\n  // Semantic aliases', qStart);
+  const cLine = overlaySrc.match(/^\s*function clamp\([^\n]+$/m);
+  assert.ok(qStart > 0 && qEnd > qStart && cLine, 'floatingOverlay.js must hoist function clamp(...) so readQuotaFrac avoids TDZ');
+  const tdzCtx = vm.createContext({ Number, Object, Math });
+  const qOut = vm.runInContext(
+    `${overlaySrc.slice(qStart, qEnd)}\n${cLine[0]}\n({ n: readQuotaFrac(1.4), o: readQuotaFrac({ remainingFraction: -0.2 }), g: unwrapQuotaPools({ pools: { '5h': { remainingFraction: 0.72 }, weekly: 0.45 } }) })`,
+    tdzCtx,
+  );
+  assert.equal(qOut.n, 1);
+  assert.equal(qOut.o, 0);
+  assert.equal(qOut.g.gemini['5h'].fraction, 0.72);
+  assert.equal(qOut.g.gemini.weekly.fraction, 0.45);
+});
+
+test('v6 typing comfort-zone bounds and zero twitch surge in overlay and rig deformer', () => {
+  const overlaySrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlay.js'), 'utf8');
+  const rigDeformSrc = readFileSync(join(process.cwd(), 'media', 'live2dRigDeform.js'), 'utf8');
+
+  const fnStart = overlaySrc.indexOf('function comfortZoneOffset(');
+  const fnEnd = overlaySrc.indexOf('\n  function getTypingCenterReachParams()', fnStart);
+  assert.ok(fnStart > 0 && fnEnd > fnStart, 'comfortZoneOffset must exist in floatingOverlay.js');
+  const comfortZoneOffset = vm.runInNewContext(
+    `${overlaySrc.slice(fnStart, fnEnd)}; comfortZoneOffset;`,
+    { Math },
+  );
+
+  // Direct 1:1 tracking inside ergonomic reach bounds + safe shoulder clamps on extreme out-of-range inputs
+  const [lIn, lY] = comfortZoneOffset('L', 300, 120);
+  const [lOut, lYMin] = comfortZoneOffset('L', -300, -120);
+  const [rIn, rY] = comfortZoneOffset('R', -300, 120);
+  const [rOut, rYMin] = comfortZoneOffset('R', 300, -120);
+  assert.equal(lIn, 204.0, `L inward clamp failed: ${lIn}`);
+  assert.equal(lOut, -128.0, `L outward clamp failed: ${lOut}`);
+  assert.equal(rIn, -125.0, `R inward clamp failed: ${rIn}`);
+  assert.equal(rOut, 128.0, `R outward clamp failed: ${rOut}`);
+  assert.equal(lY, 74.0, `vertical max clamp failed: ${lY}`);
+  assert.equal(lYMin, -14.0, `vertical min clamp failed: ${lYMin}`);
+  assert.equal(rY, 74.0, `vertical max clamp failed: ${rY}`);
+  assert.equal(rYMin, -14.0, `vertical min clamp failed: ${rYMin}`);
+  // Exact 1:1 keycap landing for interior keys (zero tanh undershoot), including L reaching Y/H/J/6 across center
+  assert.deepEqual(Array.from(comfortZoneOffset('L', -84, 38)), [-84, 38]);
+  assert.deepEqual(Array.from(comfortZoneOffset('L', 197, 50)), [197, 50]);
+  assert.deepEqual(Array.from(comfortZoneOffset('R', 52, 62)), [52, 62]);
+  // Verify standard touch-typing split on flipped 104-key manifests (both dress & JK)
+  for (const mfName of ['catRigManifest.json', 'catRigManifestJk.json']) {
+    const mf = JSON.parse(readFileSync(join(process.cwd(), 'media', mfName), 'utf8'));
+    const byCode = new Map(mf.geometry.deskKeys104.map((k) => [k[4], k[6]]));
+    for (const c of ['Digit1','Digit2','Digit3','Digit4','Digit5','KeyQ','KeyW','KeyE','KeyR','KeyT','KeyA','KeyS','KeyD','KeyF','KeyG','KeyZ','KeyX','KeyC','KeyV','KeyB','F1','F2','F3','F4','F5','F6']) {
+      assert.equal(byCode.get(c), 'R', `${mfName}: ${c} must use character-left hand (viewer R)`);
+    }
+    for (const c of ['Digit6','Digit7','Digit8','Digit9','Digit0','KeyY','KeyU','KeyI','KeyO','KeyP','KeyH','KeyJ','KeyK','KeyL','KeyN','KeyM','F7','F8','F9','F10','F11','F12','Enter','Backspace']) {
+      assert.equal(byCode.get(c), 'L', `${mfName}: ${c} must use character-right hand (viewer L)`);
+    }
+  }
+  assert.ok(overlaySrc.includes('function pickSpaceHandSide('), 'smart Space hand routing must exist');
+  assert.ok(rigDeformSrc.includes('useHermiteDeskReach'), 'live2dRigDeform.js must use shoulder-pinned Hermite desk reach');
+
+  // Verify smoothed cushion tap + zero double-shift surge + zero bone stretch during typing
+  assert.ok(overlaySrc.includes('leftTapSmooth') && overlaySrc.includes('rightTapSmooth'));
+  assert.ok(overlaySrc.includes('tapDepth: sim.leftTapSmooth'));
+  assert.ok(overlaySrc.includes('tapDepth: sim.rightTapSmooth'));
+  assert.ok(rigDeformSrc.includes('const tapPushX = 0;'), 'live2dRigDeform.js must not apply tapPushX surge');
+  assert.ok(rigDeformSrc.includes('const reachBlend = reachMix;'), 'live2dRigDeform.js must not stretch bones while typing');
+  assert.ok(rigDeformSrc.includes('const tapP = ctx.clamp(Number(spec?.tapDepth ?? spec?.tapPulse) || 0, 0, 1);'));
+});
+
+test('overlay upgrade contracts: dual-arc threshold colors, qaApply re-entry, atlasSize [2048,1776], Lv.5, dark pill, audio/motion, no MutationObserver Array.from', () => {
+  const overlaySrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlay.js'), 'utf8');
+  const rigSrc = readFileSync(join(process.cwd(), 'media', 'live2dRig.js'), 'utf8');
+  const deformSrc = readFileSync(join(process.cwd(), 'media', 'live2dRigDeform.js'), 'utf8');
+  const quotaUiSrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlayOwnerQuotaUi.js'), 'utf8');
+  const prismSrc = readFileSync(join(process.cwd(), 'media', 'floatingOverlayPrismMenu.js'), 'utf8');
+  const i18n = JSON.parse(readFileSync(join(process.cwd(), 'media', 'i18n.json'), 'utf8'));
+  const menuSpec = JSON.parse(readFileSync(join(process.cwd(), 'media', 'menuSpec.json'), 'utf8'));
+
+  // 1) Dual-arc quota ring threshold colors & missing dashed gray (Canvas 2D, zero SVG)
+  const quotaParts = {};
+  const quotaGlobal = { __GeminiCatOverlayParts: quotaParts };
+  const mkNode = (tag = 'div') => {
+    const attrs = {};
+    const drawOps = [];
+    let curStroke = '';
+    let curDash = [];
+    let lastArc = null;
+    const fakeCtx2d = {
+      setTransform() {},
+      clearRect() {},
+      save() {},
+      restore() {},
+      beginPath() { lastArc = null; },
+      arc(cx, cy, r, s, e) { lastArc = { cx, cy, r, startAng: s, endAng: e }; },
+      setLineDash(d) { curDash = Array.isArray(d) ? [...d] : []; },
+      stroke() { if (lastArc) drawOps.push({ ...lastArc, strokeStyle: curStroke, lineDash: [...curDash] }); },
+      get strokeStyle() { return curStroke; },
+      set strokeStyle(v) { curStroke = String(v); },
+      lineWidth: 0,
+      lineCap: '',
+    };
+    return {
+      tagName: tag, attrs, dataset: {}, style: {}, children: [], drawOps, textContent: '', title: '', className: '',
+      getContext(kind) { return kind === '2d' ? fakeCtx2d : null; },
+      append(...ns) { this.children.push(...ns); },
+      appendChild(n) { this.children.push(n); return n; },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      addEventListener() {},
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      getRootNode() { return null; },
+    };
+  };
+  vm.runInNewContext(quotaUiSrc, {
+    globalThis: quotaGlobal, window: quotaGlobal,
+    document: { createElement: (t) => mkNode(t) },
+    Math, Number, String, Array, Object, Boolean,
+  });
+  const qWrap = mkNode();
+  const ui = quotaParts.createOwnerQuotaUi({
+    root: { devicePixelRatio: 1 }, quotaWrapEl: qWrap, agentBadgeEl: mkNode(), privacyModalEl: mkNode(),
+    ownerNoticeEl: mkNode(), aiBackdropEl: mkNode(), aiConfirmEl: mkNode(), ownerMemCardEl: mkNode(),
+    SHARED_RULES: { quotaWarnFraction: 0.2, quotaCriticalFraction: 0.05 }, DEFAULT_SCALE: 0.9,
+    state: { scale: 0.9, squeezed: false },
+    latestLastRunUsage: null,
+    latestQuotaSnapshot: { pools: { '5h': { remainingFraction: 0.04 } } }, // weekly missing
+    getLocale: () => 'en', clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)), escHtml: String, logSwallowed() {},
+  });
+  ui.renderQuotaRing();
+  assert.equal(qWrap.children.some((n) => n.tagName === 'svg'), false, 'zero <svg> allowed in quota wrap');
+  const ringCanvas = qWrap.children.find((n) => n.tagName === 'canvas' && n.className === 'gcp-quota-ring');
+  assert.ok(ringCanvas, 'must render <canvas class="gcp-quota-ring">');
+  assert.equal(ringCanvas.attrs['data-ring-5h-pct'], '4');
+  assert.equal(ringCanvas.attrs['data-ring-weekly-missing'], 'true');
+  assert.ok(ringCanvas.drawOps.some((op) => op.strokeStyle === '#e11d48' && op.r < 6), '5h <= 5% must be crimson');
+  assert.ok(ringCanvas.drawOps.some((op) => op.strokeStyle === '#94a3b8' && op.lineDash.length === 2 && op.r > 7), 'missing weekly must be dashed gray');
+
+  // 2) qaApply re-entry keys & #28 visual fixes
+  for (const key of ['spec.wake === true', 'spec.goodnight === false', 'spec.expression', 'spec.focusMode', 'spec.headpat', "Object.hasOwn(spec, 'openMenu')", "statsTab !== 'keys' && statsTab !== 'heatmap'"]) {
+    assert.ok(overlaySrc.includes(key), `missing qaApply/stats contract: ${key}`);
+  }
+  assert.ok(overlaySrc.includes("attributeFilter: ['data-theme', 'class']"), 'themeObserver must observe class toggles immediately');
+  assert.ok(overlaySrc.includes('!showTodo && !gnOn'), 'whisper pill must defer when goodnight card is visible');
+  assert.ok(overlaySrc.includes('.gcp-stage-wrap.is-small-simplified .gcp-gl-canvas'), 'small-scale mask must cleanly feather glCanvas only');
+
+  // 3) atlasSize fallback [2048, 1776] & skirt/ribbon sway
+  assert.equal(rigSrc.includes('[2048, 1920]'), false, 'live2dRig.js must not fall back to [2048, 1920]');
+  assert.ok(rigSrc.includes('[2048, 1776]'));
+  assert.ok(deformSrc.includes('skirtSway') && deformSrc.includes('sampleSkirtRibbonSway'));
+
+  // 4) Lv.5, dark asleep pill, focus badge, drag-throw, onboarding, zero sub-11px fonts
+  assert.equal(i18n.overlay.zh.stage4Name, 'Lv.5 苍穹星神 (满阶)');
+  assert.equal(i18n.overlay.en.stage4Name, 'Lv.5 Celestial Sovereign');
+  assert.equal(JSON.stringify(i18n).includes('制作中'), false, 'outdated JK WIP string must be removed');
+  assert.ok(overlaySrc.includes('rgba(24,29,48,0.88)'));
+  assert.ok(overlaySrc.includes('.gcp-focus-badge'));
+  assert.ok(overlaySrc.includes('sim.throwing && !dragging'));
+  assert.ok(overlaySrc.includes('function showOnboardingGuide(') || quotaUiSrc.includes('function showOnboardingGuide('));
+  assert.equal(/font-size:\s*(?:[0-9]|10)(?:\.[0-9]+)?px/.test(overlaySrc), false, 'floatingOverlay.js min font size must be >= 11px');
+  assert.equal(/font-size:\s*(?:[0-9]|10)(?:\.[0-9]+)?px/.test(prismSrc), false, 'floatingOverlayPrismMenu.js min font size must be >= 11px');
+
+  // 5) menuSpec audio & reducedMotion & onboarding
+  const adv = menuSpec.root.find((e) => e.id === 'advanced');
+  const audioFolder = adv?.items?.find((e) => e.id === 'audio');
+  assert.ok(audioFolder && ['sfxMute', 'sfxVolume', 'sfxTyping', 'sfxPurr', 'sfxChime', 'reducedMotion'].every((id) => audioFolder.items.some((x) => x.id === id)));
+  assert.ok(adv?.items?.some((x) => x.id === 'onboarding'));
+
+  // 6) Zero MutationObserver Array.from churn
+  assert.equal(overlaySrc.includes('Array.from(m.addedNodes)'), false);
+  assert.equal(overlaySrc.includes('Array.from(m.removedNodes)'), false);
+});
+
+test('v1.0.1 zero-SVG, 180-deg shifted desk keyboard, WPM default/toggle, FX sprites, tail z-order, mouse sweep, and finger deflection', () => {
+  const mediaDir = join(process.cwd(), 'media');
+  const overlaySrc = readFileSync(join(mediaDir, 'floatingOverlay.js'), 'utf8');
+  const backendsSrc = readFileSync(join(mediaDir, 'live2dRigBackends.js'), 'utf8');
+  const deformSrc = readFileSync(join(mediaDir, 'live2dRigDeform.js'), 'utf8');
+  const handsSrc = readFileSync(join(mediaDir, 'floatingOverlayHands.js'), 'utf8');
+  const coreSrc = readFileSync(join(mediaDir, 'live2dRigCore.js'), 'utf8');
+  const sharedRules = JSON.parse(readFileSync(join(mediaDir, 'sharedRules.json'), 'utf8'));
+  const i18n = JSON.parse(readFileSync(join(mediaDir, 'i18n.json'), 'utf8'));
+
+  // 1) Zero runtime SVG across media/*.{js,html,css}
+  for (const name of readdirSync(mediaDir)) {
+    if (!/\.(js|html|css)$/i.test(name)) continue;
+    const src = readFileSync(join(mediaDir, name), 'utf8');
+    assert.equal(/<svg|createElementNS\s*\([^)]*svg|data:image\/svg|buildDualArcQuotaSvg/i.test(src), false, `media/${name} must have zero SVG graphics`);
+  }
+
+  // 2) Both manifests: 180-deg flipped compact74 deskKeys104 + centered-left deskKbQuad inside deskPadQuad + unified standalone mouse
+  const dressM = JSON.parse(readFileSync(join(mediaDir, 'catRigManifest.json'), 'utf8'));
+  const jkM = JSON.parse(readFileSync(join(mediaDir, 'catRigManifestJk.json'), 'utf8'));
+  for (const [label, m] of [['starry-dress', dressM], ['starry-jk', jkM]]) {
+    assert.equal(m.deskKbLayout, 'compact74', `${label} must use compact74 layout`);
+    const keys = m.geometry?.deskKeys104 || [];
+    assert.equal(keys.length, 74, `${label} must have 74 compact desk keys`);
+    // deskKeys104 tuple format: [u, v, uw, vh, code, label, side, group]
+    const findKey = (code) => keys.find((k) => k[4] === code);
+    const space = findKey('Space');
+    const keyA = findKey('KeyA');
+    const backsp = findKey('Backspace');
+    assert.equal(findKey('Numpad0'), undefined, `${label} compact74 must drop Numpad0`);
+    assert.ok(backsp && backsp[0] < 0.05, `${label} Backspace must sit viewer-LEFT after 180-deg flip: ${JSON.stringify(backsp)}`);
+    assert.ok(space && space[1] < 0.1, `${label} Space must sit TOP near cat: ${JSON.stringify(space)}`);
+    assert.ok(keyA && keyA[6] === 'R', `${label} KeyA must be side 'R' after 180-deg flip: ${JSON.stringify(keyA)}`);
+    const kbQuad = m.geometry?.deskKbQuad;
+    const padQuad = m.geometry?.deskPadQuad;
+    assert.ok(Array.isArray(kbQuad) && kbQuad.length === 4 && Array.isArray(padQuad) && padQuad.length === 4);
+    const kbCenterTop = (kbQuad[0][0] + kbQuad[1][0]) * 0.5;
+    assert.ok(kbCenterTop >= 480 && kbCenterTop <= 496, `${label} compact74 must sit centered slightly left of 496, got ${kbCenterTop}`);
+    const dyTop = kbQuad[0][1] - 748;
+    const dyBot = kbQuad[2][1] - 832;
+    assert.ok(dyTop >= 32 && dyTop <= 40 && dyBot >= 32 && dyBot <= 40, `${label} deskKbQuad dy must be +32..40px, got ${dyTop}/${dyBot}`);
+    assert.ok(kbQuad[2][1] < padQuad[2][1] && kbQuad[0][1] >= padQuad[0][1], `${label} deskKbQuad must sit inside deskPadQuad`);
+    assert.equal(m.materialProfile?.paintedMouse, false, `${label} must use unified standalone mouse prop`);
+    assert.ok(m.geometry?.deskMouse?.[0] <= 800, `${label} deskMouse must be shifted viewer-left (<=800), got ${JSON.stringify(m.geometry?.deskMouse)}`);
+    assert.ok(m.layerDepths.chair_back < m.layerDepths.tail && m.layerDepths.tail < m.layerDepths.hair_back && m.layerDepths.hair_back < m.layerDepths.torso_body);
+  }
+  assert.deepEqual(jkM.geometry.deskKeys104, dressM.geometry.deskKeys104, 'starry-jk deskKeys104 must match starry-dress 180-deg map');
+
+  // 3) Default speed unit WPM, formula Math.round(cpm/5), click toggle wpm <-> cpm
+  assert.equal(sharedRules.defaultSpeedUnit, 'wpm');
+  assert.equal(sharedRules.wpmCharsPerWord, 5);
+  for (const loc of ['zh', 'en']) {
+    for (const k of ['liveWpm', 'peakWpm', 'speedUnitWpm', 'speedUnitCpm', 'speedUnitToggleTip', 'gnHighlightWpmFmt']) {
+      assert.ok(i18n.overlay?.[loc]?.[k], `i18n.overlay.${loc}.${k} missing`);
+    }
+  }
+  assert.ok(overlaySrc.includes("SHARED_RULES.defaultSpeedUnit === 'cpm' ? 'cpm' : 'wpm'"));
+  assert.ok(overlaySrc.includes('function cpmToWpm(cpm) {') && overlaySrc.includes('return Math.round(Math.max(0, Number(cpm) || 0) / Math.max(1, Number(SHARED_RULES.wpmCharsPerWord) || 5));'));
+  assert.ok(overlaySrc.includes('function getSpeedUnit() {'));
+  const wpmFnStart = overlaySrc.indexOf('function cpmToWpm(cpm) {');
+  const wpmFnEnd = overlaySrc.indexOf('\n  function getSpeedUnit()', wpmFnStart);
+  const cpmToWpm = vm.runInNewContext(`${overlaySrc.slice(wpmFnStart, wpmFnEnd)}; cpmToWpm;`, { SHARED_RULES: sharedRules, Math, Number });
+  assert.equal(cpmToWpm(125), 25);
+  assert.equal(cpmToWpm(570), 114);
+  assert.ok(overlaySrc.includes('toggleSpeedUnit()'));
+  assert.equal(sanitizeOverlayStatePatch({ speedUnit: 'cpm' }).speedUnit, 'cpm');
+  assert.equal(sanitizeOverlayStatePatch({ speedUnit: 'wpm' }).speedUnit, 'wpm');
+  assert.equal(sanitizeOverlayStatePatch({ speedUnit: 'bogus' }).speedUnit, 'wpm');
+  const loadedAssets = loadOverlayAssets(mediaDir);
+  for (const propKey of ['fxPouncePaw', 'fxHeart', 'fxSparkle']) {
+    assert.ok(loadedAssets.props?.[propKey]?.startsWith('data:image/webp;base64,'), `loadOverlayAssets missing ${propKey}`);
+  }
+
+  // 4) FX WebP sprites exist & headpat/pounce use generated sprites with zero crude hand oval
+  for (const fxFile of ['fx-pounce-paw.webp', 'fx-heart.webp', 'fx-sparkle.webp']) {
+    const p = join(mediaDir, fxFile);
+    assert.equal(existsSync(p), true, `media/${fxFile} must exist`);
+    assert.ok(readFileSync(p).subarray(0, 4).toString('ascii') === 'RIFF', `media/${fxFile} must be valid WebP`);
+  }
+  const hpStart = overlaySrc.indexOf('function drawHeadpatFeedback(');
+  const hpEnd = overlaySrc.indexOf('\n  function drawPounceTrail(', hpStart);
+  assert.ok(hpStart > 0 && hpEnd > hpStart);
+  const hpBody = overlaySrc.slice(hpStart, hpEnd);
+  assert.equal(/\.ellipse\s*\(/.test(hpBody), false, 'drawHeadpatFeedback must draw zero oval hand silhouette');
+  assert.ok(hpBody.includes('drawHeartSparkle') && hpBody.includes('drawCrystalStar'));
+  const ptEnd = overlaySrc.indexOf('\n  function drawCrispStarFish(', hpEnd);
+  const ptBody = overlaySrc.slice(hpEnd, ptEnd);
+  assert.ok(ptBody.includes('fxPouncePawProp'), 'drawPounceTrail must render fx-pounce-paw.webp');
+  assert.equal(/\.ellipse\s*\(/.test(ptBody), false, 'drawPounceTrail must contain zero crude ellipses');
+
+  // 5) tail renders AFTER chair_back and BEFORE hair_back / torso_body in BOTH WebGL & 2D fallback v6 branches
+  const glBlockStart = backendsSrc.indexOf('if (frame.hasHybridV6) {');
+  const glBlockEnd = backendsSrc.indexOf("drawLayer('ear_left'", glBlockStart);
+  assert.ok(glBlockStart > 0 && glBlockEnd > glBlockStart);
+  const glBlock = backendsSrc.slice(glBlockStart, glBlockEnd);
+  assert.ok(
+    glBlock.indexOf("drawLayer('chair_back'") < glBlock.indexOf("drawLayer('tail'") &&
+    glBlock.indexOf("drawLayer('tail'") < glBlock.indexOf("drawLayer('hair_back'") &&
+    glBlock.indexOf("drawLayer('hair_back'") < glBlock.indexOf("drawLayer('torso_body'"),
+    'WebGL v6 draw order must be chair_back -> tail -> hair_back -> torso_body',
+  );
+  const c2dBlockStart = backendsSrc.indexOf('if (frame.hasHybridV6) {', glBlockEnd);
+  const c2dBlockEnd = backendsSrc.indexOf("drawLayer2D('ear_left'", c2dBlockStart);
+  assert.ok(c2dBlockStart > 0 && c2dBlockEnd > c2dBlockStart);
+  const c2dBlock = backendsSrc.slice(c2dBlockStart, c2dBlockEnd);
+  assert.ok(
+    c2dBlock.indexOf("drawLayer2D('chair_back'") < c2dBlock.indexOf("drawLayer2D('tail'") &&
+    c2dBlock.indexOf("drawLayer2D('tail'") < c2dBlock.indexOf("drawLayer2D('hair_back'") &&
+    c2dBlock.indexOf("drawLayer2D('hair_back'") < c2dBlock.indexOf("drawLayer2D('torso_body'"),
+    '2D fallback v6 draw order must be chair_back -> tail -> hair_back -> torso_body',
+  );
+
+  // 6) Unified standalone mouse prop guard for both outfits & ±24-32px sweep + per-finger press deflection
+  assert.ok(handsSrc.includes('function poseHasPaintedMouse(') && handsSrc.includes('paintedMouse === false'));
+  assert.equal(dressM.materialProfile?.paintedMouse, false, 'Dress must disable baked painted mouse');
+  assert.equal(jkM.materialProfile?.paintedMouse, false, 'JK must disable baked painted mouse');
+
+  const rigParts = {};
+  const rigGlobal = { __GeminiCatRigParts: rigParts };
+  vm.runInNewContext(coreSrc, { globalThis: rigGlobal, window: rigGlobal, Math, Number, Array, Object, Boolean });
+  vm.runInNewContext(deformSrc, { globalThis: rigGlobal, window: rigGlobal, Math, Number, Array, Object, Boolean });
+  const core = rigGlobal.__GeminiCatRigCore;
+  const origL = dressM.layers.idle_hand_L.orig;
+  const mkHandMesh = (orig) => {
+    const xs = [0.15, 0.32, 0.50, 0.68, 0.86].map((u) => orig[0] + orig[2] * u);
+    const base = new Float32Array(xs.length * 2);
+    xs.forEach((x, i) => { base[i * 2] = x; base[i * 2 + 1] = orig[1] + orig[3] - 4; });
+    return { orig, vxCount: xs.length, basePos: base, curPos: new Float32Array(base.length) };
+  };
+  const handL = mkHandMesh(origL);
+  const rigCtx = {
+    BASE_W: 1024, EXPR_LAYERS: core.EXPR_LAYERS, MOUTH_VISEMES: core.MOUTH_VISEMES, POSE_LAYERS: core.POSE_LAYERS,
+    clamp: core.clamp, lerp: core.lerp, smoothStep: core.smoothStep, isHybridV6Manifest: core.isHybridV6Manifest,
+    normalizeTailChain: core.normalizeTailChain, solveTwoBoneIK: core.solveTwoBoneIK,
+    layerDepths: { ...core.DEFAULT_LAYER_DEPTHS, ...dressM.layerDepths },
+    irisTravel: { maxX: 8, maxY: 5 }, eyeAperture: { L: 20, R: 20 }, armKinematics: dressM.armKinematics,
+    eyeL: dressM.geometry?.eyeL || [440, 290], eyeR: dressM.geometry?.eyeR || [560, 290], faceCenter: dressM.geometry?.faceCenter || [500, 300],
+    manifest: dressM, meshes: { idle_hand_L: handL }, pivots: dressM.pivots,
+    rigState: { externalParams: { t: 1.0, fingers: { left: [{ x: 380, y: 828, press: 0, impulse: 0, active: false }, { x: 396, y: 828, press: 0, impulse: 0, active: false }, { x: 412, y: 828, press: 0, impulse: 0, active: false }, { x: 428, y: 828, press: 0, impulse: 0, active: false }, { x: 444, y: 828, press: 0, impulse: 0, active: false }], right: [] } } },
+    buildInternalParams: () => ({}),
+  };
+  const deformer = rigParts.createRigDeformer(rigCtx);
+  deformer.computeDeformedState(1.0, 0.016, false);
+  const idleYs = [...handL.curPos].filter((_, i) => i % 2 === 1);
+  rigCtx.rigState.externalParams.fingers.left[2] = { x: 412, y: 828, press: 1.0, impulse: 0.9, active: true };
+  deformer.computeDeformedState(1.02, 0.016, false);
+  const pressYs = [...handL.curPos].filter((_, i) => i % 2 === 1);
+  const maxDip = Math.max(...pressYs.map((y, i) => y - idleYs[i]));
+  assert.ok(maxDip >= 4.0, `pressed finger column on idle_hand_L must dip >= 4px, got ${maxDip.toFixed(2)}px`);
 });

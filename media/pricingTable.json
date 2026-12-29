@@ -1,0 +1,459 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-29",
+  "unit": "usd_per_1m_tokens",
+  "defaultPresetId": "gemini-2.5-pro",
+  "fallbackLabel": {
+    "zh": "估算 · 默认费率",
+    "en": "Est. default rate"
+  },
+  "presets": [
+    {
+      "id": "gemini-pro-demo",
+      "modelName": "Gemini Pro (Demo Rate)",
+      "family": "demo",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*pro[\\s/:._-]*demo(?=$|[\\s/:()])",
+        "^demo$"
+      ],
+      "inputPer1M": 0.125,
+      "outputPer1M": 0.375,
+      "cacheReadPer1M": 0.03125,
+      "cacheWritePer1M": 0.125,
+      "source": "demo-preset",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "gemini-4-carbon",
+      "modelName": "Gemini 4 Carbon",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*4[\\s/:._-]*carbon(?:[\\s/:._-]*(?:xhigh|high|medium|low|preview|latest|exp|orchestrator))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 4.0,
+      "outputPer1M": 20.0,
+      "cacheReadPer1M": 0.2,
+      "cacheWritePer1M": 4.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "gemini-4-neon",
+      "modelName": "Gemini 4 Neon",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])(?:gemini[\\s/:._-]*4[\\s/:._-]*neon|gemini[\\s/:._-]*pro[\\s/:._-]*orchestrator[\\s/:._-]*neon|orchestrator[\\s/:._-]*neon|gemini[\\s/:._-]*neon)(?:[\\s/:._-]*(?:xhigh|high|medium|low|preview|latest|exp|orchestrator))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 3.0,
+      "outputPer1M": 15.0,
+      "cacheReadPer1M": 0.15,
+      "cacheWritePer1M": 3.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "gemini-4-argon",
+      "modelName": "Gemini 4 Argon",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*4[\\s/:._-]*argon(?:[\\s/:._-]*(?:xhigh|high|medium|low|preview|latest|exp|orchestrator))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 4.0,
+      "outputPer1M": 20.0,
+      "cacheReadPer1M": 0.2,
+      "cacheWritePer1M": 4.0,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "modelName": "Gemini 4 Hydrogen",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*4[\\s/:._-]*hydrogen(?:[\\s/:._-]*(?:xhigh|high|medium|low|preview|latest|exp|orchestrator))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 1.5,
+      "outputPer1M": 7.5,
+      "cacheReadPer1M": 0.075,
+      "cacheWritePer1M": 1.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "gemini-helium",
+      "modelName": "Gemini Helium",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*(?:4[\\s/:._-]*)?helium(?:[\\s/:._-]*(?:xhigh|high|medium|low|preview|latest|exp|orchestrator))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 1.5,
+      "outputPer1M": 7.5,
+      "cacheReadPer1M": 0.075,
+      "cacheWritePer1M": 1.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "gemini-3.8-flash",
+      "modelName": "Gemini 3.8 Flash",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*3\\.8[\\s/:._-]*flash(?:[\\s/:._-]*(?:xhigh|high|medium|low|preview|latest|exp|fast))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 0.75,
+      "outputPer1M": 3.75,
+      "cacheReadPer1M": 0.075,
+      "cacheWritePer1M": 0.75,
+      "until": "2027-01-01",
+      "next": {
+        "inputPer1M": 1.5,
+        "outputPer1M": 7.5,
+        "cacheReadPer1M": 0.15,
+        "cacheWritePer1M": 1.5
+      },
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "gemini-3.6-flash",
+      "modelName": "Gemini 3.6 Flash",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*3\\.6[\\s/:._-]*flash(?:[\\s/:._-]*(?:xhigh|high|medium|low|preview|latest|exp|fast))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 0.75,
+      "outputPer1M": 3.75,
+      "cacheReadPer1M": 0.075,
+      "cacheWritePer1M": 0.75,
+      "until": "2027-01-01",
+      "next": {
+        "inputPer1M": 1.5,
+        "outputPer1M": 7.5,
+        "cacheReadPer1M": 0.15,
+        "cacheWritePer1M": 1.5
+      },
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "gemini-3.5-flash-lite",
+      "modelName": "Gemini 3.5 Flash-Lite",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*3\\.5[\\s/:._-]*flash[\\s/:._-]*lite(?:[\\s/:._-]*(?:preview|latest|exp))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 0.3,
+      "outputPer1M": 2.5,
+      "cacheReadPer1M": 0.03,
+      "cacheWritePer1M": 0.3,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "gemini-3-flash",
+      "modelName": "Gemini 3 Flash",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*3(?:\\.[01])?[\\s/:._-]*flash(?:[\\s/:._-]*(?:xhigh|high|medium|low|preview|latest|exp|fast))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 0.5,
+      "outputPer1M": 3.0,
+      "cacheReadPer1M": 0.05,
+      "cacheWritePer1M": 0.5,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "gemini-3-pro",
+      "modelName": "Gemini 3 Pro",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*3(?:\\.[01])?[\\s/:._-]*pro(?:[\\s/:._-]*(?:xhigh|high|medium|low|preview|latest|exp))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 2.0,
+      "outputPer1M": 12.0,
+      "cacheReadPer1M": 0.2,
+      "cacheWritePer1M": 2.0,
+      "over200k": {
+        "inputPer1M": 4.0,
+        "outputPer1M": 18.0,
+        "cacheReadPer1M": 0.4,
+        "cacheWritePer1M": 4.0
+      },
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "gemini-2.5-flash",
+      "modelName": "Gemini 2.5 Flash",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*2\\.5[\\s/:._-]*flash(?:[\\s/:._-]*(?:preview|latest|exp))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 0.3,
+      "outputPer1M": 2.5,
+      "cacheReadPer1M": 0.075,
+      "cacheWritePer1M": 0.3,
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "gemini-2.5-pro",
+      "modelName": "Gemini 2.5 Pro",
+      "family": "gemini",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gemini[\\s/:._-]*2\\.5[\\s/:._-]*pro(?:[\\s/:._-]*(?:preview|latest|exp))?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 1.25,
+      "outputPer1M": 10.0,
+      "cacheReadPer1M": 0.3125,
+      "cacheWritePer1M": 1.25,
+      "over200k": {
+        "inputPer1M": 2.5,
+        "outputPer1M": 15.0,
+        "cacheReadPer1M": 0.625,
+        "cacheWritePer1M": 2.5
+      },
+      "source": "https://aistudio.google.com/docs/pricing",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "claude-opus-4-8",
+      "modelName": "Claude Opus 4.8",
+      "family": "claude",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])claude[\\s/:._-]*opus[\\s/:._-]*4[._-]8(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 5.0,
+      "outputPer1M": 25.0,
+      "cacheReadPer1M": 0.5,
+      "cacheWritePer1M": 6.25,
+      "source": "https://cloud.google.com/model-garden/partner-models/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "claude-opus-4-7",
+      "modelName": "Claude Opus 4.7",
+      "family": "claude",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])claude[\\s/:._-]*opus[\\s/:._-]*4[._-]7(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 5.0,
+      "outputPer1M": 25.0,
+      "cacheReadPer1M": 0.5,
+      "cacheWritePer1M": 6.25,
+      "source": "https://cloud.google.com/model-garden/partner-models/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "claude-opus-4-6",
+      "modelName": "Claude Opus 4.6",
+      "family": "claude",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])claude[\\s/:._-]*opus[\\s/:._-]*4[._-]6(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 5.0,
+      "outputPer1M": 25.0,
+      "cacheReadPer1M": 0.5,
+      "cacheWritePer1M": 6.25,
+      "source": "https://cloud.google.com/model-garden/partner-models/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "claude-opus-4-5",
+      "modelName": "Claude Opus 4.5",
+      "family": "claude",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])claude[\\s/:._-]*opus[\\s/:._-]*4[._-]5(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 5.0,
+      "outputPer1M": 25.0,
+      "cacheReadPer1M": 0.5,
+      "cacheWritePer1M": 6.25,
+      "source": "https://www.anthropic.com/pricing",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "claude-opus-4",
+      "modelName": "Claude Opus 4",
+      "family": "claude",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])claude[\\s/:._-]*opus[\\s/:._-]*4(?:[._-]0)?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 5.0,
+      "outputPer1M": 25.0,
+      "cacheReadPer1M": 0.5,
+      "cacheWritePer1M": 6.25,
+      "source": "https://www.anthropic.com/pricing",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "claude-sonnet-4-6",
+      "modelName": "Claude Sonnet 4.6",
+      "family": "claude",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])claude[\\s/:._-]*sonnet[\\s/:._-]*4[._-]6(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 3.0,
+      "outputPer1M": 15.0,
+      "cacheReadPer1M": 0.3,
+      "cacheWritePer1M": 3.75,
+      "source": "https://cloud.google.com/model-garden/partner-models/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "claude-sonnet-4-5",
+      "modelName": "Claude Sonnet 4.5",
+      "family": "claude",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])claude[\\s/:._-]*sonnet[\\s/:._-]*4[._-]5(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 3.0,
+      "outputPer1M": 15.0,
+      "cacheReadPer1M": 0.3,
+      "cacheWritePer1M": 3.75,
+      "source": "https://www.anthropic.com/pricing",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "claude-sonnet-4",
+      "modelName": "Claude Sonnet 4",
+      "family": "claude",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])claude[\\s/:._-]*sonnet[\\s/:._-]*4(?:[._-]0)?(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 3.0,
+      "outputPer1M": 15.0,
+      "cacheReadPer1M": 0.3,
+      "cacheWritePer1M": 3.75,
+      "source": "https://www.anthropic.com/pricing",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "claude-haiku-4-5",
+      "modelName": "Claude Haiku 4.5",
+      "family": "claude",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])claude[\\s/:._-]*haiku[\\s/:._-]*4[._-]5(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 1.0,
+      "outputPer1M": 5.0,
+      "cacheReadPer1M": 0.05,
+      "cacheWritePer1M": 1.25,
+      "source": "https://cloud.google.com/model-garden/partner-models/pricing",
+      "verifiedAt": "2026-12-20"
+    },
+    {
+      "id": "gpt-4o-mini",
+      "modelName": "GPT-4o mini",
+      "family": "openai",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gpt[\\s/:._-]*4o[\\s/:._-]*mini(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 0.15,
+      "outputPer1M": 0.6,
+      "cacheReadPer1M": 0.075,
+      "cacheWritePer1M": 0.15,
+      "source": "https://openai.com/api/pricing/",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "gpt-4o",
+      "modelName": "GPT-4o",
+      "family": "openai",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gpt[\\s/:._-]*4o(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 2.5,
+      "outputPer1M": 10.0,
+      "cacheReadPer1M": 1.25,
+      "cacheWritePer1M": 2.5,
+      "source": "https://openai.com/api/pricing/",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "gpt-4.1",
+      "modelName": "GPT-4.1",
+      "family": "openai",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gpt[\\s/:._-]*4[._-]1(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 2.0,
+      "outputPer1M": 8.0,
+      "cacheReadPer1M": 0.5,
+      "cacheWritePer1M": 2.0,
+      "source": "https://openai.com/api/pricing/",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "gpt-5",
+      "modelName": "GPT-5",
+      "family": "openai",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])gpt[\\s/:._-]*5(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 1.25,
+      "outputPer1M": 10.0,
+      "cacheReadPer1M": 0.125,
+      "cacheWritePer1M": 1.25,
+      "source": "https://openai.com/api/pricing/",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "o1",
+      "modelName": "OpenAI o1",
+      "family": "openai",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])o1(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 15.0,
+      "outputPer1M": 60.0,
+      "cacheReadPer1M": 7.5,
+      "cacheWritePer1M": 15.0,
+      "source": "https://openai.com/api/pricing/",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "o3-mini",
+      "modelName": "OpenAI o3-mini",
+      "family": "openai",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])o3[\\s/:._-]*mini(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 1.1,
+      "outputPer1M": 4.4,
+      "cacheReadPer1M": 0.275,
+      "cacheWritePer1M": 1.1,
+      "source": "https://openai.com/api/pricing/",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "o3",
+      "modelName": "OpenAI o3",
+      "family": "openai",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])o3(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 2.0,
+      "outputPer1M": 8.0,
+      "cacheReadPer1M": 0.5,
+      "cacheWritePer1M": 2.0,
+      "source": "https://openai.com/api/pricing/",
+      "verifiedAt": "2026-12-29"
+    },
+    {
+      "id": "o4-mini",
+      "modelName": "OpenAI o4-mini",
+      "family": "openai",
+      "matchPatterns": [
+        "(?:^|[\\s/:._-])o4[\\s/:._-]*mini(?=$|[\\s/:()])"
+      ],
+      "inputPer1M": 1.1,
+      "outputPer1M": 4.4,
+      "cacheReadPer1M": 0.275,
+      "cacheWritePer1M": 1.1,
+      "source": "https://openai.com/api/pricing/",
+      "verifiedAt": "2026-12-29"
+    }
+  ]
+}

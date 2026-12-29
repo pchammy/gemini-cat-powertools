@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +84,9 @@ class Moc3ModelAdapter:
         self._fbo: QOpenGLFramebufferObject | None = None
         self._live2d_inited = False
         self._gl_inited = False
+        self._failed = False
+        self._transient_failures = 0
+        self._retry_after = 0.0
         self._last_error: str | None = None
 
     @staticmethod
@@ -105,7 +109,9 @@ class Moc3ModelAdapter:
         return matches[0] if matches else None
 
     def can_render(self) -> bool:
-        """Return True only when both live2d.v3 runtime and a .model3.json file exist."""
+        """Return True only when live2d.v3 runtime + .model3.json exist and circuit breaker is open."""
+        if self._failed or time.monotonic() < self._retry_after:
+            return False
         return self._live2d is not None and self.model_path is not None and self.model_path.exists()
 
     def map_frame_to_cubism_params(self, frame: dict[str, Any]) -> dict[str, float]:
@@ -129,6 +135,10 @@ class Moc3ModelAdapter:
         look_x = _clamp(_f("look_x"), -1.0, 1.0)
         look_y = _clamp(_f("look_y"), -1.0, 1.0)
         blink = _clamp(_f("blink_mix"), 0.0, 1.0)
+        wink_r = _clamp(_f("wink_r"), 0.0, 1.0)
+        squint = _clamp(_f("squint_mix"), 0.0, 1.0)
+        eye_l_open = _clamp((1.0 - blink) * (1.0 - squint * 0.28), 0.0, 1.0)
+        eye_r_open = _clamp((1.0 - max(blink, wink_r)) * (1.0 - squint * 0.28), 0.0, 1.0)
         happy = _clamp(_f("happy_mix"), 0.0, 1.0)
         brow_y = _clamp(_f("brow_y"), -1.0, 1.0)
         blush = _clamp(_f("blush_mix", 0.35), 0.0, 1.0)
@@ -147,8 +157,8 @@ class Moc3ModelAdapter:
             "ParamAngleX": _clamp(_p("ParamAngleX", look_x * 26.0), -30.0, 30.0),
             "ParamAngleY": _clamp(_p("ParamAngleY", -look_y * 22.0), -30.0, 30.0),
             "ParamAngleZ": _clamp(_p("ParamAngleZ", _f("head_rot_deg")), -30.0, 30.0),
-            "ParamEyeLOpen": _clamp(_p("ParamEyeLOpen", 1.0 - blink), 0.0, 1.0),
-            "ParamEyeROpen": _clamp(_p("ParamEyeROpen", 1.0 - blink), 0.0, 1.0),
+            "ParamEyeLOpen": _clamp(_p("ParamEyeLOpen", eye_l_open), 0.0, 1.0),
+            "ParamEyeROpen": _clamp(_p("ParamEyeROpen", eye_r_open), 0.0, 1.0),
             "ParamEyeLSmile": _clamp(_p("ParamEyeLSmile", happy), 0.0, 1.0),
             "ParamEyeRSmile": _clamp(_p("ParamEyeRSmile", happy), 0.0, 1.0),
             "ParamEyeBallX": _clamp(_p("ParamEyeBallX", look_x), -1.0, 1.0),
@@ -188,11 +198,22 @@ class Moc3ModelAdapter:
             "ParamArmRHand": _clamp(_p("ParamArmRHand", float(arm_r.get("wrist_deg", 0.0))), -40.0, 40.0),
         }
 
+    def _record_failure(self, exc: Exception) -> None:
+        self._last_error = str(exc)
+        self._transient_failures += 1
+        if self._transient_failures >= 5:
+            self._failed = True
+        else:
+            self._retry_after = time.monotonic() + 5.0
+
     def _ensure_gl_and_model(self) -> bool:
         if not self.can_render():
             return False
         if self._model is not None and self._gl_ctx is not None:
             return True
+        ctx_bound = False
+        ctx: QOpenGLContext | None = None
+        surface: QOffscreenSurface | None = None
         try:
             fmt = QSurfaceFormat()
             fmt.setVersion(2, 1)
@@ -203,13 +224,16 @@ class Moc3ModelAdapter:
             surface.setFormat(fmt)
             surface.create()
             if not surface.isValid():
+                self._failed = True
                 return False
 
             ctx = QOpenGLContext()
             ctx.setFormat(fmt)
             if not ctx.create() or not ctx.makeCurrent(surface):
                 surface.destroy()
+                self._record_failure(RuntimeError("Moc3 GL context creation failed"))
                 return False
+            ctx_bound = True
 
             if not self._live2d_inited:
                 self._live2d.init()
@@ -223,11 +247,29 @@ class Moc3ModelAdapter:
             self._surface = surface
             self._gl_ctx = ctx
             self._model = model
+            self._transient_failures = 0
             return True
         except Exception as exc:
-            self._last_error = str(exc)
+            self._record_failure(exc)
+            if ctx_bound and ctx is not None:
+                try:
+                    ctx.doneCurrent()
+                    ctx_bound = False
+                except Exception as done_exc:
+                    _LOG.debug("Moc3 init doneCurrent failed: %s", done_exc)
             self.cleanup()
+            if surface is not None and self._surface is None:
+                try:
+                    surface.destroy()
+                except Exception as destroy_exc:
+                    _LOG.debug("Moc3 surface destroy failed: %s", destroy_exc)
             return False
+        finally:
+            if ctx_bound and ctx is not None:
+                try:
+                    ctx.doneCurrent()
+                except Exception as done_exc:
+                    _LOG.debug("Moc3 init finally doneCurrent failed: %s", done_exc)
 
     def render_image(
         self,
@@ -244,14 +286,18 @@ class Moc3ModelAdapter:
         w = max(16, int(width))
         h = max(16, int(height))
         assert self._gl_ctx is not None and self._surface is not None and self._model is not None
+        ctx_bound = False
         try:
             if not self._gl_ctx.makeCurrent(self._surface):
+                self._record_failure(RuntimeError("Moc3 makeCurrent failed"))
                 return None
+            ctx_bound = True
             if self._fbo is None or self._fbo.size() != QSize(w, h):
                 fbo_fmt = QOpenGLFramebufferObjectFormat()
                 fbo_fmt.setAttachment(QOpenGLFramebufferObject.Attachment.CombinedDepthStencil)
                 self._fbo = QOpenGLFramebufferObject(w, h, fbo_fmt)
             if not self._fbo.isValid() or not self._fbo.bind():
+                self._record_failure(RuntimeError("Moc3 FBO invalid"))
                 return None
 
             self._model.Resize(w, h)
@@ -269,29 +315,32 @@ class Moc3ModelAdapter:
             img = self._fbo.toImage()
             if img.format() != QImage.Format.Format_ARGB32_Premultiplied:
                 img = img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+            self._transient_failures = 0
             return img
         except Exception as exc:
-            self._last_error = str(exc)
+            self._record_failure(exc)
             return None
+        finally:
+            if ctx_bound and self._gl_ctx is not None:
+                try:
+                    self._gl_ctx.doneCurrent()
+                except Exception as done_exc:
+                    _LOG.debug("Moc3 render doneCurrent failed: %s", done_exc)
 
     def cleanup(self) -> None:
-        """Release GL FBO, offscreen surface, and live2d runtime cleanly."""
+        """Release instance GL FBO, offscreen surface, and model without disposing global live2d singleton."""
         try:
             if self._gl_ctx is not None and self._surface is not None:
                 if self._gl_ctx.makeCurrent(self._surface):
-                    self._fbo = None
-                    self._model = None
-                    self._gl_ctx.doneCurrent()
+                    try:
+                        self._fbo = None
+                        self._model = None
+                    finally:
+                        self._gl_ctx.doneCurrent()
         except Exception as exc:
             _LOG.debug("Moc3 GL cleanup error: %s", exc)
         self._fbo = None
         self._model = None
-        if self._live2d_inited and self._live2d is not None:
-            try:
-                self._live2d.dispose()
-            except Exception as exc:
-                _LOG.debug("Moc3 live2d.dispose failed: %s", exc)
-        self._live2d_inited = False
         self._gl_inited = False
         if self._surface is not None:
             try:
@@ -300,3 +349,13 @@ class Moc3ModelAdapter:
                 _LOG.debug("Moc3 surface destroy failed: %s", exc)
         self._surface = None
         self._gl_ctx = None
+
+    @classmethod
+    def shutdown_runtime(cls) -> None:
+        """Explicitly dispose the process-wide live2d.v3 singleton at final application exit."""
+        mod = _probe_live2d_v3()
+        if mod is not None and hasattr(mod, "dispose"):
+            try:
+                mod.dispose()
+            except Exception as exc:
+                _LOG.debug("Moc3 global live2d.dispose failed: %s", exc)

@@ -15,9 +15,72 @@ permissions:
   contents: write
 
 jobs:
+  verify-and-build:
+    name: Verify & Package VSIX
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run check:static
+      - run: npx tsc --noEmit
+      - run: npm run compile
+      - run: npm test
+      - name: Build VSIX and SHA-256 checksum
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist
+          VSIX_NAME="gemini-cat-powertools-${RELEASE_TAG}.vsix"
+          npx --yes @vscode/vsce package --out "dist/${VSIX_NAME}"
+          (cd dist && sha256sum "${VSIX_NAME}" > "${VSIX_NAME}.sha256")
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-vsix
+          path: dist/*
+          if-no-files-found: error
+
+  python-desktop:
+    name: Verify Desktop Pet (Python / PyQt6)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: desktop/requirements.txt
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r desktop/requirements.txt
+      - name: Compile Python sources
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem desktop/*.py, tests/*.py | Sort-Object FullName | ForEach-Object { $_.FullName }
+          python -m py_compile $files
+      - name: Run Python unit tests
+        run: python -m unittest tests.desktop_pet_test tests.roadmap_test tests.security_audit_test
+
   publish-release:
     name: Publish GitHub Release
+    needs: [verify-and-build, python-desktop]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,6 +90,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-vsix
+          path: dist
 
       - name: Extract release notes from CHANGELOG.md
         id: notes
@@ -60,7 +128,7 @@ jobs:
             }
           '
 
-      - name: Create or update GitHub Release
+      - name: Create or update GitHub Release with artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -73,10 +141,11 @@ jobs:
             else
               gh release edit "${RELEASE_TAG}" --title "${TITLE}" --latest
             fi
+            gh release upload "${RELEASE_TAG}" dist/* --clobber
           else
             if [ "${HAS_NOTES}" = "true" ]; then
-              gh release create "${RELEASE_TAG}" --title "${TITLE}" --notes-file /tmp/release-notes.md --latest
+              gh release create "${RELEASE_TAG}" dist/* --title "${TITLE}" --notes-file /tmp/release-notes.md --latest
             else
-              gh release create "${RELEASE_TAG}" --title "${TITLE}" --generate-notes --latest
+              gh release create "${RELEASE_TAG}" dist/* --title "${TITLE}" --generate-notes --latest
             fi
           fi

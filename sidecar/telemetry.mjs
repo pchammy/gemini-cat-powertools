@@ -8,6 +8,7 @@ import {
   extractStepText,
   extractTaskTitle,
   isRealUserInputStep,
+  loadPricingTableJson,
   parseJsonLines,
   parseToolArgs,
   readJsonSafe,
@@ -16,7 +17,12 @@ import {
 } from './telemetryShared.mjs';
 
 export { resolvePluginDataDir } from './telemetryShared.mjs';
-export { deriveAgentState, inspectActiveWorkflowState } from './telemetryState.mjs';
+export {
+  deriveAgentState,
+  deriveAgentStateAsync,
+  inspectActiveWorkflowState,
+  inspectActiveWorkflowStateAsync,
+} from './telemetryState.mjs';
 export {
   clearIncompleteTasks,
   filterIncompleteTasksForConversation,
@@ -25,88 +31,112 @@ export {
   upsertIncompleteTasks,
 } from './telemetryIncomplete.mjs';
 export {
+  analyzeTurnExecution,
   autoResolveIncompleteTasks,
   extractIncompleteTasksFromTurn,
 } from './telemetryIncompleteAnalysis.mjs';
 
-export const PRICING_PRESETS = [
-  {
-    id: 'gemini-pro-demo',
-    modelName: 'Gemini Pro (Demo Rate)',
-    inputPer1kUsd: 0.000125,
-    outputPer1kUsd: 0.000375,
-    cacheReadPer1kUsd: 0.00003125,
-  },
-  {
-    id: 'gemini-2.5-pro',
-    modelName: 'Gemini 2.5 Pro',
-    inputPer1kUsd: 0.00125,
-    outputPer1kUsd: 0.01,
-    cacheReadPer1kUsd: 0.0003125,
-  },
-  {
-    id: 'gemini-2.5-flash',
-    modelName: 'Gemini 2.5 Flash',
-    inputPer1kUsd: 0.0003,
-    outputPer1kUsd: 0.0025,
-    cacheReadPer1kUsd: 0.000075,
-  },
-  {
-    id: 'gemini-3-pro',
-    modelName: 'Gemini 3 / Neon Pro',
-    inputPer1kUsd: 0.002,
-    outputPer1kUsd: 0.012,
-    cacheReadPer1kUsd: 0.0002,
-  },
-  {
-    id: 'claude-sonnet',
-    modelName: 'Claude Sonnet 4',
-    inputPer1kUsd: 0.003,
-    outputPer1kUsd: 0.015,
-    cacheReadPer1kUsd: 0.0003,
-  },
-  {
-    id: 'claude-opus',
-    modelName: 'Claude Opus 4',
-    inputPer1kUsd: 0.005,
-    outputPer1kUsd: 0.025,
-    cacheReadPer1kUsd: 0.0005,
-  },
-];
+function convertSsotPresetToLegacy(entry) {
+  const in1M = Math.max(0, Number(entry.inputPer1M) || 0);
+  const out1M = Math.max(0, Number(entry.outputPer1M) || 0);
+  const cacheRead1M = Number.isFinite(Number(entry.cacheReadPer1M)) ? Math.max(0, Number(entry.cacheReadPer1M)) : in1M * 0.25;
+  const cacheWrite1M = Number.isFinite(Number(entry.cacheWritePer1M)) ? Math.max(0, Number(entry.cacheWritePer1M)) : in1M;
+  const out = {
+    id: String(entry.id || ''),
+    modelName: String(entry.modelName || entry.id || ''),
+    family: String(entry.family || ''),
+    inputPer1kUsd: in1M / 1000,
+    outputPer1kUsd: out1M / 1000,
+    cacheReadPer1kUsd: cacheRead1M / 1000,
+    cacheWritePer1kUsd: cacheWrite1M / 1000,
+    matchPatterns: Array.isArray(entry.matchPatterns) ? entry.matchPatterns.slice() : [],
+  };
+  if (entry.over200k && typeof entry.over200k === 'object') {
+    const oIn = Number(entry.over200k.inputPer1M);
+    const oOut = Number(entry.over200k.outputPer1M);
+    const oCr = Number(entry.over200k.cacheReadPer1M);
+    const oCw = Number(entry.over200k.cacheWritePer1M);
+    if (Number.isFinite(oIn)) out.inputPer1kUsdOver200k = Math.max(0, oIn) / 1000;
+    if (Number.isFinite(oOut)) out.outputPer1kUsdOver200k = Math.max(0, oOut) / 1000;
+    if (Number.isFinite(oCr)) out.cacheReadPer1kUsdOver200k = Math.max(0, oCr) / 1000;
+    if (Number.isFinite(oCw)) out.cacheWritePer1kUsdOver200k = Math.max(0, oCw) / 1000;
+  }
+  return out;
+}
+
+const FALLBACK_PRICING_TABLE = {
+  defaultPresetId: 'gemini-2.5-pro',
+  fallbackLabel: { zh: '估算 · 默认费率', en: 'Est. default rate' },
+  presets: [
+    {
+      id: 'gemini-pro-demo',
+      modelName: 'Gemini Pro (Demo Rate)',
+      family: 'demo',
+      matchPatterns: ['(?:^|[\\s/:._-])gemini[\\s/:._-]*pro[\\s/:._-]*demo(?=$|[\\s/:._()-])', '^demo$'],
+      inputPer1M: 0.125,
+      outputPer1M: 0.375,
+      cacheReadPer1M: 0.03125,
+      cacheWritePer1M: 0.125,
+    },
+    {
+      id: 'gemini-2.5-pro',
+      modelName: 'Gemini 2.5 Pro',
+      family: 'gemini',
+      matchPatterns: ['(?:^|[\\s/:._-])gemini[\\s/:._-]*2\\.5[\\s/:._-]*pro(?:[\\s/:._-]*(?:preview|latest|exp))?(?=$|[\\s/:._()-])'],
+      inputPer1M: 1.25,
+      outputPer1M: 10.0,
+      cacheReadPer1M: 0.3125,
+      cacheWritePer1M: 1.25,
+      over200k: { inputPer1M: 2.5, outputPer1M: 15.0, cacheReadPer1M: 0.625, cacheWritePer1M: 2.5 },
+    },
+  ],
+};
+
+const _ssotPricing = loadPricingTableJson() || FALLBACK_PRICING_TABLE;
+export const FALLBACK_PRICING_LABEL_ZH = String(_ssotPricing?.fallbackLabel?.zh || '估算 · 默认费率');
+export const FALLBACK_PRICING_LABEL_EN = String(_ssotPricing?.fallbackLabel?.en || 'Est. default rate');
+
+export const PRICING_PRESETS = (Array.isArray(_ssotPricing?.presets) && _ssotPricing.presets.length > 0
+  ? _ssotPricing.presets
+  : FALLBACK_PRICING_TABLE.presets
+).map(convertSsotPresetToLegacy);
+
+const _COMPILED_PRICING_MATCHERS = PRICING_PRESETS.map((preset) => ({
+  preset,
+  regexes: (preset.matchPatterns || [])
+    .map((src) => {
+      try {
+        return new RegExp(String(src), 'i');
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean),
+}));
 
 export const DEFAULT_PRICING_PRESET =
-  PRICING_PRESETS.find((p) => p.id === 'gemini-2.5-pro') || PRICING_PRESETS[1] || PRICING_PRESETS[0];
+  PRICING_PRESETS.find((p) => p.id === (_ssotPricing?.defaultPresetId || 'gemini-2.5-pro')) ||
+  PRICING_PRESETS.find((p) => p.id === 'gemini-2.5-pro') ||
+  PRICING_PRESETS[0];
 
 export function matchPricingForModel(modelName, fallbackPricing = DEFAULT_PRICING_PRESET) {
   const effectiveFallback = fallbackPricing || DEFAULT_PRICING_PRESET;
+  const fallbackResult = () => ({
+    ...effectiveFallback,
+    isFallback: true,
+    pricingLabelZh: FALLBACK_PRICING_LABEL_ZH,
+    pricingLabelEn: FALLBACK_PRICING_LABEL_EN,
+  });
   const normalized = String(modelName || '').toLowerCase().trim();
   if (!normalized || normalized === 'auto') {
-    return { ...effectiveFallback, isFallback: true };
+    return fallbackResult();
   }
-  if (normalized.includes('demo')) {
-    return { ...PRICING_PRESETS[0], isFallback: false };
+  for (const { preset, regexes } of _COMPILED_PRICING_MATCHERS) {
+    if (regexes.some((re) => re.test(normalized))) {
+      return { ...preset, isFallback: false };
+    }
   }
-  if (normalized.includes('opus')) {
-    const p = PRICING_PRESETS.find((x) => x.id === 'claude-opus');
-    return p ? { ...p, isFallback: false } : { ...effectiveFallback, isFallback: true };
-  }
-  if (normalized.includes('sonnet')) {
-    const p = PRICING_PRESETS.find((x) => x.id === 'claude-sonnet');
-    return p ? { ...p, isFallback: false } : { ...effectiveFallback, isFallback: true };
-  }
-  if (normalized.includes('flash')) {
-    const p = PRICING_PRESETS.find((x) => x.id === 'gemini-2.5-flash');
-    return p ? { ...p, isFallback: false } : { ...effectiveFallback, isFallback: true };
-  }
-  if (normalized.includes('neon') || normalized.includes('gemini-3') || normalized.includes('gemini-4')) {
-    const p = PRICING_PRESETS.find((x) => x.id === 'gemini-3-pro');
-    return p ? { ...p, isFallback: false } : { ...effectiveFallback, isFallback: true };
-  }
-  if (normalized.includes('2.5-pro') || normalized.includes('pro')) {
-    const p = PRICING_PRESETS.find((x) => x.id === 'gemini-2.5-pro');
-    return p ? { ...p, isFallback: false } : { ...effectiveFallback, isFallback: true };
-  }
-  return { ...effectiveFallback, isFallback: true };
+  return fallbackResult();
 }
 
 export function calculateCostUsd(
@@ -114,25 +144,46 @@ export function calculateCostUsd(
   outputTokens,
   pricing = DEFAULT_PRICING_PRESET,
   cacheReadTokens = 0,
+  cacheWriteTokens = 0,
 ) {
   const safeIn = Math.max(0, Number(inputTokens) || 0);
   const safeOut = Math.max(0, Number(outputTokens) || 0);
   const safeCache = Math.max(0, Number(cacheReadTokens) || 0);
+  const safeCacheWrite = Math.max(0, Number(cacheWriteTokens) || 0);
   const p = pricing || DEFAULT_PRICING_PRESET;
-  const inRate = Math.max(0, Number(p.inputPer1kUsd) || 0);
-  const outRate = Math.max(0, Number(p.outputPer1kUsd) || 0);
-  const cacheRate = Number.isFinite(Number(p.cacheReadPer1kUsd))
-    ? Math.max(0, Number(p.cacheReadPer1kUsd))
+  const isOver200k = safeIn + safeCache + safeCacheWrite > 200_000;
+  const inRate = Math.max(
+    0,
+    Number(isOver200k && p.inputPer1kUsdOver200k != null ? p.inputPer1kUsdOver200k : p.inputPer1kUsd) || 0,
+  );
+  const outRate = Math.max(
+    0,
+    Number(isOver200k && p.outputPer1kUsdOver200k != null ? p.outputPer1kUsdOver200k : p.outputPer1kUsd) || 0,
+  );
+  const rawCacheRead = isOver200k && p.cacheReadPer1kUsdOver200k != null
+    ? p.cacheReadPer1kUsdOver200k
+    : p.cacheReadPer1kUsd;
+  const cacheRate = Number.isFinite(Number(rawCacheRead))
+    ? Math.max(0, Number(rawCacheRead))
     : inRate * 0.25;
+  const rawCacheWrite = isOver200k && p.cacheWritePer1kUsdOver200k != null
+    ? p.cacheWritePer1kUsdOver200k
+    : p.cacheWritePer1kUsd;
+  const cacheWriteRate = Number.isFinite(Number(rawCacheWrite))
+    ? Math.max(0, Number(rawCacheWrite))
+    : inRate;
 
   const inputCostUsd = (safeIn / 1000) * inRate;
   const cacheReadCostUsd = (safeCache / 1000) * cacheRate;
+  const cacheWriteCostUsd = (safeCacheWrite / 1000) * cacheWriteRate;
   const outputCostUsd = (safeOut / 1000) * outRate;
   return {
     inputCostUsd,
     cacheReadCostUsd,
+    cacheWriteCostUsd,
     outputCostUsd,
-    totalCostUsd: inputCostUsd + cacheReadCostUsd + outputCostUsd,
+    totalCostUsd: inputCostUsd + cacheReadCostUsd + cacheWriteCostUsd + outputCostUsd,
+    tier: isOver200k && (p.inputPer1kUsdOver200k != null || p.outputPer1kUsdOver200k != null) ? '>200k' : 'standard',
   };
 }
 
@@ -159,13 +210,6 @@ export function formatDurationMs(ms) {
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
   return `${hours}h ${String(remMins).padStart(2, '0')}m`;
-}
-
-export function formatCompactTokens(tokens) {
-  const safe = Math.max(0, Math.round(Number(tokens) || 0));
-  if (safe < 1000) return String(safe);
-  if (safe < 1_000_000) return `${(safe / 1000).toFixed(1).replace(/\.0$/, '')}k`;
-  return `${(safe / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
 }
 
 const PENDING_WAIT_TOOLS = new Set([
@@ -199,7 +243,7 @@ function isPendingWaitToolCall(tc) {
 
 export function parseLatestTurnFromTranscript(
   transcriptPath,
-  { fallbackStartMs, nowMs, fallbackTitle } = {},
+  { fallbackStartMs, nowMs, fallbackTitle, preloadedSteps } = {},
 ) {
   const empty = {
     taskTitle: extractTaskTitle(fallbackTitle || ''),
@@ -219,13 +263,13 @@ export function parseLatestTurnFromTranscript(
     endedWithPendingWait: false,
     hasActiveBackgroundWork: false,
   };
-  if (!transcriptPath || !existsSync(transcriptPath)) {
+  if (!Array.isArray(preloadedSteps) && (!transcriptPath || !existsSync(transcriptPath))) {
     return empty;
   }
 
   let lines = [];
   try {
-    lines = readTranscriptHeadAndTailSteps(transcriptPath);
+    lines = Array.isArray(preloadedSteps) ? preloadedSteps : readTranscriptHeadAndTailSteps(transcriptPath);
   } catch {
     return empty;
   }
