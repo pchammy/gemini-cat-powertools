@@ -1844,6 +1844,7 @@ class DesktopPetCoreTests(unittest.TestCase):
         ):
             self.assertTrue(shipped.exists(), f"Missing shipped asset {shipped}")
         # Verify back-facing crawl alternates roam_crawl_back-a <-> roam_crawl_back-b cleanly
+        app = QApplication.instance() or QApplication([])
         rw_check = RoamWalkerWindow(plugin_root=PLUGIN_ROOT)
         try:
             self.assertEqual(rw_check._resolve_crawl_frame_key("starry-dress", 0.0), "roam_crawl_back-a")
@@ -1891,7 +1892,6 @@ class DesktopPetCoreTests(unittest.TestCase):
         self.assertEqual(sim.idle_action, "none")
         sim.set_roaming_away(False)
 
-        app = QApplication.instance() or QApplication([])
         walker = RoamWalkerWindow(plugin_root=PLUGIN_ROOT)
         try:
             flags = walker.windowFlags()
