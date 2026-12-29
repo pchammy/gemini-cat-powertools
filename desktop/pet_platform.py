@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 from urllib.parse import urlparse
 
-from pet_core import (COMBO_PRIORITY, DEFAULT_OUTFIT, DEFAULT_SPEED_UNIT, DESK_KEY_BY_CODE, DESK_KEY_BY_CODE_104, KEY_BY_CODE, MILESTONE_STAGES, SHARED_RULES, VALID_FRAMINGS, VALID_KEY_HUD_MODES, VALID_LANGUAGES, VALID_SCENES, VALID_SPEED_UNITS, _ACADEMIC_MODEL_RE, _ERROR_REASON_RE, _TURBO_MODEL_RE, ctypes, get_key_poll_vk, normalize_outfit_id, normalize_skin_id, normalize_speed_unit, wintypes)
+from pet_core import (COMBO_PRIORITY, DEFAULT_OUTFIT, DEFAULT_SPEED_UNIT, DESK_KEY_BY_CODE, DESK_KEY_BY_CODE_104, KEY_BY_CODE, MILESTONE_STAGES, SHARED_RULES, VALID_FRAMINGS, VALID_KEY_HUD_MODES, VALID_LANGUAGES, VALID_SCENES, VALID_SPEED_UNITS, _ACADEMIC_MODEL_RE, _ERROR_REASON_RE, _TURBO_MODEL_RE, ctypes, get_key_poll_vk, normalize_outfit_id, normalize_skin_id, normalize_speed_unit, resolve_language, wintypes)
 
 _PLATFORM_LOG = logging.getLogger("gemini_cat.platform")
 _LOG_RATE_LOCK = threading.Lock()

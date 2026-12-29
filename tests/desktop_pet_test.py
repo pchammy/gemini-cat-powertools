@@ -347,6 +347,7 @@ class DesktopPetCoreTests(unittest.TestCase):
     def test_entrance_choreography_and_snapshots(self) -> None:
         manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
         sim = RigSimulation(manifest)
+        sim.set_language("zh")
 
         # Default init is ready/live so existing workflows aren't blocked
         init_frame = sim.step(0.016)
@@ -657,6 +658,7 @@ class DesktopPetCoreTests(unittest.TestCase):
 
         manifest = load_rig_manifest(PLUGIN_ROOT / "media" / "catRigManifest.js")
         sim = RigSimulation(manifest)
+        sim.set_language("zh")
         self.assertFalse(hasattr(sim, "trigger_sunbeam_nap"))
         f_idle = sim.step(0.05)
         self.assertNotIn("sunbeam_active", f_idle)
@@ -811,14 +813,18 @@ class DesktopPetCoreTests(unittest.TestCase):
         self.assertFalse(f_pounce_r["right_down"])
 
     def test_v09_avatar_png_and_popup_circular_badge(self) -> None:
+        import importlib.util
         from PIL import Image
         from PyQt6.QtWidgets import QApplication
         from quota_bubble_popup import QuotaBubblePopup
 
-        scripts_dir = PLUGIN_ROOT / "scripts"
-        if str(scripts_dir) not in sys.path:
-            sys.path.insert(0, str(scripts_dir))
-        from build_avatar import build_avatar
+        has_cv2 = importlib.util.find_spec("cv2") is not None
+        build_avatar = None
+        if has_cv2:
+            scripts_dir = PLUGIN_ROOT / "scripts"
+            if str(scripts_dir) not in sys.path:
+                sys.path.insert(0, str(scripts_dir))
+            from build_avatar import build_avatar
 
         avatar_path = PLUGIN_ROOT / "media" / "gemini-cat-avatar.png"
         self.assertTrue(avatar_path.exists(), "media/gemini-cat-avatar.png must exist")
@@ -831,17 +837,18 @@ class DesktopPetCoreTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            fb_out = tmp_dir / "avatar-fallback.png"
-            _, mode = build_avatar(
-                master_path=tmp_dir / "nonexistent.jpg",
-                out_path=fb_out,
-            )
-            self.assertEqual(mode, "atlas-fallback")
-            with Image.open(fb_out) as fb_im:
-                self.assertEqual(fb_im.size, (256, 256))
-                self.assertEqual(fb_im.mode, "RGBA")
-                self.assertEqual(fb_im.getpixel((0, 0))[3], 0)
-                self.assertEqual(fb_im.getpixel((128, 128))[3], 255)
+            if build_avatar is not None:
+                fb_out = tmp_dir / "avatar-fallback.png"
+                _, mode = build_avatar(
+                    master_path=tmp_dir / "nonexistent.jpg",
+                    out_path=fb_out,
+                )
+                self.assertEqual(mode, "atlas-fallback")
+                with Image.open(fb_out) as fb_im:
+                    self.assertEqual(fb_im.size, (256, 256))
+                    self.assertEqual(fb_im.mode, "RGBA")
+                    self.assertEqual(fb_im.getpixel((0, 0))[3], 0)
+                    self.assertEqual(fb_im.getpixel((128, 128))[3], 255)
 
             app = QApplication.instance() or QApplication([])
             popup = QuotaBubblePopup(

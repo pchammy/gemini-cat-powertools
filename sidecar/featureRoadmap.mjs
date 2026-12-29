@@ -228,6 +228,7 @@ function getForbiddenExactDirs(env = process.env) {
     }
   };
   add(homedir());
+  add(tmpdir());
   if (process.platform === 'win32') {
     const sysDrive = (env.SystemDrive || 'C:').replace(/[\\/]*$/, '') + '\\';
     add(sysDrive);
@@ -235,7 +236,6 @@ function getForbiddenExactDirs(env = process.env) {
     add(env.USERPROFILE);
     add(env.APPDATA);
     add(env.LOCALAPPDATA);
-    add(tmpdir());
   } else {
     add('/');
     add('/home');

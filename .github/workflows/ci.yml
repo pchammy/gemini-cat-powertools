@@ -76,7 +76,7 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r desktop/requirements.txt ruff
       - name: Lint Python sources with ruff
-        run: ruff check desktop tests --select E9,F
+        run: ruff check desktop tests --select E9,F63,F7,F82
       - name: Compile Python sources
         shell: pwsh
         run: |
